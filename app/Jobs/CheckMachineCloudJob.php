@@ -1,7 +1,6 @@
 <?php
 namespace App\Jobs;
 
-use App\Services\ServerMachine\Cloud\MachineCloudService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUniqueUntilProcessing;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -16,5 +15,8 @@ class CheckMachineCloudJob implements ShouldQueue, ShouldBeUniqueUntilProcessing
     public int $uniqueFor = 90;
     public function __construct(public readonly int $resourceId, public readonly int $revision) { $this->onConnection('redis'); $this->onQueue('admin_operations'); }
     public function uniqueId(): string { return $this->resourceId . ':' . $this->revision; }
-    public function handle(MachineCloudService $service): void { $service->check($this->resourceId, $this->revision); }
+    public function handle(): void
+    {
+        // Consume legacy payloads without calling the provider or rewriting history.
+    }
 }

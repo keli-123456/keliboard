@@ -222,9 +222,9 @@ class AdminRoute
                 $router->post('/cloud/account/drop', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'dropAccount']);
                 $router->post('/cloud/refresh', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'refresh']);
                 $router->post('/cloud/binding', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'binding']);
-                $router->post('/cloud/policy', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'policy']);
-                $router->post('/cloud/power', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'power']);
-                $router->post('/cloud/cancel', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'cancel']);
+                foreach (['policy', 'power', 'cancel'] as $retiredPowerRoute) {
+                    $router->post('/cloud/' . $retiredPowerRoute, [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'powerRetired']);
+                }
                 $router->post('/cloud/verify', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'verify']);
                 $router->get('/dns/instances', [\App\Http\Controllers\V2\Admin\Server\MachineDnsController::class, 'instances']);
                 $router->get('/dns/zones', [\App\Http\Controllers\V2\Admin\Server\MachineDnsController::class, 'zones']);

@@ -503,12 +503,11 @@ class MachineInstanceAcceptanceTest extends TestCase
         $this->assertSame(0, $this->cloudWrites); $this->assertSame(0, $this->dnsWrites);
     }
 
-    public function test_managed_resources_cannot_be_rebound_or_given_a_second_automatic_controller(): void
+    public function test_managed_resources_cannot_be_rebound(): void
     {
         $instance = $this->verified(); $resource = MachineCloudResource::query()->findOrFail($instance->resource_id);
         $cloud = app(\App\Services\ServerMachine\Cloud\MachineCloudService::class);
         $this->code('owned_identity_locked', fn () => $cloud->binding($resource->id, $resource->revision, null, null));
-        $this->code('owned_identity_locked', fn () => $cloud->policy($resource->id, $resource->revision, true, $this->admin->id));
         $this->assertSame($instance->installation_id, $resource->fresh()->installation_id);
         $this->assertFalse($resource->fresh()->auto_boot); $this->assertSame(0, $this->cloudWrites);
     }

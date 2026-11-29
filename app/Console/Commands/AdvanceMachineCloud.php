@@ -1,12 +1,11 @@
 <?php
 namespace App\Console\Commands;
 
-use App\Services\ServerMachine\Cloud\MachineCloudService;
 use Illuminate\Console\Command;
 
 class AdvanceMachineCloud extends Command
 {
     protected $signature = 'machines:advance-cloud';
-    protected $description = 'Reconcile existing power tasks and authorized recovery policies';
-    public function handle(MachineCloudService $service): int { $this->line(json_encode($service->schedule())); return self::SUCCESS; }
+    protected $description = 'Legacy compatibility command; machine power tasks are retired';
+    public function handle(): int { $this->line('{"tasks":0,"checks":0}'); return self::SUCCESS; }
 }

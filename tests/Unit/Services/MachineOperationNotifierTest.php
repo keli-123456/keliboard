@@ -255,19 +255,16 @@ class MachineOperationNotifierTest extends TestCase
         });
         Http::assertNothingSent();
     }
-    public function test_cloud_process_failure_and_manual_recovery_capture_notices_without_enabling_auto_boot(): void
+    public function test_manual_verification_records_recovery_for_a_historical_failure(): void
     {
-        $this->enabled('cloud'); $task = $this->task('queued');
-        $this->resource->fill(['active_task_id' => $task->id, 'last_task_id' => $task->id, 'dns_hold' => true])->save();
+        $this->enabled('cloud'); $task = $this->task('failed');
+        $this->resource->fill(['last_task_id' => $task->id, 'dns_hold' => true])->save();
         $provider = \Mockery::mock(\App\Services\ServerMachine\Cloud\LinodeClient::class);
         $provider->shouldReceive('instance')->andReturn($this->resource->only(['external_id', 'label', 'region', 'size', 'status', 'public_ips', 'provider_created_at', 'observed_at']));
-        $provider->shouldReceive('safety')->andReturn([]);
-        $provider->shouldReceive('power')->once()->andThrow(new \App\Services\ServerMachine\Cloud\CloudException('provider_forbidden'));
         $health = \Mockery::mock(\App\Services\ServerMachine\Cloud\MachineCloudHealth::class);
         $health->shouldReceive('snapshot')->andReturn(['agent' => 'fresh', 'nodes' => 'fresh', 'ready' => true]);
         $cloud = new \App\Services\ServerMachine\Cloud\MachineCloudService($provider, $health);
-        $cloud->process($task->id);
-        $this->assertSame('failed', $task->fresh()->status);
+        $this->notifier->cloud($task->id);
         $notice = Notice::query()->latest('id')->first(); $this->assertSame('failed', $notice->phase);
         $this->transport(); $this->notifier->deliver($notice->id);
         $cloud->verifyRecovery($this->resource->id, $this->resource->fresh()->revision);

@@ -26,49 +26,6 @@ class LinodeClient implements CloudClient
         return $result;
     }
 
-    public function power(MachineCloudAccount $account, string $id, string $action): void
-    {
-        $this->validateId($id);
-        if (!in_array($action, ['boot', 'shutdown', 'reboot'], true)) throw new CloudException('invalid_action');
-        // No retry: a transport failure after POST is an ambiguous outcome.
-        $this->request($account, 'POST', '/linode/instances/' . $id . '/' . $action);
-    }
-
-    public function safety(MachineCloudAccount $account, string $id, int $since): array
-    {
-        $this->validateId($id);
-        $maintenance = $this->pages($account, '/account/maintenance');
-        foreach ($maintenance as $row) {
-            if (!isset($row['entity']['id'], $row['entity']['type'], $row['status'])) throw new CloudException('safety_unknown');
-            if ((string) $row['entity']['id'] === $id && $row['entity']['type'] === 'linode'
-                && !in_array($row['status'], ['completed', 'canceled'], true)) throw new CloudException('maintenance');
-        }
-        // Include old unfinished events; a recent-only query can miss long migrations.
-        $rows = $this->pages($account, '/account/events', ['entity.id' => (int) $id, 'entity.type' => 'linode', '+order_by' => 'created', '+order' => 'desc']);
-        $events = [];
-        foreach ($rows as $row) {
-            if ((string) ($row['entity']['id'] ?? '') !== $id || ($row['entity']['type'] ?? '') !== 'linode') continue;
-            if (!is_numeric($row['id'] ?? null) || !is_string($row['action'] ?? null) || !is_string($row['status'] ?? null)) throw new CloudException('safety_unknown');
-            if (!in_array($row['status'], ['scheduled', 'started', 'in_progress', 'completed', 'finished', 'failed', 'notification', 'canceled'], true)) throw new CloudException('safety_unknown');
-            $created = $this->timestamp($row['created'] ?? null);
-            if ($created < $since && !in_array($row['status'], ['scheduled', 'started', 'in_progress'], true)) continue;
-            $events[] = ['id' => (int) $row['id'], 'action' => $row['action'], 'status' => $row['status'], 'at' => $created];
-        }
-        return $events;
-    }
-
-    private function pages(MachineCloudAccount $account, string $path, array $filter = []): array
-    {
-        $result = [];
-        for ($page = 1; $page <= 3; $page++) {
-            $json = $this->request($account, 'GET', $path, ['page' => $page, 'page_size' => 100], $filter);
-            if (!is_array($json['data'] ?? null) || !is_int($json['pages'] ?? null) || $json['pages'] > 3 || $json['pages'] < 0 || count($json['data']) > 100) throw new CloudException('safety_unknown');
-            $result = [...$result, ...$json['data']];
-            if ($page >= $json['pages']) return $result;
-        }
-        throw new CloudException('safety_unknown');
-    }
-
     protected function request(MachineCloudAccount $account, string $method, string $path, array $query = [], array $filter = []): array
     {
         try {

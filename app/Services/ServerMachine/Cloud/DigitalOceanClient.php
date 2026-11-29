@@ -31,36 +31,6 @@ class DigitalOceanClient extends JsonCloudClient
         return $row;
     }
 
-    public function power(MachineCloudAccount $account, string $id, string $action): void
-    {
-        $this->id($id); $this->action($action);
-        $type = ['boot' => 'power_on', 'shutdown' => 'shutdown', 'reboot' => 'reboot'][$action];
-        $data = $this->request($account, 'POST', '/droplets/' . $id . '/actions', ['type' => $type]);
-        $row = $data['action'] ?? null;
-        if (!is_array($row) || (string) ($row['resource_id'] ?? '') !== $id || ($row['resource_type'] ?? '') !== 'droplet'
-            || ($row['type'] ?? '') !== $type || !is_int($row['id'] ?? null) || !in_array($row['status'] ?? null, ['in-progress', 'completed'], true)) throw new CloudException('outcome_uncertain');
-    }
-
-    public function safety(MachineCloudAccount $account, string $id, int $since): array
-    {
-        $this->id($id); $events = [];
-        for ($page = 1; $page <= 3; $page++) {
-            $data = $this->request($account, 'GET', '/droplets/' . $id . '/actions', ['page' => $page, 'per_page' => 100]);
-            if (!is_array($data['actions'] ?? null) || count($data['actions']) > 100 || !is_int($data['meta']['total'] ?? null)
-                || $data['meta']['total'] < 0 || $data['meta']['total'] > 300) throw new CloudException('safety_unknown');
-            foreach ($data['actions'] as $row) {
-                if (!is_array($row) || (string) ($row['resource_id'] ?? '') !== $id || ($row['resource_type'] ?? '') !== 'droplet'
-                    || !is_int($row['id'] ?? null) || !is_string($row['type'] ?? null)
-                    || !in_array($row['status'] ?? null, ['in-progress', 'completed', 'errored'], true)) throw new CloudException('safety_unknown');
-                $at = strtotime($this->timestamp($row['started_at'] ?? null));
-                if ($at < $since && $row['status'] !== 'in-progress') continue;
-                $events[] = ['id' => $row['id'], 'action' => $row['type'], 'status' => ['in-progress' => 'in_progress', 'completed' => 'completed', 'errored' => 'failed'][$row['status']], 'at' => $at];
-            }
-            if ($page * 100 >= $data['meta']['total']) return $events;
-        }
-        throw new CloudException('safety_unknown');
-    }
-
     protected function normalize(mixed $row): array
     {
         if (!is_array($row)) throw new CloudException('provider_invalid');

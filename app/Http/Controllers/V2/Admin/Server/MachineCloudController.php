@@ -48,23 +48,10 @@ class MachineCloudController extends Controller
             $service->binding($input['id'], $input['expected_revision'], $input['machine_id'], $input['installation_id'] ?? null); return true;
         });
     }
-    public function policy(Request $request, MachineCloudService $service)
+    public function powerRetired(Request $request)
     {
-        $input = $request->validate(['id' => 'required|integer|min:1', 'expected_revision' => 'required|integer|min:1', 'enabled' => 'required|boolean', 'confirmed' => 'required|accepted']);
-        return $this->run($request, $service, function () use ($request, $service, $input) {
-            $service->policy($input['id'], $input['expected_revision'], (bool) $input['enabled'], (int) $request->user()->id); return true;
-        });
-    }
-    public function power(Request $request, MachineCloudService $service)
-    {
-        $input = $request->validate(['id' => 'required|integer|min:1', 'expected_revision' => 'required|integer|min:1',
-            'action' => 'required|in:boot,shutdown,reboot', 'request_id' => 'required|regex:/^[a-f0-9]{32}$/D', 'confirmed' => 'required|accepted']);
-        return $this->run($request, $service, fn () => $service->queue($input['id'], $input['expected_revision'], $input['action'], $input['request_id'], (int) $request->user()->id));
-    }
-    public function cancel(Request $request, MachineCloudService $service)
-    {
-        $input = $request->validate(['id' => 'required|integer|min:1', 'confirmed' => 'required|accepted']);
-        return $this->run($request, $service, function () use ($request, $service, $input) { $service->cancel($input['id'], (int) $request->user()->id); return true; });
+        abort_unless($request->user()?->is_admin, 403);
+        return response()->json(['message' => 'machine_power_retired'], 410);
     }
     public function verify(Request $request, MachineCloudService $service)
     {

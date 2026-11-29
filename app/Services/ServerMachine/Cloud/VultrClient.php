@@ -35,20 +35,6 @@ class VultrClient extends JsonCloudClient
         return $row;
     }
 
-    public function power(MachineCloudAccount $account, string $id, string $action): void
-    {
-        $this->id($id); $this->action($action);
-        $this->request($account, 'POST', '/instances/' . $id . '/' . ['boot' => 'start', 'shutdown' => 'halt', 'reboot' => 'reboot'][$action]);
-    }
-
-    public function safety(MachineCloudAccount $account, string $id, int $since): array
-    {
-        $snapshot = $this->instance($account, $id);
-        if (!in_array($snapshot['status'], ['running', 'offline'], true)) throw new CloudException('provider_busy');
-        // No event-history claim: automatic recovery remains unavailable for this provider.
-        return [];
-    }
-
     protected function normalize(mixed $row): array
     {
         if (!is_array($row)) throw new CloudException('provider_invalid');
