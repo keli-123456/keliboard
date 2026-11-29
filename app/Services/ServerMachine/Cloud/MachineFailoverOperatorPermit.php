@@ -43,10 +43,15 @@ final class MachineFailoverOperatorPermit
     public static function requireEnabled(): void
     {
         if (!self::enabled()) throw new CloudException('orchestration_disabled');
-        foreach (self::LEGACY_SWITCHES as $key) if (config($key) !== false) throw new CloudException('operator_scope_changed');
+        self::requireLegacyClosed();
         $queue = config('queue.connections.' . MachineFailoverQueue::CONNECTION, []);
         if (($queue['driver'] ?? null) !== 'redis' || ($queue['retry_after'] ?? 0) <= MachineFailoverQueue::JOB_TIMEOUT
             || ($queue['block_for'] ?? null) !== null) throw new CloudException('runner_disabled');
+    }
+
+    public static function requireLegacyClosed(): void
+    {
+        foreach (self::LEGACY_SWITCHES as $key) if (config($key) !== false) throw new CloudException('operator_scope_changed');
     }
 
     public static function requireConsumer(): void

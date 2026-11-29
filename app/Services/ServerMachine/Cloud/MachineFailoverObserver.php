@@ -5,8 +5,10 @@ namespace App\Services\ServerMachine\Cloud;
 use App\Models\MachineCloudResource;
 use App\Models\MachineCloudTask;
 use App\Models\MachineFailoverObservation as Observation;
+use App\Models\MachineFailoverMember as Member;
 use App\Models\MachineFailoverPlan as Plan;
 use App\Models\MachineFailoverPolicy as Policy;
+use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask;
 use App\Models\ServerMachine;
 use App\Models\User;
@@ -47,12 +49,34 @@ class MachineFailoverObserver
     public function observe(int $id): array
     {
         if (config('machine_failover.observe_enabled') !== true) throw new CloudException('observation_disabled');
+        return $this->recordObservation($id);
+    }
+
+    public function collectOperator(): array
+    {
+        MachineFailoverOperatorPermit::requireLegacyClosed();
         if (!$this->available()) throw new CloudException('migration_required');
-        return Cache::lock('machine-failover:write', 60)->block(2, function () use ($id) {
+        $result = ['policies_checked' => 0, 'errors' => 0, 'executed' => false];
+        $ids = Policy::query()->where('slot', 'like', 'adopted-operator:%')
+            ->whereIn('id', Member::query()->where('enabled', true)->select('policy_id'))
+            ->whereIn('id', MachineOwnedInstance::query()->whereNotNull('active_policy_id')->select('active_policy_id'))
+            ->orderBy('id')->limit(100)->pluck('id');
+        foreach ($ids as $id) {
+            try { $this->recordObservation($id, operator: true); $result['policies_checked']++; }
+            catch (\Throwable) { $result['errors']++; }
+        }
+        return $result;
+    }
+
+    private function recordObservation(int $id, bool $operator = false): array
+    {
+        if (!$this->available()) throw new CloudException('migration_required');
+        return Cache::lock('machine-failover:write', 60)->block(2, function () use ($id, $operator) {
             $policy = Policy::query()->findOrFail($id);
             $lock = $policy->credential_group_id ? 'machine-cloud:credential-groups' : 'machine-cloud:account:' . $policy->account_id;
-            return Cache::lock($lock, 60)->block(2, fn () => DB::transaction(function () use ($id) {
+            return Cache::lock($lock, 60)->block(2, fn () => DB::transaction(function () use ($id, $operator) {
                 $policy = Policy::query()->whereKey($id)->lockForUpdate()->firstOrFail();
+                if ($operator && !$this->operatorSource($policy)) throw new CloudException('source_admission_not_pending');
                 $now = now()->getTimestamp();
                 $sample = $this->capture($policy, $now);
                 $previous = Observation::query()->where('policy_id', $id)->where('policy_revision', $policy->revision)->latest('id')->first();
@@ -106,7 +130,7 @@ class MachineFailoverObserver
 
     public function summary(Policy $policy, int $now): array
     {
-        $result = ['available' => $this->available(), 'collecting' => config('machine_failover.observe_enabled') === true,
+        $result = ['available' => $this->available(), 'collecting' => config('machine_failover.observe_enabled') === true || $this->operatorSource($policy),
             'evidence_current' => false, 'collection_pending' => false, 'pending_plan' => null,
             'observed_failures' => null, 'threshold_reached' => false, 'reason' => 'sample_not_collected', 'plan' => null, 'probe' => null];
         if (!$result['available']) return $result;
@@ -141,6 +165,13 @@ class MachineFailoverObserver
         return $result;
     }
 
+    private function operatorSource(Policy $policy): bool
+    {
+        return MachineFailoverSourceAdmission::managed($policy)
+            && Member::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->where('enabled', true)->exists()
+            && MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->where('policy_revision', $policy->revision)->where('status', 'active')->exists();
+    }
+
     private function capture(Policy $policy, int $now): array
     {
         $config = $this->probe->configuration();
@@ -152,9 +183,10 @@ class MachineFailoverObserver
             return array_replace($result, ['reason' => 'machine_identity_changed']);
         }
         $rows = $this->addresses->snapshots([$machine], true)[$machine->id] ?? [];
+        $active = null;
         if (Schema::hasTable('v2_machine_owned_instance')) {
-            $active = \App\Models\MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->value('installation_id');
-            if ($active !== null) $rows = isset($rows[$active]) ? [$active => $rows[$active]] : [];
+            $active = MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->first(['installation_id', 'version', 'binary_sha256', 'ip']);
+            if ($active) $rows = isset($rows[$active->installation_id]) ? [$active->installation_id => $rows[$active->installation_id]] : [];
         }
         $fresh = array_filter($rows, fn ($row) => is_int($row['at'] ?? null) && $row['at'] >= max((int) $policy->created_at, $now - $policy->stale_after_seconds) && $row['at'] <= $now);
         if (!$fresh) return array_replace($result, ['reason' => $rows ? 'agent_stale' : 'initialization_required']);
@@ -169,7 +201,17 @@ class MachineFailoverObserver
         ksort($ips);
         $result['ipv4'] = array_keys($ips);
         $result['installation_id'] = $id;
-        $result['context_key'] = $this->hash([$policy->revision, $config['revision'], $id, array_keys($ips)]);
+        $context = [$policy->revision, $config['revision'], $id, array_keys($ips)];
+        if (MachineFailoverSourceAdmission::managed($policy)) {
+            $runtime = $row['runtime'] ?? [];
+            $session = $runtime['observation_session'] ?? null;
+            if (!$active || !isset($ips[$active->ip]) || ($runtime['version'] ?? null) !== $active->version
+                || ($runtime['binary_sha256'] ?? null) !== $active->binary_sha256
+                || !is_string($session) || !preg_match('/^[a-f0-9]{32}$/D', $session))
+                return array_replace($result, ['reason' => 'source_unverified']);
+            $context[] = $session;
+        }
+        $result['context_key'] = $this->hash($context);
         if (!$ips) return array_replace($result, ['reason' => 'ipv4_missing']);
         if (!$config['enabled']) return array_replace($result, ['reason' => 'probe_disabled']);
         $raw = $this->probe->normalizeReport($row['entry_probe'] ?? null);

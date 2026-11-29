@@ -1,5 +1,5 @@
 [Unit]
-Description=Advance only an already authorized manual failover
+Description=Observe admitted sources and advance only authorized manual failovers
 ConditionPathExists=/etc/keliboard-failover/operator.env
 Requisite=keliboard-failover-operator.service
 After=keliboard-failover-operator.service
@@ -11,7 +11,7 @@ Group=keliboard-failover
 WorkingDirectory=/opt/keliboard-failover/current
 EnvironmentFile=/etc/keliboard-failover/operator.env
 Environment=APP_CONFIG_CACHE=/opt/keliboard-failover/current/bootstrap/cache/operator-config.php
-ExecStart=/usr/bin/php -d memory_limit=160M artisan machines:advance-operator-failover
+ExecStart=/usr/bin/php -d memory_limit=160M artisan machines:advance-operator-failover --observe-admitted
 CPUQuota=25%
 MemoryMax=192M
 MemorySwapMax=0

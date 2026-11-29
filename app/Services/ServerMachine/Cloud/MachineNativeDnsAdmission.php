@@ -35,7 +35,7 @@ class MachineNativeDnsAdmission
         $account = $task ? MachineCloudAccount::query()->find($task->account_id) : null;
         $resource = $instance->resource_id ? MachineCloudResource::query()->find($instance->resource_id) : null;
         $release = ServerMachineRelease::query()->find($instance->release_id);
-        if (!$task || !$machine?->is_active || !$account || !$resource || !$release || !$policy->isolation_confirmed
+        if (!$task || !$machine?->is_active || !$account || !$resource || !$policy->isolation_confirmed
             || $instance->policy_id !== $policy->id || $instance->active_policy_id !== $policy->id || $instance->status !== 'active'
             || $task->status !== 'accepted' || $task->machine_id !== $policy->machine_id || $task->slot !== $policy->slot
             || $task->installation_id !== $instance->installation_id || !$task->external_id || !$task->provider_created_at
@@ -45,7 +45,7 @@ class MachineNativeDnsAdmission
             || !is_string($resource->machine_authority) || !hash_equals($task->machine_authority, $resource->machine_authority)
             || $resource->provider !== $account->provider || $resource->account_id !== $account->id || $resource->external_id !== $task->external_id
             || $resource->provider_created_at !== $task->provider_created_at || $resource->auto_boot || $resource->armed || $resource->active_task_id
-            || $release->component !== 'kelinode-rs' || $release->binary_sha256 !== $instance->binary_sha256 || $release->version !== $instance->version)
+            || !MachineFailoverSourceAdmission::sourceReleaseMatches($instance, $task, $release))
             throw new CloudException('native_source_identity_changed');
         $ips = $this->ips($task->public_ips); $addresses = $this->addresses($ips, $instance->ip);
         if (array_diff($ips, $this->ips($resource->public_ips))) throw new CloudException('native_source_identity_changed');

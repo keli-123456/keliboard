@@ -23,9 +23,21 @@ final class MachineFailoverOperatorControl
     public function execute(array $policy, string $action, array $input): array
     {
         if (PHP_SAPI !== 'cli') throw new CloudException('operator_control_unavailable');
-        $this->policy($policy);
+        $sourceAction = in_array($action, ['source-review', 'source-admit'], true);
+        $this->policy($policy, $sourceAction);
         $admin = $policy['admin_id'];
         $this->registry->actor($admin);
+
+        if ($sourceAction) {
+            $this->keys($input, $action === 'source-review' ? [] : ['scope_sha256']);
+            $sources = app(MachineFailoverSourceAdmission::class);
+            $scope = array_intersect_key($policy, array_fill_keys([...self::IDS, 'source_binary_sha256'], true));
+            if ($action === 'source-review') return $sources->review($scope);
+            $sha = $input['scope_sha256'];
+            if (!is_string($sha) || !preg_match('/^[a-f0-9]{64}$/D', $sha))
+                throw new CloudException('invalid_operator_control_request');
+            return $sources->admit($scope, $sha);
+        }
 
         if ($action === 'scope' || $action === 'issue') {
             $this->keys($input, $action === 'scope' ? ['expires_at', 'evidence_sha256'] : ['expires_at', 'evidence_sha256', 'proof']);
@@ -68,13 +80,18 @@ final class MachineFailoverOperatorControl
         };
     }
 
-    private function policy(array $policy): void
+    private function policy(array $policy, bool $sourceAction): void
     {
-        $this->keys($policy, [...self::IDS, ...self::KEYS, 'old_writer']);
+        $plain = array_diff_key($policy, ['source_binary_sha256' => true]);
+        // The root-owned source scope can be staged before independent handover keys exist.
+        if (!$sourceAction || count($plain) !== count(self::IDS)) $this->keys($plain, [...self::IDS, ...self::KEYS, 'old_writer']);
+        else $this->keys($plain, self::IDS);
+        if (array_key_exists('source_binary_sha256', $policy) && (!is_string($policy['source_binary_sha256'])
+            || !preg_match('/^[a-f0-9]{64}$/D', $policy['source_binary_sha256']))) throw new CloudException('operator_scope_changed');
         foreach (self::IDS as $key) {
             if (!is_int($policy[$key]) || $policy[$key] < 1) throw new CloudException('operator_scope_changed');
         }
-        if ($policy['machine_id'] === 17 || !in_array($policy['old_writer'], ['tanzhen', 'manual'], true))
+        if ($policy['machine_id'] === 17 || array_key_exists('old_writer', $policy) && !in_array($policy['old_writer'], ['tanzhen', 'manual'], true))
             throw new CloudException('operator_scope_changed');
     }
 
@@ -109,7 +126,7 @@ final class MachineFailoverOperatorControl
         $member = $snapshot['members'][0] ?? [];
         if (count($snapshot['members']) !== 1 || ($member['machine_id'] ?? null) !== $policy['machine_id']
             || ($member['id'] ?? null) !== $policy['member_id'] || MachineFailoverExistingSource::isDraftSlot($member['policy']['slot'] ?? '')
-            || $snapshot['service']['max_parallel'] !== 1 || $snapshot['service']['attempt_limit'] !== 1)
+            || $snapshot['service']['max_parallel'] !== 1 || !in_array($snapshot['service']['attempt_limit'], [1, 2], true))
             throw new CloudException('operator_scope_changed');
         $release = Release::query()->useWritePdo()->find($policy['release_id']);
         if (!$release || $release->status !== Release::STATUS_ACTIVE) throw new CloudException('release_unavailable');
