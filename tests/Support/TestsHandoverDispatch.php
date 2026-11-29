@@ -39,16 +39,20 @@ trait TestsHandoverDispatch
         (require base_path('database/migrations/2026_11_18_010000_add_machine_failover_handover_receipts.php'))->up();
     }
 
-    private function issueHandover(int $service, int $revision): string
+    private function issueHandover(int $service, int $revision, bool $createSchema = true, bool $operator = false): string
     {
-        $this->handoverSchema();
+        if ($createSchema) $this->handoverSchema();
         HandoverEvidenceFixture::trust();
         $registry = app(MachineFailoverServiceRegistry::class);
         $scope = ['service_id' => $service, 'service_revision' => $revision,
             'context_hash' => $registry->fingerprint($registry->snapshot($service, $revision)),
             'release' => $this->release->only(['id', 'component', 'platform', 'version', 'sha256', 'binary_sha256']),
             'evidence_sha256' => hash('sha256', 'fixture stopped old writer'), 'expires_at' => time() + 600];
-        return app(MachineFailoverHandover::class)->issue($scope, $this->admin->id, HandoverEvidenceFixture::stop($scope, $this->admin->id));
+        $mode = $operator ? MachineFailoverOperatorPermit::MODE : null;
+        $authority = $operator ? MachineFailoverHandoverEvidence::hash(HandoverEvidenceFixture::publicKeys()) : null;
+        $bound = $operator ? ['launch_mode' => $mode, 'authority_sha256' => $authority] : [];
+        return app(MachineFailoverHandover::class)->issue($scope, $this->admin->id,
+            HandoverEvidenceFixture::stop($scope + $bound, $this->admin->id), $mode, $authority);
     }
 
     private function handoverStart(string $dns = 'single'): array
@@ -64,13 +68,13 @@ trait TestsHandoverDispatch
         app(MachineFailoverHandover::class)->revoke(Grant::query()->firstOrFail()->id, $this->admin->id);
     }
 
-    private function operatorService(bool $issue = true): array
+    private function operatorService(bool $issue = true, int $attempts = 1): array
     {
         $this->nodeReadiness = true; $this->runtimeSchema(); $this->enable();
-        $fixture = $this->fixtures[0];
         $service = app(MachineFailoverServiceRegistry::class)->save(['name' => 'Operator fixture', 'max_parallel' => 1,
-            'attempt_limit' => 1, 'members' => [['policy_id' => $fixture['policy']->id, 'policy_revision' => $fixture['policy']->revision,
-                'name' => $fixture['machine']->name, 'priority' => 1, 'enabled' => true]]], $this->admin->id);
+            'attempt_limit' => $attempts, 'members' => array_map(fn ($f) => ['policy_id' => $f['policy']->id,
+                'policy_revision' => $f['policy']->revision, 'name' => $f['machine']->name,
+                'priority' => $f['machine']->id, 'enabled' => true], $this->fixtures)], $this->admin->id);
         $this->handoverSchema();
         if ($issue) $this->operatorIssue($service);
         $this->enableOperatorWorker();
@@ -280,6 +284,141 @@ trait TestsHandoverDispatch
         Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
         self::assertCount(1, $this->posts);
         self::assertSame(0, $this->dnsWrites);
+    }
+
+    private function operatorRetryStarted(bool $recordSet): array
+    {
+        $this->bindTestSettings(['app_url' => 'https://panel.example.test', 'server_entry_probe_enable' => true,
+            'server_entry_probe_interval' => 5, 'server_entry_probe_targets' => ['1.1.1.1', '9.9.9.9', '8.8.8.8', '208.67.222.222']]);
+        $a = $this->fixtures[0];
+        $this->fixtures[] = $b = $this->fixture(2);
+        $at = time();
+        $this->sourceReport($b, true, $at - 1);
+        $this->sourceReport($a, true, $at - 14);
+        $this->sourceReport($a, false, $at - 9);
+        $launch = function (int $service, int $revision) use ($a, $at) {
+            $operator = app(MachineFailoverOperator::class);
+            $preview = fn () => $operator->preview($service, $revision, $this->admin->id);
+            self::assertSame('operator_no_eligible_members', $preview()['blocker']);
+            self::assertCount(0, $this->posts);
+            $this->sourceReport($a, false, $at - 4);
+            $confirmation = $preview();
+            self::assertNull($confirmation['blocker'], json_encode($confirmation));
+            return $operator->start($service, $confirmation['confirmation'], $this->admin->id);
+        };
+        if ($recordSet) {
+            $this->nodeReadiness = true;
+            $this->runtimeSchema();
+            $accepted = $this->startSets(['A'], 'aliyun', legacyDns: false, operatorRetry: function ($service, $sets) use ($launch) {
+                $revision = $sets['service_revision'];
+                $this->issueHandover($service['id'], $revision, operator: true);
+                $this->enableOperatorWorker();
+                return $launch($service['id'], $revision);
+            });
+        } else {
+            $service = $this->operatorService(issue: false, attempts: 2);
+            $this->issueHandover($service['id'], $service['revision'], createSchema: false, operator: true);
+            $accepted = $launch($service['id'], $service['revision']);
+        }
+        $run = ['id' => $accepted['execution_id']];
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
+        $task = $this->task();
+        self::assertSame('waiting_initialization', $task->status);
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
+        $task->refresh();
+        $task->fill(['dispatched_at' => $at - 30])->save();
+        $this->retryClock = new class extends \App\Services\ServerMachine\Cloud\MachineCandidateRetry {
+            public int $at;
+            protected function clock(): int { return $this->at; }
+        };
+        $this->retryClock->at = time();
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
+        $this->report($a, $task, $task->public_ips[0], false, $at - 8);
+        $run = $this->operatorTick($run);
+        self::assertSame('checking_ipv4', $run['members'][0]['phase'], json_encode($run));
+        self::assertSame(1, $run['members'][0]['attempts'][0]['candidate_retry']['failures']);
+        $run = $this->operatorTick($run);
+        self::assertSame(1, $run['members'][0]['attempts'][0]['candidate_retry']['failures']);
+        self::assertSame(0, $this->candidateDeletes);
+        $this->report($a, $task, $task->public_ips[0], false, $at - 3);
+        $run = $this->operatorTick($run);
+        self::assertSame('confirming_candidate_cleanup', $run['members'][0]['phase'], json_encode($run));
+        self::assertSame(1, $this->candidateDeletes);
+        self::assertSame(0, $this->dnsWrites);
+        self::assertCount(1, $this->posts);
+        return $run;
+    }
+
+    public static function operatorRetryDnsModes(): array { return ['owned A' => [false], 'Aliyun A set' => [true]]; }
+
+    #[DataProvider('operatorRetryDnsModes')]
+    public function test_operator_mainflow_cleans_unreachable_candidate_then_updates_only_the_selected_member_dns(bool $recordSet): void
+    {
+        $run = $this->operatorRetryStarted($recordSet);
+        $first = $this->task();
+        $original = $this->records;
+        self::assertArrayNotHasKey((int) $first->external_id, $this->remote);
+        $run = $this->operatorTick($run);
+        self::assertCount(1, $run['members'][0]['attempts'][0]['candidate_retry']['absent_at']);
+        $run = $this->operatorTick($run);
+        self::assertCount(1, $run['members'][0]['attempts'][0]['candidate_retry']['absent_at']);
+        $this->retryClock->at += 10;
+        $run = $this->operatorTick($run);
+        self::assertSame('candidate_retry_cooldown', $run['members'][0]['phase'], json_encode($run));
+        self::assertCount(2, $run['members'][0]['attempts'][0]['candidate_retry']['absent_at']);
+        $run = $this->operatorTick($run);
+        self::assertCount(1, $this->posts);
+        self::assertSame($original, $this->records);
+        $this->finishCandidateCooldown();
+        $run = $this->operatorTick($run);
+        $second = $this->task();
+        self::assertSame('waiting_initialization', $run['members'][0]['phase'], json_encode($run));
+        self::assertNotSame($first->external_id, $second->external_id);
+        self::assertSame($first->account_id, $second->account_id);
+        self::assertCount(2, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+        $this->runtimeReady($run);
+        $run = $this->operatorTick($run);
+        self::assertSame('awaiting_dns', $run['members'][0]['phase'], json_encode($run));
+        for ($i = 0; $i < 12 && $run['status'] === 'running'; $i++) $run = $this->operatorTick($run);
+        self::assertSame('completed', $run['status'], json_encode($run));
+        self::assertSame(1, $this->dnsWrites);
+        self::assertSame(1, $this->candidateDeletes);
+        $records = $original;
+        $addressKey = $recordSet ? 'Value' : 'content';
+        $matched = 0;
+        foreach ($records as &$record) {
+            if (($record[$addressKey] ?? null) !== $this->fixtures[0]['sourceIp']) continue;
+            $record[$addressKey] = $second->public_ips[0];
+            $matched++;
+        }
+        unset($record);
+        self::assertSame(1, $matched);
+        self::assertSame($records, $this->records);
+        self::assertSame(2, Attempt::query()->count());
+        self::assertFalse(config('machine_failover.allow_candidate_retry'));
+        self::assertFalse(config('machine_failover.allow_rotation'));
+        self::assertFalse(config('machine_provision.allow_live'));
+        if ($recordSet) {
+            $child = DnsRun::query()->sole();
+            $engine = app(\App\Services\ServerMachine\Dns\MachineDnsRecordSetExecution::class);
+            $this->code('orchestration_disabled', fn () => $engine->tick($child->id, $this->admin->id));
+        }
+        Bus::assertNotDispatched(MachineFailoverRunJob::class);
+    }
+
+    public function test_operator_mainflow_revoked_after_delete_cannot_create_or_publish_again(): void
+    {
+        $run = $this->operatorRetryStarted(false);
+        $original = $this->records;
+        $this->revokeHandover();
+        $this->retryClock->at += 311;
+        $this->runner()->advanceOperator();
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
+        self::assertNotSame('running', Execution::query()->findOrFail($run['id'])->status);
+        self::assertCount(1, $this->posts);
+        self::assertSame(1, $this->candidateDeletes);
+        self::assertSame($original, $this->records);
     }
 
     public function test_operator_ticket_is_bound_to_one_run_while_the_legacy_switches_stay_closed(): void

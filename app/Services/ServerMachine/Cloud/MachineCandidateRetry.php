@@ -29,8 +29,24 @@ class MachineCandidateRetry
 
     private function allowed(int $policy): bool
     {
+        $operator = MachineFailoverOperatorPermit::current();
+        if ($operator) {
+            MachineFailoverOperatorPermit::requireEnabled();
+            return $operator->allowsPolicy($policy);
+        }
+        return $this->legacyAllowed($policy);
+    }
+
+    private function legacyAllowed(int $policy): bool
+    {
         return config('machine_failover.allow_candidate_retry') === true
             && in_array($policy, config('machine_failover.allowed_candidate_retry_policy_ids', []), true);
+    }
+
+    public function sampling(Member $member, bool $operator): bool
+    {
+        return $member->phase === 'checking_ipv4' && isset($member->payload[self::KEY])
+            && ($operator ? MachineFailoverOperatorPermit::enabled() : $this->legacyAllowed($member->policy_id));
     }
 
     public function pending(Attempt $attempt): bool

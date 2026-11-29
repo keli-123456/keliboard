@@ -20,7 +20,7 @@ final class MachineFailoverOperatorPermit
     public const MODE = 'operator_v1';
     private const WORK = ['runner', 'advance', 'context', 'native_task', 'queue', 'node_readiness', 'dns_readback', 'dns_write',
         'native_address_verify', 'native_address_read', 'native_dns_admission', 'native_dns_prepare', 'native_dns_binding', 'native_dns_complete',
-        'dns_set_start', 'dns_set_advance', 'dns_set_transport', 'dns_set_read', 'dns_set_write'];
+        'candidate_cleanup', 'candidate_retry', 'dns_set_start', 'dns_set_advance', 'dns_set_transport', 'dns_set_read', 'dns_set_write'];
     private const LEGACY_SWITCHES = ['machine_failover.runner_enabled', 'machine_failover.admission_enabled', 'machine_failover.allow_replacement',
         'machine_failover.allow_rotation', 'machine_failover.allow_candidate_retry', 'machine_provision.allow_live',
         'machine_acceptance.allow_readiness', 'machine_acceptance.allow_verification', 'machine_acceptance.allow_dns'];

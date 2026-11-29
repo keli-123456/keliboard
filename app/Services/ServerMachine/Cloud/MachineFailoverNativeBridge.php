@@ -108,7 +108,7 @@ class MachineFailoverNativeBridge
                 $rows[] = ['member_id' => $match[0]['id'], 'policy_id' => $policy->id, 'policy_revision' => $policy->revision, 'plan_id' => $id,
                     'episode_key' => $source['episode_key'], 'payload' => ['source' => $source, 'priority' => $match[0]['priority'],
                         'source_instance_id' => $active->id] + $dnsPayload
-                        + (($retry = $operator ? null : app(MachineCandidateRetry::class)->pin($policy, $workflow)) === null ? [] : ['candidate_retry' => $retry])];
+                        + (($retry = app(MachineCandidateRetry::class)->pin($policy, $workflow)) === null ? [] : ['candidate_retry' => $retry])];
             }
             if ($admission !== null) app(MachineFailoverAdmission::class)->assertStart($admission, $snapshot, $release, array_column($rows, 'episode_key', 'plan_id'));
             $run = Execution::query()->create(['id' => (string) Str::uuid(), 'service_id' => $service, 'service_revision' => $revision,
