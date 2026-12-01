@@ -91,7 +91,7 @@ final class MachineFailoverOperatorControl
         foreach (self::IDS as $key) {
             if (!is_int($policy[$key]) || $policy[$key] < 1) throw new CloudException('operator_scope_changed');
         }
-        if ($policy['machine_id'] === 17 || array_key_exists('old_writer', $policy) && !in_array($policy['old_writer'], ['tanzhen', 'manual'], true))
+        if (array_key_exists('old_writer', $policy) && !in_array($policy['old_writer'], ['tanzhen', 'manual'], true))
             throw new CloudException('operator_scope_changed');
     }
 

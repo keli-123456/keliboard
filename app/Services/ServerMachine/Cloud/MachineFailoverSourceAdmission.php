@@ -106,7 +106,7 @@ final class MachineFailoverSourceAdmission
         $this->registry->actor($scope['admin_id']);
         $snapshot = $this->registry->snapshot($scope['service_id'], $scope['service_revision']);
         $member = MachineFailoverMember::query()->where('service_id', $scope['service_id'])->where('enabled', true)->find($scope['member_id']);
-        if (!$member || $member->machine_id !== $scope['machine_id'] || $member->machine_id === 17
+        if (!$member || $member->machine_id !== $scope['machine_id']
             || MachineFailoverExecution::query()->where('service_id', $scope['service_id'])->exists()
             || MachineFailoverRun::query()->where('service_id', $scope['service_id'])->where('status', 'running')->exists()
             || MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists())

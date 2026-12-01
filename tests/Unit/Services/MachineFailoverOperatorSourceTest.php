@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Unit\Services;
 
 use App\Models\MachineCloudResource;
+use App\Models\MachineFailoverHandoverGrant;
 use App\Models\MachineFailoverObservation;
 use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask;
@@ -12,6 +13,7 @@ use App\Models\ServerMachine;
 use App\Models\ServerMachineRelease;
 use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\MachineFailoverExistingSource;
+use App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence;
 use App\Services\ServerMachine\Cloud\MachineFailoverObserver;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorControl;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
@@ -21,19 +23,26 @@ use App\Services\ServerMachine\MachineEntryProbe;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Support\HandoverEvidenceFixture;
 
 final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
 {
-    public static function sourceKinds(): array { return ['distributed' => [false], 'private' => [true]]; }
+    public static function sourceKinds(): array
+    {
+        return ['17 distributed' => [17, false], '17 private' => [17, true],
+            '41 distributed' => [41, false], '41 private' => [41, true]];
+    }
 
     #[DataProvider('sourceKinds')]
-    public function test_operator_adopts_and_observes_only_a_verified_existing_source_without_enabling_writes(bool $private): void
+    public function test_operator_adopts_and_observes_only_a_verified_existing_source_without_enabling_writes(int $machineId, bool $private): void
     {
         foreach (['2026_11_07_180000_create_machine_failover_native_journal.php', '2026_11_18_000000_create_machine_failover_handover_grants.php',
             '2026_06_12_000002_create_v2_server_machine_release_table.php', '2026_07_14_000001_add_binary_sha256_to_server_machine_release.php'] as $file)
             (require base_path('database/migrations/' . $file))->up();
         config(['app.key' => str_repeat('x', 32)]);
-        $machine = ServerMachine::query()->create(['name' => 'Synthetic existing source', 'token' => 'existing-fixture', 'is_active' => true]);
+        $machine = new ServerMachine(['name' => 'Synthetic existing source', 'token' => 'existing-fixture', 'is_active' => true]);
+        $machine->id = $machineId;
+        $machine->save();
         $release = ServerMachineRelease::query()->create(['component' => 'kelinode-rs', 'version' => 'v0.1.388', 'platform' => 'linux-x86_64',
             'manifest_path' => 'fixture/manifest.json', 'archive_path' => 'fixture/node.tar.gz',
             'sha256' => str_repeat('a', 64), 'binary_sha256' => str_repeat('b', 64), 'status' => 'active']);
@@ -66,6 +75,9 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         $input = ['service_id' => $service['id'], 'service_revision' => 1, 'member_id' => $service['members'][0]['id'],
             'machine_id' => $machine->id, 'release_id' => $release->id, 'admin_id' => $this->admin->id];
         $control = app(MachineFailoverOperatorControl::class);
+        $wrongScope = array_replace($input, ['machine_id' => $this->machines[0]->id]);
+        try { $control->execute($wrongScope, 'source-review', []); self::fail('The selected source must match the service member.'); }
+        catch (CloudException $error) { self::assertSame('operator_scope_changed', $error->getMessage()); }
         try { $control->execute($input, 'issue', []); self::fail('Admission scope cannot issue a writer grant.'); }
         catch (CloudException $error) { self::assertSame('invalid_operator_control_request', $error->getMessage()); }
         if ($private) {
@@ -83,7 +95,19 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         $result = $control->execute($input, 'source-admit', ['scope_sha256' => $checked['scope_sha256']]);
         self::assertTrue($result['admitted']);
         self::assertFalse($result['dispatched']);
+        self::assertSame($machineId, $result['machine_id']);
         self::assertSame(2, $result['service_revision']);
+        $trust = HandoverEvidenceFixture::publicKeys();
+        $stop = $trust[MachineFailoverHandoverEvidence::STOP];
+        $closure = $trust[MachineFailoverHandoverEvidence::CLOSE];
+        $handoverPolicy = array_replace($input, ['service_revision' => $result['service_revision'],
+            'stop_issuer' => array_key_first($stop), 'stop_public_key' => reset($stop),
+            'closure_issuer' => array_key_first($closure), 'closure_public_key' => reset($closure), 'old_writer' => 'manual']);
+        $scope = $control->execute($handoverPolicy, 'scope',
+            ['expires_at' => $this->clock + 300, 'evidence_sha256' => str_repeat('e', 64)])['scope'];
+        self::assertSame($service['id'], $scope['service_id']);
+        self::assertSame($result['service_revision'], $scope['service_revision']);
+        self::assertSame(0, MachineFailoverHandoverGrant::query()->count()); // Preparing scope does not grant write access.
         $instance = MachineOwnedInstance::query()->where('policy_id', $policy->id)->sole();
         $task = MachineProvisionTask::query()->findOrFail($instance->task_id);
         self::assertSame($private ? 0 : $release->id, $instance->release_id);
