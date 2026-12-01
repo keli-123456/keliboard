@@ -12,6 +12,7 @@ use App\Models\MachineProvisionTask;
 use App\Models\ServerMachine;
 use App\Models\User;
 use App\Services\ServerMachine\Cloud\CloudException;
+use App\Services\ServerMachine\Cloud\MachineFailoverAttention;
 use App\Services\ServerMachine\Cloud\MachineFailoverObserver;
 use App\Services\ServerMachine\Cloud\MachineFailoverPolicyService;
 use App\Services\ServerMachine\MachineAddressInventory;
@@ -117,6 +118,42 @@ class MachineFailoverObserverTest extends TestCase
         $this->assertSame(['reachable', 'unreachable'], array_column($view['probe']['targets'], 'status'));
         $this->assertNull($view['observed_failures']); $this->assertFalse($view['threshold_reached']);
         $this->assertSame(0, Observation::query()->count()); $this->assertSame(0, Plan::query()->count()); Http::assertNothingSent();
+    }
+
+    public function test_dashboard_flags_a_stalled_collector_only_with_fresh_matching_runtime_evidence(): void
+    {
+        (require base_path('database/migrations/2026_11_07_140000_create_machine_failover_services.php'))->up();
+        $id = DB::table('v2_machine_failover_service')->insertGetId(['name' => 'Synthetic service', 'updated_by' => $this->admin->id,
+            'created_at' => $this->clock, 'updated_at' => $this->clock]);
+        DB::table('v2_machine_failover_member')->insert(['service_id' => $id, 'policy_id' => $this->policy->id,
+            'policy_revision' => $this->policy->revision, 'machine_id' => $this->machine->id, 'name' => 'A', 'priority' => 1,
+            'created_at' => $this->clock, 'updated_at' => $this->clock]);
+        $summary = fn () => app(MachineFailoverAttention::class)->report($this->admin->id);
+        $this->report(true);
+        $this->assertSame([], $summary()['items']); // There is no evidence of a previously running collector.
+        $this->observe();
+        $this->tick(); $this->report();
+        $this->assertSame([], $summary()['items']);
+
+        $this->tick(180); $this->report();
+        DB::enableQueryLog();
+        try {
+            $result = $summary();
+            foreach (DB::getQueryLog() as $query) $this->assertMatchesRegularExpression('/^(select|pragma)\b/i', $query['query']);
+        } finally { DB::disableQueryLog(); }
+        $this->assertSame([['id' => $id, 'name' => 'Synthetic service', 'running' => null,
+            'collection_interrupted' => true, 'configuration' => []]], $result['items']);
+        $this->assertSame(1, Observation::query()->count());
+        $this->assertSame(0, Plan::query()->count());
+
+        $this->tick(); $this->report(ip: '8.8.4.4');
+        $changed = $summary();
+        $this->assertSame([], $changed['items']);
+        $this->assertTrue($changed['collection_unconfirmed']);
+        $this->tick(); $this->report(); $this->observe();
+        $this->assertSame([], $summary()['items']);
+        $this->assertFalse($summary()['collection_unconfirmed']);
+        Http::assertNothingSent(); Bus::assertNothingDispatched();
     }
 
     public function test_all_failed_readonly_view_requires_collected_threshold_and_recovers_on_any_success(): void

@@ -13,6 +13,7 @@ use App\Models\MachineFailoverService as Service;
 use App\Models\ServerMachine;
 use App\Models\User;
 use App\Services\ServerMachine\Cloud\CloudException;
+use App\Services\ServerMachine\Cloud\MachineFailoverAttention;
 use App\Services\ServerMachine\Cloud\MachineFailoverPolicyService;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
 use App\Services\ServerMachine\Cloud\MachineFailoverSimulation;
@@ -135,6 +136,8 @@ class MachineFailoverServicesTest extends TestCase
             (require base_path('database/migrations/' . $migration))->up();
         $started = time() - 120;
         $run = $this->start();
+        $attention = fn () => app(MachineFailoverAttention::class)->report($this->admin->id)['items'];
+        $this->assertSame([], $attention());
         $native = '90000000-0000-4000-8000-000000000001';
         DB::table('v2_machine_failover_execution')->insert(['id' => $native, 'service_id' => $this->service['id'], 'service_revision' => 1,
             'admin_id' => $this->admin->id, 'request_key' => 'private-intent', 'context_hash' => 'private-context', 'intent_hash' => 'private-hash',
@@ -153,13 +156,33 @@ class MachineFailoverServicesTest extends TestCase
         $this->assertSame(['mode' => 'native', 'status' => 'running', 'service_revision' => 1, 'phase' => 'waiting_agent',
             'done' => 1, 'total' => 2, 'updated_at' => $started + 30], $row['activity']);
         $this->assertStringNotContainsString('private-', json_encode($row['activity'], JSON_THROW_ON_ERROR));
+        $this->assertSame([['id' => $this->service['id'], 'name' => 'Synthetic service', 'running' => 'running',
+            'collection_interrupted' => false, 'configuration' => []]], $attention());
 
         DB::table('v2_machine_failover_runtime')->insert(['execution_id' => $native, 'stop_requested_at' => $started + 40,
             'created_at' => $started, 'updated_at' => $started + 41]);
         $stopping = $this->registry->overview()['services'][0]['activity'];
         $this->assertSame(['stopping', null, $started + 41], [$stopping['status'], $stopping['phase'], $stopping['updated_at']]);
+        $this->assertSame('stopping', $attention()[0]['running']);
         DB::table('v2_machine_failover_execution')->where('id', $native)->update(['status' => 'needs_review']);
         $this->assertSame('simulation', $this->registry->overview()['services'][0]['activity']['mode']);
+        $this->untouched();
+    }
+
+    public function test_dashboard_attention_only_reports_incomplete_services_and_requires_an_admin(): void
+    {
+        $empty = $this->registry->save(['name' => 'Empty service', 'max_parallel' => 1, 'attempt_limit' => 1, 'members' => []], $this->admin->id);
+        Policy::query()->whereKey($this->policies[0]['id'])->update(['dns_credential_id' => null]);
+        $attention = app(MachineFailoverAttention::class);
+        $request = Request::create('/cloud/failover/services/attention');
+        $request->setUserResolver(fn () => $this->admin);
+        $response = app(MachineFailoverServiceController::class)->attention($request, $attention);
+        $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
+        $items = collect($response->getData(true)['data']['items'])->keyBy('id');
+        $this->assertSame(['members_missing'], $items[$empty['id']]['configuration']);
+        $this->assertSame(['dns_missing'], $items[$this->service['id']]['configuration']);
+        $nonAdmin = User::query()->create(['is_admin' => false]);
+        $this->code('permission_revoked', fn () => $attention->report($nonAdmin->id));
         $this->untouched();
     }
 

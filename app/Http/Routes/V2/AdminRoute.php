@@ -162,6 +162,7 @@ class AdminRoute
                 $router->post('/cloud/account/health/verify', [\App\Http\Controllers\V2\Admin\Server\MachineCredentialHealthController::class, 'verify']);
                 $router->get('/cloud/failover', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverController::class, 'fetch']);
                 $router->get('/cloud/failover/services', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'fetch']);
+                $router->get('/cloud/failover/services/attention', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'attention']);
                 $router->post('/cloud/failover/services/save', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'save']);
                 $router->post('/cloud/failover/services/source-member', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'addSourceMember']);
                 $router->post('/cloud/failover/services/drop', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'drop']);

@@ -3,6 +3,7 @@ namespace App\Http\Controllers\V2\Admin\Server;
 
 use App\Http\Controllers\Controller;
 use App\Services\ServerMachine\Cloud\CloudException;
+use App\Services\ServerMachine\Cloud\MachineFailoverAttention;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
 use App\Services\ServerMachine\Cloud\MachineFailoverSimulation;
 use App\Services\ServerMachine\Cloud\MachineFailoverShadow;
@@ -11,6 +12,11 @@ use Illuminate\Http\Request;
 
 class MachineFailoverServiceController extends Controller
 {
+    public function attention(Request $request, MachineFailoverAttention $attention)
+    {
+        return $this->run($request, fn ($admin) => $attention->report($admin))->header('Cache-Control', 'private, no-store');
+    }
+
     private function run(Request $request, callable $work)
     {
         abort_unless($request->user()?->is_admin && !$request->user()->banned, 403);
