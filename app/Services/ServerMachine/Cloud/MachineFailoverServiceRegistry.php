@@ -156,7 +156,9 @@ class MachineFailoverServiceRegistry
             $linked = Member::query()->where('machine_id', $policy->machine_id)->orWhere('policy_id', $policy->id)->first();
             if ($linked && (!$policyId || $linked->service_id !== $id || $linked->machine_id !== $policy->machine_id
                 || $linked->policy_id !== $policyId)) throw new CloudException('member_in_use');
-            if ($linked && $linked->policy_revision !== $policy->revision - 1) throw new CloudException('member_policy_changed');
+            // Policy saving already verified the editor's expected revision. Rebind the same member
+            // after an older, separately saved policy edit, but never downgrade its revision.
+            if ($linked && $linked->policy_revision >= $policy->revision) throw new CloudException('member_policy_changed');
             $provider = app(MachineFailoverCredentials::class)->provider($policy);
             if ($provider === null || !MachineProvisionProviders::templateSupported($provider, $policy->region, $policy->size, $policy->image)) {
                 throw new CloudException('template_unsupported');

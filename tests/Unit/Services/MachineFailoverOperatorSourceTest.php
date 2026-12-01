@@ -35,6 +35,8 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             '41 distributed' => [41, false], '41 private' => [41, true],
             '17 existing retry' => [17, false, 'retry'], '17 enabled on save' => [17, false, 'enable'],
             '17 saved existing member' => [17, false, 'edit'], '17 configuration drift' => [17, false, 'drift'],
+            '17 policy newer than saved member' => [17, false, 'edit-stale'],
+            '17 member revision must not be downgraded' => [17, false, 'edit-future'],
             '41 new member' => [41, false, 'add']];
     }
 
@@ -139,7 +141,30 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             } else {
                 $draft = $policy->only(['name', 'machine_id', 'account_id', 'region', 'size', 'image', 'failure_threshold',
                     'stale_after_seconds', 'cooldown_seconds', 'daily_limit', 'dns_credential_id', 'dns_hostname', 'isolation_confirmed']);
-                if ($flow === 'edit') $draft += ['id' => $policy->id, 'expected_revision' => 1];
+                if ($flow === 'edit-stale') {
+                    $policy->update(['revision' => 2]);
+                    $before = $registry->retrySourceMonitoring($sourceRequest, $this->admin->id);
+                    self::assertSame('member_policy_changed', $before['members'][0]['source_monitoring_error']);
+                    self::assertFalse(MachineOwnedInstance::query()->where('policy_id', $policy->id)->exists());
+                    Http::assertNothingSent();
+                }
+                if ($flow === 'edit-future') {
+                    DB::table('v2_machine_failover_member')->where('id', $input['member_id'])->update(['policy_revision' => 3]);
+                    $draft += ['id' => $policy->id, 'expected_revision' => 1];
+                    try {
+                        $registry->addSourceMember(['service_id' => $service['id'], 'expected_revision' => 1, 'policy' => $draft], $this->admin->id, true);
+                        self::fail('A newer member revision must not be overwritten.');
+                    } catch (CloudException $error) {
+                        self::assertSame('member_policy_changed', $error->getMessage());
+                    }
+                    self::assertSame(1, $policy->fresh()->revision);
+                    self::assertSame(3, (int) DB::table('v2_machine_failover_member')->where('id', $input['member_id'])->value('policy_revision'));
+                    self::assertFalse(MachineOwnedInstance::query()->where('policy_id', $policy->id)->exists());
+                    self::assertFalse(MachineProvisionTask::query()->where('machine_id', $machineId)->exists());
+                    Bus::assertNothingDispatched();
+                    return;
+                }
+                if (in_array($flow, ['edit', 'edit-stale'], true)) $draft += ['id' => $policy->id, 'expected_revision' => $policy->revision];
                 $saved = $registry->addSourceMember(['service_id' => $service['id'], 'expected_revision' => 1, 'policy' => $draft], $this->admin->id, true);
                 $policy = $policy->newQuery()->where('machine_id', $machineId)->sole();
             }
@@ -148,6 +173,8 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             self::assertCount(1, $saved['members']);
             $row = $saved['members'][0];
             self::assertSame('registered', $row['source_monitoring']);
+            self::assertTrue($row['policy_current']);
+            self::assertSame($policy->fresh()->revision, $row['policy_revision']);
             self::assertSame($machineId, $row['machine_id']);
             if ($flow !== 'add') self::assertSame($input['member_id'], $row['id']);
             else $input['member_id'] = $row['id'];
