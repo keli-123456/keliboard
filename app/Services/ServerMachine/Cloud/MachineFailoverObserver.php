@@ -284,7 +284,7 @@ class MachineFailoverObserver
         $blockers[] = 'pricing_unverified';
         $blockers = array_values(array_unique($blockers)); sort($blockers);
         $guard = $this->hash([$blockers, $attempts, $lastDispatch, $selection]);
-        $previous = Plan::query()->where('policy_id', $policy->id)->latest('id')->first();
+        $previous = Plan::query()->where('policy_id', $policy->id)->where('status', '!=', MachineFailoverPlannedReplacement::MODE)->latest('id')->first();
         if ($previous && $previous->status === 'blocked' && ($previous->evidence['episode_key'] ?? null) === $episode
             && ($previous->evidence['guard_key'] ?? null) === $guard) return;
         Plan::query()->where('policy_id', $policy->id)->where('status', 'blocked')
@@ -307,10 +307,12 @@ class MachineFailoverObserver
     {
         foreach ([[Observation::class, 'observed_at', 'sample_history_limit', 500], [Plan::class, 'created_at', 'plan_history_limit', 100]] as [$model, $time, $setting, $default]) {
             $limit = max(50, min(2000, (int) config('machine_failover.' . $setting, $default)));
-            $old = $model::query()->where('policy_id', $id)->latest('id')->skip($limit)->take(100)->pluck('id');
-            $expired = $model::query()->where('policy_id', $id)->where($time, '<', $now - max(1, min(30, (int) config('machine_failover.history_days', 7))) * 86400)
-                ->where('id', '!=', $model::query()->where('policy_id', $id)->max('id'))->limit(100)->pluck('id');
-            $model::query()->whereIn('id', $old->merge($expired))->delete();
+            $history = $model::query()->where('policy_id', $id)
+                ->when($model === Plan::class, fn ($q) => $q->where('status', '!=', MachineFailoverPlannedReplacement::MODE));
+            $old = (clone $history)->latest('id')->skip($limit)->take(100)->pluck('id');
+            $expired = (clone $history)->where($time, '<', $now - max(1, min(30, (int) config('machine_failover.history_days', 7))) * 86400)
+                ->where('id', '!=', (clone $history)->max('id'))->limit(100)->pluck('id');
+            $history->whereIn('id', $old->merge($expired))->delete();
         }
     }
 

@@ -19,9 +19,9 @@ final class MachineFailoverOperator
         private MachineFailoverTriggerPreview $plans, private MachineFailoverNativeBridge $native, private MachineFailoverRunner $runner,
         private MachineFailoverHandover $handover) {}
 
-    public function preview(int $service, int $revision, int $admin): array
+    public function preview(int $service, int $revision, int $admin, ?int $plannedMember = null): array
     {
-        [$view, $scope] = $this->inspect($service, $revision, $admin);
+        [$view, $scope] = $this->inspect($service, $revision, $admin, $plannedMember);
         if ($scope === null) return $view + ['request_id' => null, 'confirmation' => null];
 
         $request = bin2hex(random_bytes(16));
@@ -49,13 +49,14 @@ final class MachineFailoverOperator
         if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
 
         try {
-            [$view, $scope] = $this->inspect($service, $token['revision'], $admin);
+            $plannedMember = $token['scope']['planned']['member_id'] ?? null;
+            [$view, $scope] = $this->inspect($service, $token['revision'], $admin, $plannedMember);
             if ($scope === null) throw new CloudException($view['blocker']);
             if ($scope !== $token['scope']) throw new CloudException('operator_scope_changed');
             if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
             $result = MachineFailoverOperatorPermit::start($scope['grant_id'], $service, $token['revision'], $scope['release_id'], $admin,
                 $scope['plan_ids'], fn () => $this->native->start($service, $token['revision'], $scope['plan_ids'], $scope['release_id'],
-                    $request, $admin, handoverGrantId: $scope['grant_id']));
+                    $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null), $plannedMember);
         } catch (CloudException $error) {
             // A concurrent submission can bind this grant before the second check finishes.
             $existing = $this->receipt($service, $request, $admin);
@@ -76,16 +77,17 @@ final class MachineFailoverOperator
         return ['execution_id' => $run?->id, 'status' => $run?->status];
     }
 
-    private function inspect(int $service, int $revision, int $admin): array
+    private function inspect(int $service, int $revision, int $admin, ?int $plannedMember = null): array
     {
-        $report = $this->shadow->report($service, $revision, $admin);
+        $this->registry->actor($admin);
+        $report = $plannedMember === null ? $this->shadow->report($service, $revision, $admin) : null;
         $snapshot = $this->registry->snapshot($service, $revision);
-        $view = ['service_id' => $service, 'service_revision' => $revision, 'valid_until' => $report['valid_until'],
-            'members' => [], 'blocker' => null];
+        $view = ['service_id' => $service, 'service_revision' => $revision, 'valid_until' => $report['valid_until'] ?? now()->getTimestamp() + 30,
+            'members' => [], 'blocker' => null] + ($plannedMember !== null ? ['planned_member_id' => $plannedMember] : []);
         $ids = [];
         $candidates = array_column($snapshot['members'], null, 'id');
         $attempts = Schema::hasTable('v2_machine_failover_execution_member');
-        foreach ($report['members'] as $member) {
+        foreach ($report['members'] ?? [] as $member) {
             $id = $member['member_id'];
             $decision = $member['decision'];
             $reason = $member['blockers'][0] ?? null;
@@ -110,10 +112,16 @@ final class MachineFailoverOperator
                 throw new CloudException('runtime_migration_required');
             if (Execution::query()->useWritePdo()->where('service_id', $service)->where('status', 'running')->exists())
                 throw new CloudException('run_active');
-            foreach ($candidates as $member) {
+            foreach ($plannedMember === null ? $candidates : [] as $member) {
                 if (MachineFailoverExistingSource::isDraftSlot($member['policy']['slot'])) throw new CloudException('existing_source_draft_only');
             }
-            if (!$ids) throw new CloudException('operator_no_eligible_members');
+            $planned = null;
+            if ($plannedMember !== null) {
+                if (!isset($candidates[$plannedMember])) throw new CloudException('member_missing');
+                $planned = app(MachineFailoverPlannedReplacement::class)->inspect($snapshot, $plannedMember);
+                $view['valid_until'] = min($view['valid_until'], $planned['valid_until']);
+                $view['members'][] = ['id' => $plannedMember, 'name' => $candidates[$plannedMember]['name'], 'decision' => 'planned', 'reason' => null];
+            } elseif (!$ids) throw new CloudException('operator_no_eligible_members');
             if (count($ids) > 10) throw new CloudException('invalid_native_intent');
             $grant = Grant::query()->useWritePdo()->where('service_id', $service)->where('service_revision', $revision)
                 ->where('admin_id', $admin)->whereNotNull('writer_slot')->whereNull('execution_id')->first();
@@ -128,7 +136,8 @@ final class MachineFailoverOperator
             if ($view['valid_until'] <= now()->getTimestamp()) throw new CloudException('shadow_read_expired');
             $ids = array_values($ids);
             sort($ids);
-            return [$view, ['context' => $context, 'plan_ids' => $ids, 'grant_id' => $grant->id, 'release_id' => $release]];
+            return [$view, ['context' => $context, 'plan_ids' => $ids, 'grant_id' => $grant->id, 'release_id' => $release]
+                + ($planned !== null ? ['planned' => $planned['pin']] : [])];
         } catch (CloudException $error) {
             $view['blocker'] = $error->getMessage();
             return [$view, null];

@@ -36,10 +36,7 @@ final class MachineFailoverAgentOnly
             if (!self::unbound($task->machine_id)) throw new CloudException('initial_source_scope_changed');
             return true;
         }
-        $attemptId = $task->payload['coordinated_attempt'] ?? null;
-        if ($attemptId === null) return false;
-        $attempt = MachineFailoverAttempt::query()->find($attemptId);
-        $member = $attempt ? MachineFailoverExecutionMember::query()->find($attempt->execution_member_id) : null;
+        $member = self::memberForTask($task);
         if (($member->payload['agent_only'] ?? false) !== true) return false;
         $run = MachineFailoverExecution::query()->findOrFail($member->execution_id);
         $policy = MachineFailoverPolicy::query()->findOrFail($member->policy_id);
@@ -48,15 +45,28 @@ final class MachineFailoverAgentOnly
         return true;
     }
 
-    public static function consecutive(array $row, int $after, int $now, array $ips): bool
+    public static function plannedForTask(MachineProvisionTask $task): bool
+    {
+        return (self::memberForTask($task)->payload['planned'] ?? false) === true;
+    }
+
+    private static function memberForTask(MachineProvisionTask $task): ?MachineFailoverExecutionMember
+    {
+        $id = $task->payload['coordinated_attempt'] ?? null;
+        $attempt = is_string($id) ? MachineFailoverAttempt::query()->find($id) : null;
+        return $attempt?->task_id === $task->id ? MachineFailoverExecutionMember::query()->find($attempt->execution_member_id) : null;
+    }
+
+    public static function consecutive(array $row, int $after, int $now, array $ips, bool $agentOnly = true): bool
     {
         $streak = $row['report_streak'] ?? [];
         $ats = $streak['at'] ?? [];
+        $nodes = $row['runtime']['configured_nodes'] ?? null;
         return count($ats) === 3 && $ats[0] > $after && $ats[0] >= $now - 180
             && $ats[0] < $ats[1] && $ats[1] < $ats[2] && $ats[2] >= $now - 90
             && $ats[2] <= ($row['at'] ?? 0) && ($row['at'] ?? PHP_INT_MAX) <= $now + 3
             && ($streak['uptime'] ?? null) === ($row['runtime']['observation_uptime'] ?? -1)
             && in_array($streak['ipv4'] ?? null, $ips, true)
-            && ($row['runtime']['configured_nodes'] ?? null) === [];
+            && is_array($nodes) && ($agentOnly ? $nodes === [] : ($streak['nodes'] ?? null) === hash('sha256', json_encode($nodes)));
     }
 }

@@ -34,23 +34,26 @@ class MachineFailoverNativeBridge
     }
 
     public function start(int $service, int $revision, array $planIds, int $releaseId, string $request, int $admin, ?array $admission = null,
-        ?string $handoverGrantId = null): array
+        ?string $handoverGrantId = null, ?array $planned = null): array
     {
         $this->gate->assertAllowed('start'); $this->registry->actor($admin);
         $operator = MachineFailoverOperatorPermit::current();
-        if ($operator && (!$operator->allowsStart($handoverGrantId, $planIds) || $admission !== null)) throw new CloudException('operator_scope_changed');
+        $selected = $planned['member_id'] ?? null;
+        if (($planned !== null && (!$operator || !is_int($selected) || $planIds || $handoverGrantId === null))
+            || ($operator && (!$operator->allowsStart($handoverGrantId, $planIds, $selected) || $admission !== null)))
+            throw new CloudException('operator_scope_changed');
         if ($handoverGrantId !== null && ($admission !== null || !$operator && config('machine_failover.runner_enabled') !== true
             || !app(MachineFailoverRunner::class)->available())) throw new CloudException('handover_scope_invalid');
         if (!$this->available()) throw new CloudException('migration_required');
-        if (!preg_match('/^[a-f0-9]{32}$/D', $request) || !array_is_list($planIds) || !$planIds || count($planIds) > 10
+        if (!preg_match('/^[a-f0-9]{32}$/D', $request) || !array_is_list($planIds) || (!$planIds && $planned === null) || count($planIds) > 10
             || count(array_unique($planIds, SORT_REGULAR)) !== count($planIds)) throw new CloudException('invalid_native_intent');
         foreach ($planIds as $id) if (!is_int($id) || $id < 1) throw new CloudException('invalid_native_intent');
         sort($planIds);
-        $result = $this->registry->locked(fn () => DB::transaction(function () use ($service, $revision, $planIds, $releaseId, $request, $admin, $admission, $handoverGrantId, $operator) {
+        $result = $this->registry->locked(fn () => DB::transaction(function () use ($service, $revision, $planIds, $releaseId, $request, $admin, $admission, $handoverGrantId, $operator, $planned) {
             $this->gate->assertAllowed('start'); $this->registry->actor($admin);
             $snapshot = $this->registry->snapshot($service, $revision);
             foreach ($snapshot['members'] as $member) {
-                if (MachineFailoverExistingSource::isDraftSlot($member['policy']['slot'])) {
+                if (($planned === null || $member['id'] === $planned['member_id']) && MachineFailoverExistingSource::isDraftSlot($member['policy']['slot'])) {
                     throw new CloudException('existing_source_draft_only');
                 }
             }
@@ -63,6 +66,7 @@ class MachineFailoverNativeBridge
             if ($admission !== null) $intentData[] = $admission;
             if ($handoverGrantId !== null) $intentData[] = ['handover_grant_id' => $handoverGrantId];
             if ($operator) $intentData[] = ['launch_mode' => MachineFailoverOperatorPermit::MODE];
+            if ($planned !== null) $intentData[] = ['planned' => $planned];
             $intent = $admission === null ? $this->hash($intentData) : hash('sha256', MachineIntentJson::encode($intentData));
             if ($old) {
                 if (!hash_equals($old->intent_hash, $intent)) throw new CloudException('request_conflict');
@@ -82,6 +86,7 @@ class MachineFailoverNativeBridge
                 $sources = app(MachineNativeDnsAdmission::class)->pinSources($snapshot);
                 if (\App\Models\MachineFailoverDnsRun::query()->where('service_id', $service)->where('status', 'running')->exists()) throw new CloudException('dns_set_busy');
             }
+            if ($planned !== null) $planIds = [app(MachineFailoverPlannedReplacement::class)->issue($snapshot, $planned, $handoverGrantId)->id];
             $rows = []; $seen = [];
             foreach ($planIds as $id) {
                 $plan = Plan::query()->findOrFail($id);
@@ -109,7 +114,8 @@ class MachineFailoverNativeBridge
                     'episode_key' => $source['episode_key'], 'payload' => ['source' => $source, 'priority' => $match[0]['priority'],
                         'source_instance_id' => $active->id] + $dnsPayload
                         + (MachineFailoverAgentOnly::eligible($policy, $snapshot, $workflow) ? ['agent_only' => true] : [])
-                        + (($retry = app(MachineCandidateRetry::class)->pin($policy, $workflow)) === null ? [] : ['candidate_retry' => $retry])];
+                        + ($planned !== null ? ['planned' => true] : [])
+                        + (($retry = $planned === null ? app(MachineCandidateRetry::class)->pin($policy, $workflow) : null) === null ? [] : ['candidate_retry' => $retry])];
             }
             if ($admission !== null) app(MachineFailoverAdmission::class)->assertStart($admission, $snapshot, $release, array_column($rows, 'episode_key', 'plan_id'));
             $run = Execution::query()->create(['id' => (string) Str::uuid(), 'service_id' => $service, 'service_revision' => $revision,
@@ -224,7 +230,9 @@ class MachineFailoverNativeBridge
             $this->phase($member, $phase, 'candidate_ipv4_unreachable'); return;
         }
         if ($task->status === 'failed' && $this->definitelyRejected($task)) {
-            $this->attemptStatus($attempt, 'rejected'); $this->phase($member, 'retry_ready', $task->reason); return;
+            $this->attemptStatus($attempt, 'rejected');
+            $this->phase($member, ($member->payload['planned'] ?? false) ? 'needs_review' : 'retry_ready', $task->reason);
+            return;
         }
         if (in_array($task->status, ['failed', 'cancelled', 'needs_review'], true)) {
             $this->attemptStatus($attempt, $task->status);
@@ -338,6 +346,7 @@ class MachineFailoverNativeBridge
                 if ($previous === null && $member->attempt_id) return Attempt::query()->findOrFail($member->attempt_id);
                 throw new CloudException('native_lineage_changed');
             }
+            if ($previous && ($member->payload['planned'] ?? false)) throw new CloudException('original_intent_only');
             $this->source($member, $policy);
             $credentials = app(MachineFailoverCredentials::class);
             $rotation = null; $replacement = null;
@@ -576,6 +585,15 @@ class MachineFailoverNativeBridge
 
     private function source(Member $member, Policy $policy): void
     {
+        if (($member->payload['planned'] ?? false) === true) {
+            $run = Execution::query()->findOrFail($member->execution_id);
+            $plan = Plan::query()->findOrFail($member->plan_id);
+            if (!MachineFailoverOperatorPermit::matches($run) || ($plan->evidence['grant_id'] ?? null) !== ($run->payload['handover_grant_id'] ?? null)
+                || ($plan->evidence['episode_key'] ?? null) !== $member->episode_key || $plan->policy_id !== $policy->id)
+                throw new CloudException('operator_scope_changed');
+            app(MachineFailoverPlannedReplacement::class)->validate($plan, $run->payload['snapshot']);
+            return;
+        }
         $summary = app(MachineFailoverObserver::class)->summary($policy, time()); $probe = $summary['probe']; $source = $member->payload['source'];
         $checks = ['installation_matches' => ($probe['installation_id'] ?? null) === $source['source_installation_id'],
             'context_matches' => ($probe['context_key'] ?? null) === $source['source_context_key'],

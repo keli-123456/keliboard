@@ -67,15 +67,20 @@ class MachineReplacementService
     {
         $input = ProvisionPlan::normalize($input);
         $plan = Plan::query()->findOrFail($planId);
-        if (MachineFailoverOperatorPermit::current()?->allowsPlan($planId) !== true) $this->gate($plan->policy_id);
+        $planned = $plan->status === MachineFailoverPlannedReplacement::MODE;
+        if ($planned) {
+            if (MachineFailoverOperatorPermit::current()?->allowsPlannedPlan($plan) !== true)
+                throw new CloudException('operator_scope_changed');
+        } elseif (MachineFailoverOperatorPermit::current()?->allowsPlan($planId) !== true) $this->gate($plan->policy_id);
         $policy = Policy::query()->findOrFail($plan->policy_id);
         if ($plan->policy_revision !== $policy->revision) throw new CloudException('config_changed');
         if ($attempt) app(MachineFailoverNativeBridge::class)->assertAttempt($attempt, $current);
         if (!MachineIntentJson::same(ProvisionPlan::normalize($attempt ? $attempt->payload['plan'] : $this->input($policy, $current)), $input)) throw new CloudException('source_changed');
         $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, $current, $attempt);
-        $workflow = null;
+        $workflow = $planned ? MachineFailoverWorkflow::configured() : null;
         if ($attempt) {
             $member = \App\Models\MachineFailoverExecutionMember::query()->findOrFail($attempt->execution_member_id);
+            if (($member->payload['planned'] ?? false) !== $planned) throw new CloudException('native_lineage_changed');
             $run = \App\Models\MachineFailoverExecution::query()->findOrFail($member->execution_id);
             if (isset($member->payload['dns_source'])) $dnsScope = $run->payload['snapshot'];
             // Do not change the required acceptance mode of a previously reserved run.
@@ -89,27 +94,13 @@ class MachineReplacementService
                 'external_ownership_unverified', 'forwarding_not_verified'], true)) throw new CloudException('replacement_guard_failed');
         }
         $active = MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->first();
-        $source = $plan->evidence['installation_id'] ?? null;
+        $manual = $planned ? app(MachineFailoverPlannedReplacement::class)->validate($plan, $dnsScope ?? []) : null;
+        $source = $manual['source_installation_id'] ?? $plan->evidence['installation_id'] ?? null;
         $sourceTask = $active ? Task::query()->find($active->task_id) : null;
         if (!$active || !$sourceTask || $sourceTask->status !== 'accepted' || $active->installation_id !== $source
             || $active->policy_revision !== $policy->revision) throw new CloudException('ownership_mismatch');
         $this->ownership->assertExclusive($policy);
-        $summary = $this->observer->summary($policy, now()->getTimestamp());
-        $context = \App\Models\MachineFailoverObservation::query()->whereKey($plan->observation_id)->value('context_key');
-        $contextChecks = ['context_available' => is_string($context), 'context_matches' => ($summary['probe']['context_key'] ?? null) === $context,
-            'installation_matches' => ($summary['probe']['installation_id'] ?? null) === $source];
-        if (in_array(false, $contextChecks, true)) throw CloudException::replacementEvidence('replacement_context', $contextChecks);
-        if (($summary['probe']['state'] ?? null) === 'healthy' && ($summary['probe']['installation_id'] ?? null) === $source) {
-            throw new CloudException('source_recovered');
-        }
-        $decision = $summary['plan'] ?? $summary['pending_plan'] ?? null;
-        $sameDecision = ($current || $attempt) ? ($decision['evidence']['episode_key'] ?? null) === ($plan->evidence['episode_key'] ?? null)
-            && in_array($plan->status, ['blocked', 'superseded'], true) : ($decision['id'] ?? null) === $plan->id && $plan->status === 'blocked';
-        $decisionChecks = ['evidence_current' => $summary['evidence_current'], 'threshold_reached' => $summary['threshold_reached'],
-            'probe_failed' => ($summary['probe']['state'] ?? null) === 'failed', 'decision_matches' => $sameDecision,
-            'episode_present' => is_string($plan->evidence['episode_key'] ?? null)];
-        if (in_array(false, $decisionChecks, true)) throw CloudException::replacementEvidence('replacement_decision', $decisionChecks,
-            ($summary['collection_pending'] ?? false) === true && $sameDecision && $decisionChecks['episode_present']);
+        $context = $manual['source_context_key'] ?? $this->failureContext($plan, $policy, $source, $current !== null || $attempt !== null);
         $episode = $plan->evidence['episode_key'];
         if (app(MachineFailoverNativeBridge::class)->claimsEpisode($episode, $attempt)) throw new CloudException('replacement_episode_used');
         if ($attempt) {
@@ -130,6 +121,26 @@ class MachineReplacementService
         return ['policy_id' => $policy->id, 'policy_revision' => $policy->revision, 'plan_id' => $plan->id,
             'episode_key' => $episode, 'account_id' => $accountId, 'machine_id' => $policy->machine_id,
             'source_installation_id' => $source, 'source_context_key' => $context, 'reserved_monthly_usd' => 0];
+    }
+
+    private function failureContext(Plan $plan, Policy $policy, string $source, bool $inProgress): string
+    {
+        $summary = $this->observer->summary($policy, now()->getTimestamp());
+        $context = \App\Models\MachineFailoverObservation::query()->whereKey($plan->observation_id)->value('context_key');
+        $contextChecks = ['context_available' => is_string($context), 'context_matches' => ($summary['probe']['context_key'] ?? null) === $context,
+            'installation_matches' => ($summary['probe']['installation_id'] ?? null) === $source];
+        if (in_array(false, $contextChecks, true)) throw CloudException::replacementEvidence('replacement_context', $contextChecks);
+        if (($summary['probe']['state'] ?? null) === 'healthy' && ($summary['probe']['installation_id'] ?? null) === $source)
+            throw new CloudException('source_recovered');
+        $decision = $summary['plan'] ?? $summary['pending_plan'] ?? null;
+        $sameDecision = $inProgress ? ($decision['evidence']['episode_key'] ?? null) === ($plan->evidence['episode_key'] ?? null)
+            && in_array($plan->status, ['blocked', 'superseded'], true) : ($decision['id'] ?? null) === $plan->id && $plan->status === 'blocked';
+        $checks = ['evidence_current' => $summary['evidence_current'], 'threshold_reached' => $summary['threshold_reached'],
+            'probe_failed' => ($summary['probe']['state'] ?? null) === 'failed', 'decision_matches' => $sameDecision,
+            'episode_present' => is_string($plan->evidence['episode_key'] ?? null)];
+        if (in_array(false, $checks, true)) throw CloudException::replacementEvidence('replacement_decision', $checks,
+            ($summary['collection_pending'] ?? false) === true && $sameDecision && $checks['episode_present']);
+        return $context;
     }
 
     public function assertDispatch(Task $task): void

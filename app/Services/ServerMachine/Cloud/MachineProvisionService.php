@@ -31,7 +31,8 @@ class MachineProvisionService
         'credential_health_blocked', 'credential_health_unavailable', 'credential_identity_changed',
         'orchestration_disabled', 'rotation_disabled', 'native_lineage_changed', 'native_context_changed', 'native_intent_expired', 'budget_released', 'review_hold',
         'bootstrap_too_large', 'invalid_bootstrap_identity', 'bootstrap_compression_unavailable', 'readback_identity_required',
-        'initial_source_not_authorized', 'initial_source_scope_changed', 'initial_source_not_empty', 'agent_only_scope_changed'];
+        'initial_source_not_authorized', 'initial_source_scope_changed', 'initial_source_not_empty', 'agent_only_scope_changed',
+        'planned_source_changed', 'planned_source_unverified', 'planned_dns_required'];
 
     public function __construct(private MachineProvisionProviders $provider, private ProvisionBootstrap $bootstrap,
         private MachineCloudHealth $health, private MachineAddressInventory $addresses) {}
@@ -301,7 +302,8 @@ class MachineProvisionService
                 }
                 $phase = 'ipv4_probe';
                 $rows = $this->addresses->snapshots([$machine])[$machine->id] ?? [];
-                if ($agentOnly && !MachineFailoverAgentOnly::consecutive($rows[$task->installation_id] ?? [], $task->dispatched_at, time(), $task->public_ips ?? [])) {
+                if (($agentOnly || MachineFailoverAgentOnly::plannedForTask($task))
+                    && !MachineFailoverAgentOnly::consecutive($rows[$task->installation_id] ?? [], $task->dispatched_at, time(), $task->public_ips ?? [], $agentOnly)) {
                     $this->move($task, 'waiting_agent', null, ['reports' => $health]); $this->wait($task); return;
                 }
                 $probe = $this->addresses->probes($rows, time())[$task->installation_id] ?? [];

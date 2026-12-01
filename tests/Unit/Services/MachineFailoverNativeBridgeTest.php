@@ -187,7 +187,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $runtime = $agentOnly ? app(\App\Services\ServerMachine\MachineInstanceRuntime::class)->normalize(['runtime' => [
             'binary_sha256' => $this->release->binary_sha256, 'node_statuses' => [],
             'observation' => ['schema' => 1, 'session' => $session, 'pid' => 1, 'started_at' => 1, 'uptime_seconds' => $uptime ?? $at]]])
-            : ['binary_sha256' => $this->release->binary_sha256, 'observation_session' => $session,
+            : ['binary_sha256' => $this->release->binary_sha256, 'observation_session' => $session, 'observation_uptime' => $uptime,
                 'configured_nodes' => [['id' => $f['machine']->id, 'protocol' => 'hysteria2', 'port' => 8443]]];
         app(MachineAddressInventory::class)->record($f['machine'], $task->installation_id, $addresses, $at,
             ['version' => $this->release->version] + $runtime, $probe);

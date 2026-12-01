@@ -29,7 +29,7 @@ class MachineAddressInventory
                 $next = $status === null ? $previous : $this->group($installation, $status, $now, $previous) + $previous;
                 if ($status !== null) {
                     $next['runtime'] = $runtime;
-                    $next['report_streak'] = $this->reportStreak($previous['report_streak'] ?? [], $status, $runtime, $now);
+                    $next['report_streak'] = self::reportStreak($previous['report_streak'] ?? [], $status, $runtime, $now);
                     if ($sample = $this->network($net, $now, false)) $next['network'] = $sample;
                 } elseif ($tick !== null) {
                     $fast = $previous['fast_network'] ?? [];
@@ -66,18 +66,20 @@ class MachineAddressInventory
         return array_map(fn ($key) => (array) ($cache[$key] ?? []), $keys);
     }
 
-    private function reportStreak(array $previous, array $status, array $runtime, int $at): array
+    public static function reportStreak(array $previous, array $status, array $runtime, int $at): array
     {
         $ip = MachineEntryProbe::publicIp($status['public_ipv4'] ?? null);
         $session = $runtime['observation_session'] ?? null;
         $binary = $runtime['binary_sha256'] ?? null;
         $version = $runtime['version'] ?? null;
         $uptime = $runtime['observation_uptime'] ?? null;
+        $nodes = $runtime['configured_nodes'] ?? null;
         if (!$ip || str_contains($ip, ':') || !is_string($session) || !preg_match('/^[a-f0-9]{32}$/D', $session)
             || !is_string($binary) || !preg_match('/^[a-f0-9]{64}$/D', $binary) || !is_string($version)
-            || !is_int($uptime) || $uptime < 0 || ($runtime['configured_nodes'] ?? null) !== []) return [];
-        $pin = ['ipv4' => $ip, 'session' => $session, 'binary' => $binary, 'version' => $version];
-        $same = array_intersect_key($previous, $pin) === $pin;
+            || !is_int($uptime) || $uptime < 0 || !is_array($nodes)) return [];
+        $pin = ['ipv4' => $ip, 'session' => $session, 'binary' => $binary, 'version' => $version]
+            + ($nodes ? ['nodes' => hash('sha256', json_encode($nodes, JSON_THROW_ON_ERROR))] : []);
+        $same = array_intersect_key($previous, $pin) === $pin && ($previous['nodes'] ?? null) === ($pin['nodes'] ?? null);
         $ats = $same ? $previous['at'] : [];
         $last = end($ats);
         $lastUptime = $same ? ($previous['uptime'] ?? -1) : -1;

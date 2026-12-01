@@ -9,6 +9,7 @@ use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverDnsRun as DnsRun;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverExecutionMember as Member;
+use App\Models\MachineFailoverPlan as Plan;
 use App\Models\MachineFailoverHandoverGrant as Grant;
 use App\Models\MachineFailoverRuntime as Runtime;
 use App\Models\MachineOwnedInstance;
@@ -20,6 +21,7 @@ use App\Services\ServerMachine\Cloud\MachineFailoverNativeBridge;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperator;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorControl;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
+use App\Services\ServerMachine\Cloud\MachineFailoverPlannedReplacement;
 use App\Services\ServerMachine\Cloud\MachineFailoverQueue;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
 use App\Services\ServerMachine\Cloud\MachineProvisionService;
@@ -419,6 +421,118 @@ trait TestsHandoverDispatch
         self::assertCount(1, $this->posts);
         self::assertSame(1, $this->candidateDeletes);
         self::assertSame($original, $this->records);
+    }
+
+    private function plannedOperator(bool $bound = false): array
+    {
+        $this->nodeReadiness = true;
+        $this->runtimeSchema();
+        $source = $this->fixtures[0];
+        if (!$bound) DB::table('v2_server')->where('machine_id', $source['machine']->id)->delete();
+        $service = $this->startSets(['A'], 'aliyun', legacyDns: false, operator: true);
+        $this->sourceReport($source, true);
+        $this->enableOperatorWorker();
+        config(['machine_failover.runner_enabled' => false]);
+        return [$service, $source, app(MachineFailoverOperator::class), $service['members'][0]['id']];
+    }
+
+    #[DataProvider('unboundDnsCases')]
+    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound): void
+    {
+        [$service, $source, $operator, $member] = $this->plannedOperator($bound);
+        $admin = $this->admin->id;
+        $preview = fn (?int $target = null) => $operator->preview($service['id'], $service['revision'], $admin, $target);
+        $this->handoverSchema();
+        self::assertNotNull($preview($member)['blocker']);
+        $this->issueHandover($service['id'], $service['revision'], createSchema: false, operator: true);
+        self::assertSame('operator_no_eligible_members', $preview()['blocker']);
+        self::assertNotNull($preview($member + 100)['blocker']);
+        $planned = $preview($member);
+        self::assertNull($planned['blocker'], json_encode($planned));
+        self::assertSame([$member], array_column($planned['members'], 'id'));
+        self::assertSame('planned', $planned['members'][0]['decision']);
+        self::assertSame(0, Plan::query()->where('status', MachineFailoverPlannedReplacement::MODE)->count());
+        self::assertCount(0, $this->posts);
+        $accepted = $operator->start($service['id'], $planned['confirmation'], $admin);
+        self::assertSame($accepted, $operator->start($service['id'], $planned['confirmation'], $admin));
+        self::assertSame($accepted, $operator->receipt($service['id'], $planned['request_id'], $admin));
+        self::assertSame(0, Plan::query()->where('status', MachineFailoverPlannedReplacement::MODE)->sole()->observation_id);
+        Bus::assertDispatchedTimes(MachineFailoverOperatorRunJob::class, 1);
+        Bus::assertNotDispatched(MachineFailoverRunJob::class);
+        $job = Bus::dispatched(MachineFailoverOperatorRunJob::class)->last();
+        $job->handle($this->runner());
+        $job->handle($this->runner());
+        self::assertCount(1, $this->posts);
+        $run = ['id' => $accepted['execution_id']];
+        $task = $this->task();
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
+        $now = time();
+        $task->refresh()->fill(['dispatched_at' => $now - 15])->save();
+        $ip = $task->public_ips[0];
+        $this->report($source, $task, $ip, true, $now - 8, !$bound, uptime: 100);
+        $this->report($source, $task, $ip, true, $now - 7, !$bound, uptime: 101);
+        $this->operatorTick($run);
+        self::assertSame('waiting_agent', $task->fresh()->status);
+        self::assertSame(0, $this->dnsWrites);
+        $this->report($source, $task, $ip, false, $now - 6, !$bound, uptime: 102);
+        $this->operatorTick($run);
+        self::assertSame('waiting_ipv4_probe', $task->fresh()->status);
+        self::assertSame(0, $this->dnsWrites);
+        $this->report($source, $task, $ip, true, $now - 5, !$bound, uptime: 103);
+        self::assertSame('awaiting_dns', $this->operatorTick($run)['members'][0]['phase']);
+        self::assertSame(0, $this->dnsWrites);
+        for ($i = 0; $i < 12 && ($run['status'] ?? 'running') === 'running'; $i++) $run = $this->operatorTick($run);
+        self::assertSame('completed', $run['status'], json_encode($run));
+        self::assertSame(1, $this->dnsWrites);
+        self::assertCount(1, $this->posts);
+        self::assertSame(0, $this->candidateDeletes);
+        self::assertSame('retained', MachineOwnedInstance::query()->where('task_id', $source['source']->id)->value('status'));
+    }
+
+    public function test_planned_operator_cannot_dispatch_after_the_handover_is_revoked(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->issueHandover($service['id'], $service['revision'], operator: true);
+        $preview = $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
+        self::assertNull($preview['blocker'], json_encode($preview));
+        $operator->start($service['id'], $preview['confirmation'], $this->admin->id);
+        $this->revokeHandover();
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
+        self::assertSame(0, Attempt::query()->count());
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_planned_operator_rechecks_source_identity_at_confirmation(): void
+    {
+        [$service, $source, $operator, $member] = $this->plannedOperator();
+        $this->issueHandover($service['id'], $service['revision'], operator: true);
+        $preview = $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
+        self::assertNull($preview['blocker'], json_encode($preview));
+        $source['source']->update(['external_id' => '999999']);
+        $this->code('native_source_identity_changed', fn () =>
+            $operator->start($service['id'], $preview['confirmation'], $this->admin->id));
+        self::assertSame(0, Execution::query()->count());
+        self::assertSame(0, Plan::query()->where('status', MachineFailoverPlannedReplacement::MODE)->count());
+        Bus::assertNotDispatched(MachineFailoverOperatorRunJob::class);
+        self::assertCount(0, $this->posts);
+    }
+
+    public function test_planned_operator_does_not_replace_a_definitely_rejected_attempt(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->issueHandover($service['id'], $service['revision'], operator: true);
+        $preview = $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
+        self::assertNull($preview['blocker'], json_encode($preview));
+        $this->mode = 'reject';
+        $run = $operator->start($service['id'], $preview['confirmation'], $this->admin->id);
+        $job = Bus::dispatched(MachineFailoverOperatorRunJob::class)->last();
+        $job->handle($this->runner());
+        $job->handle($this->runner());
+        self::assertSame('needs_review', Member::query()->sole()->phase);
+        self::assertSame('rejected', Attempt::query()->sole()->status);
+        self::assertCount(1, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
     }
 
     public function test_operator_ticket_is_bound_to_one_run_while_the_legacy_switches_stay_closed(): void

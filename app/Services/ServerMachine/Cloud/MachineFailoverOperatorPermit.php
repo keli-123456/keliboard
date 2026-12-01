@@ -28,7 +28,8 @@ final class MachineFailoverOperatorPermit
     private ?Task $creating = null;
 
     private function __construct(private readonly string $phase, private readonly string $grant, private readonly ?string $execution,
-        private readonly array $policies, private readonly array $plans, private readonly ?string $callback = null) {}
+        private readonly array $policies, private readonly array $plans, private readonly ?string $callback = null,
+        private readonly ?int $plannedMember = null) {}
 
     public static function current(): ?self
     {
@@ -82,12 +83,20 @@ final class MachineFailoverOperatorPermit
         return (new self('readback', $grant->id, $run->id, [], []))->within($work);
     }
 
-    public static function start(string $grantId, int $service, int $revision, int $release, int $admin, array $planIds, callable $work): array
+    public static function start(string $grantId, int $service, int $revision, int $release, int $admin, array $planIds, callable $work,
+        ?int $plannedMember = null): array
     {
         self::requireEnabled();
         $grant = Grant::query()->useWritePdo()->find($grantId);
         if (!self::issuedForOperator($grant)) throw new CloudException('handover_not_authorized');
         app(MachineFailoverHandover::class)->assertStart($grantId, $service, $revision, $release, $admin);
+        if ($plannedMember !== null) {
+            if ($planIds || $plannedMember < 1) throw new CloudException('operator_scope_changed');
+            $snapshot = app(MachineFailoverServiceRegistry::class)->snapshot($service, $revision);
+            $member = collect($snapshot['members'])->firstWhere('id', $plannedMember);
+            if (!$member) throw new CloudException('operator_scope_changed');
+            return (new self('start', $grantId, null, [$member['policy_id']], [], plannedMember: $plannedMember))->within($work);
+        }
         $policies = Plan::query()->useWritePdo()->whereIn('id', $planIds)->pluck('policy_id')->all();
         if (count($policies) !== count($planIds) || !$policies) throw new CloudException('operator_scope_changed');
         return (new self('start', $grantId, null, $policies, $planIds))->within($work);
@@ -146,9 +155,17 @@ final class MachineFailoverOperatorPermit
         if ($this->phase !== 'readback' || $this->execution !== $execution) throw new CloudException('operator_scope_changed');
     }
 
-    public function allowsStart(?string $grant, array $plans): bool
+    public function allowsStart(?string $grant, array $plans, ?int $plannedMember = null): bool
     {
-        return $this->allows('start') && $this->grant === $grant && $this->plans === $plans;
+        return $this->allows('start') && $this->grant === $grant && $this->plans === $plans && $this->plannedMember === $plannedMember;
+    }
+
+    public function allowsPlannedPlan(Plan $plan): bool
+    {
+        if (!$this->allowsPolicy($plan->policy_id) || ($plan->evidence['grant_id'] ?? null) !== $this->grant) return false;
+        return $this->phase === 'start'
+            ? $this->plannedMember !== null && ($plan->evidence['pin']['member_id'] ?? null) === $this->plannedMember
+            : $this->phase === 'worker' && $this->allowsPlan($plan->id);
     }
 
     public function allowsPolicy(int $policy): bool
