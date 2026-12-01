@@ -7,8 +7,10 @@ use App\Models\MachineFailoverMember as Member;
 use App\Models\MachineFailoverPolicy as Policy;
 use App\Models\MachineFailoverRun as Run;
 use App\Models\MachineFailoverService as Service;
+use App\Models\MachineOwnedInstance;
 use App\Models\ServerMachine;
 use App\Models\User;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -34,6 +36,7 @@ class MachineFailoverServiceRegistry
         $result['member_limits_available'] = Schema::hasColumn('v2_machine_failover_member', 'attempt_limit');
         $result['budget_available'] = app(MachineFailoverBudget::class)->available();
         $result['dns_sets_available'] = app(MachineFailoverDnsRegistry::class)->available();
+        $result['source_monitoring_available'] = $this->monitoringAvailable();
         if (!$result['available']) return $result;
         $members = Member::query()->get()->keyBy('policy_id');
         $result['policies'] = Policy::query()->orderBy('id')->limit(100)->get()->map(fn ($policy) => $policy->only(['id', 'name', 'revision', 'machine_id',
@@ -48,14 +51,26 @@ class MachineFailoverServiceRegistry
     {
         $members = Member::query()->where('service_id', $service->id)->orderBy('priority')->orderBy('id')->get();
         $policies = Policy::query()->whereIn('id', $members->pluck('policy_id'))->get()->keyBy('id');
+        $managed = $policies->filter(fn ($policy) => MachineFailoverSourceAdmission::managed($policy));
+        $registered = $managed->isNotEmpty() && Schema::hasTable('v2_machine_owned_instance')
+            ? MachineOwnedInstance::query()->whereIn('active_policy_id', $managed->keys())->where('status', 'active')
+                ->get(['active_policy_id', 'policy_revision'])->groupBy('active_policy_id') : collect();
         $run = Run::query()->where('service_id', $service->id)->latest('created_at')->latest('id')->first();
         return $service->toArray() + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => Schema::hasTable('v2_machine_failover_dns_set') ? \App\Models\MachineFailoverDnsSet::query()->where('service_id', $service->id)->count() : 0,
-            'members' => $members->map(fn ($member) => $member->toArray() + ['policy_name' => $policies->get($member->policy_id)?->name,
-                'policy_current' => $policies->get($member->policy_id)?->revision === $member->policy_revision])->all(),
+            'members' => $members->map(function ($member) use ($policies, $managed, $registered) {
+                $policy = $policies->get($member->policy_id);
+                $current = $policy?->revision === $member->policy_revision;
+                $sources = $registered->get($member->policy_id, collect());
+                $monitoring = $policy && MachineFailoverExistingSource::isDraft($policy) ? 'pending' : null;
+                if ($managed->has($member->policy_id)) $monitoring = $current && $sources->count() === 1
+                    && $sources->first()->policy_revision === $member->policy_revision ? 'registered' : 'unverified';
+                return $member->toArray() + ['policy_name' => $policy?->name, 'policy_current' => $current,
+                    'source_monitoring' => $monitoring];
+            })->all(),
             'latest_run' => $run?->only(['id', 'status', 'reason', 'service_revision', 'created_at', 'finished_at'])];
     }
-    public function save(array $input, int $admin): array
+    public function save(array $input, int $admin, bool $monitor = false): array
     {
         $this->actor($admin);
         if (!$this->available()) throw new CloudException('migration_required');
@@ -69,13 +84,14 @@ class MachineFailoverServiceRegistry
         if (!is_numeric($cap) || !is_finite((float) $cap) || $cap < 0 || $cap > 10000 || round((float) $cap, 2) !== (float) $cap) throw new CloudException('invalid_budget');
         if (!is_array($input['members'] ?? null) || !array_is_list($input['members']) || count($input['members']) > 10) throw new CloudException('invalid_members');
         if (isset($input['id']) && (!is_int($input['id']) || $input['id'] < 1 || !is_int($input['expected_revision'] ?? null))) throw new CloudException('config_changed');
-        return $this->locked(fn () => DB::transaction(function () use ($input, $admin, $name, $cap) {
+        [$view, $newlyEnabled] = $this->locked(fn () => DB::transaction(function () use ($input, $admin, $name, $cap, $monitor) {
             $this->actor($admin); $service = isset($input['id']) ? Service::query()->findOrFail($input['id']) : new Service();
             if ($service->exists && $service->revision !== $input['expected_revision']) throw new CloudException('config_changed');
             if (!$service->exists && Service::query()->count() >= 50) throw new CloudException('limit_reached');
             if ($service->exists && Run::query()->where('service_id', $service->id)->where('status', 'running')->exists()) throw new CloudException('run_active');
             if ($service->exists && $this->nativeHistory($service->id, true)) throw new CloudException('run_active');
             $seen = []; $machines = []; $values = [];
+            $previous = $monitor && $service->exists ? Member::query()->where('service_id', $service->id)->get()->keyBy('policy_id') : collect();
             foreach ($input['members'] as $row) {
                 if (!is_array($row) || array_diff(array_keys($row), ['policy_id', 'policy_revision', 'name', 'priority', 'enabled', 'attempt_limit'])
                     || !is_int($row['policy_id'] ?? null) || !is_int($row['policy_revision'] ?? null) || !is_bool($row['enabled'] ?? null)
@@ -105,12 +121,17 @@ class MachineFailoverServiceRegistry
             $service->fill(['name' => $name, 'max_parallel' => $input['max_parallel'], 'attempt_limit' => $input['attempt_limit'],
                 'monthly_cap_usd' => array_key_exists('monthly_cap_usd', $input) ? (float) $cap : ($service->monthly_cap_usd ?? 0),
                 'revision' => $service->exists ? $service->revision + 1 : 1, 'updated_by' => $admin])->save();
-            foreach ($values as $row) Member::query()->updateOrCreate(['service_id' => $service->id, 'policy_id' => $row['policy_id']], $row);
-            return $this->present($service->fresh());
+            $newlyEnabled = [];
+            foreach ($values as $row) {
+                $member = Member::query()->updateOrCreate(['service_id' => $service->id, 'policy_id' => $row['policy_id']], $row);
+                if ($monitor && $member->enabled && !$previous->get($member->policy_id)?->enabled) $newlyEnabled[] = $member->id;
+            }
+            return [$this->present($service->fresh()), $newlyEnabled];
         }));
+        return $this->registerSources($view, $newlyEnabled, $admin);
     }
 
-    public function addSourceMember(array $input, int $admin): array
+    public function addSourceMember(array $input, int $admin, bool $monitor = false): array
     {
         $this->actor($admin);
         if (!$this->available()) throw new CloudException('migration_required');
@@ -118,39 +139,108 @@ class MachineFailoverServiceRegistry
             || !is_int($input['service_id'] ?? null) || $input['service_id'] < 1
             || !is_int($input['expected_revision'] ?? null) || $input['expected_revision'] < 1
             || !is_array($input['policy'] ?? null)
-            || !is_string($input['policy']['existing_source_proof'] ?? null)) throw new CloudException('invalid_members');
+            || (!$monitor && !is_string($input['policy']['existing_source_proof'] ?? null))) throw new CloudException('invalid_members');
         $draft = $input['policy'];
         if (array_key_exists('id', $draft) || array_key_exists('expected_revision', $draft)) {
             if (!is_int($draft['id'] ?? null) || $draft['id'] < 1 || !is_int($draft['expected_revision'] ?? null)
                 || $draft['expected_revision'] < 1) throw new CloudException('invalid_members');
         }
         $id = $input['service_id']; $revision = $input['expected_revision'];
-        $this->memberTarget($id, $revision);
+        $policyId = $monitor ? ($draft['id'] ?? null) : null;
+        $this->memberTarget($id, $revision, $policyId);
         // Policy saving already holds the writer lock and rechecks source identity in its transaction.
-        return app(MachineFailoverPolicyService::class)->save($draft, $admin, function (Policy $policy) use ($id, $revision, $admin) {
-            $service = $this->memberTarget($id, $revision);
+        [$view, $memberId] = $this->withSourceEvidence(fn () => app(MachineFailoverPolicyService::class)->save($draft, $admin,
+            function (Policy $policy) use ($id, $revision, $admin, $policyId) {
+            $service = $this->memberTarget($id, $revision, $policyId);
             if (!MachineFailoverExistingSource::isDraft($policy)) throw new CloudException('existing_source_draft_only');
-            if (Member::query()->where('machine_id', $policy->machine_id)->orWhere('policy_id', $policy->id)->exists()) throw new CloudException('member_in_use');
+            $linked = Member::query()->where('machine_id', $policy->machine_id)->orWhere('policy_id', $policy->id)->first();
+            if ($linked && (!$policyId || $linked->service_id !== $id || $linked->machine_id !== $policy->machine_id
+                || $linked->policy_id !== $policyId)) throw new CloudException('member_in_use');
+            if ($linked && $linked->policy_revision !== $policy->revision - 1) throw new CloudException('member_policy_changed');
             $provider = app(MachineFailoverCredentials::class)->provider($policy);
             if ($provider === null || !MachineProvisionProviders::templateSupported($provider, $policy->region, $policy->size, $policy->image)) {
                 throw new CloudException('template_unsupported');
             }
-            $priority = (int) Member::query()->where('service_id', $id)->max('priority');
-            Member::query()->create(['service_id' => $id, 'policy_id' => $policy->id, 'policy_revision' => $policy->revision,
-                'machine_id' => $policy->machine_id, 'name' => $policy->name, 'priority' => min(100, $priority + 1), 'enabled' => true]);
+            $member = $linked ?? new Member(['service_id' => $id, 'policy_id' => $policy->id, 'machine_id' => $policy->machine_id,
+                'priority' => min(100, 1 + (int) Member::query()->where('service_id', $id)->max('priority')), 'enabled' => true]);
+            $member->fill(['policy_revision' => $policy->revision, 'name' => $policy->name])->save();
             $service->fill(['revision' => $service->revision + 1, 'updated_by' => $admin])->save();
-            return $this->present($service);
-        });
+            return [$this->present($service), $member->id];
+        }, $monitor));
+        return $monitor ? $this->registerSources($view, [$memberId], $admin) : $view;
     }
 
-    private function memberTarget(int $id, int $revision): Service
+    public function retrySourceMonitoring(array $input, int $admin): array
+    {
+        $this->actor($admin);
+        if (!$this->available()) throw new CloudException('migration_required');
+        if (array_diff(array_keys($input), ['service_id', 'expected_revision', 'member_id'])) throw new CloudException('invalid_members');
+        foreach (['service_id', 'expected_revision', 'member_id'] as $key)
+            if (!is_int($input[$key] ?? null) || $input[$key] < 1) throw new CloudException('invalid_members');
+        $service = Service::query()->useWritePdo()->find($input['service_id']);
+        if (!$service || $service->revision !== $input['expected_revision']) throw new CloudException('config_changed');
+        $view = $this->present($service);
+        $member = collect($view['members'])->firstWhere('id', $input['member_id']);
+        if (!$member || !$member['enabled'] || !in_array($member['source_monitoring'], ['pending', 'registered'], true))
+            throw new CloudException('source_admission_not_pending');
+        return $this->registerSources($view, [$member['id']], $admin);
+    }
+
+    private function registerSources(array $view, array $memberIds, int $admin): array
+    {
+        $pending = array_filter($view['members'], fn ($member) => $member['enabled'] && $member['source_monitoring'] === 'pending'
+            && in_array($member['id'], $memberIds, true));
+        if (!$pending) return $view;
+        $available = $this->monitoringAvailable();
+        $failures = []; $revision = $view['revision']; $deadline = microtime(true) + 10;
+        foreach ($pending as $member) {
+            try {
+                if (!$available) throw new CloudException('migration_required');
+                if (microtime(true) >= $deadline) throw new CloudException('source_monitoring_retry');
+                $scope = ['service_id' => $view['id'], 'service_revision' => $revision,
+                    'member_id' => $member['id'], 'machine_id' => $member['machine_id'], 'admin_id' => $admin];
+                $admitted = $this->withSourceEvidence(fn () => app(MachineFailoverSourceAdmission::class)->admitConfigured($scope));
+                $revision = $admitted['service_revision'];
+            } catch (CloudException $error) {
+                $code = $error->getMessage();
+                $failures[$member['id']] = preg_match('/^[a-z0-9_]{1,80}$/D', $code) ? $code : 'source_monitoring_failed';
+            } catch (LockTimeoutException) {
+                $failures[$member['id']] = 'busy';
+            } catch (\Exception) {
+                $failures[$member['id']] = 'source_monitoring_failed';
+            }
+        }
+        $this->actor($admin);
+        $current = $this->present(Service::query()->useWritePdo()->findOrFail($view['id']));
+        foreach ($current['members'] as &$row) {
+            if ($row['source_monitoring'] === 'pending' && isset($failures[$row['id']]))
+                $row['source_monitoring_error'] = $failures[$row['id']];
+        }
+        return $current;
+    }
+
+    private function monitoringAvailable(): bool
+    {
+        foreach (['v2_machine_failover_execution', 'v2_machine_failover_handover_grant', 'v2_machine_owned_instance',
+            'v2_server_machine_release'] as $table) if (!Schema::hasTable($table)) return false;
+        return true;
+    }
+
+    private function withSourceEvidence(callable $work): mixed
+    {
+        return class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::withEvidence($work) : $work();
+    }
+
+    private function memberTarget(int $id, int $revision, ?int $policyId = null): Service
     {
         $service = Service::query()->find($id);
         if (!$service || $service->revision !== $revision) throw new CloudException('config_changed');
         if (Run::query()->where('service_id', $id)->where('status', 'running')->exists() || $this->nativeHistory($id, true)) {
             throw new CloudException('run_active');
         }
-        if (Member::query()->where('service_id', $id)->count() >= 10) throw new CloudException('invalid_members');
+        $members = Member::query()->where('service_id', $id);
+        if ($members->count() >= 10 && (!$policyId || !$members->where('policy_id', $policyId)->exists()))
+            throw new CloudException('invalid_members');
         return $service;
     }
     public function drop(int $id, int $revision, int $admin): void

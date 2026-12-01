@@ -72,7 +72,7 @@ class MachineFailoverPolicyService
         return $result;
     }
 
-    public function save(array $input, int $admin, ?callable $afterSave = null): array
+    public function save(array $input, int $admin, ?callable $afterSave = null, bool $verifyExisting = false): array
     {
         $this->actor($admin);
         $this->requireStorage();
@@ -80,11 +80,12 @@ class MachineFailoverPolicyService
         unset($input['existing_source_proof']);
         $values = $this->normalize($input);
         $existing = app(MachineFailoverExistingSource::class);
-        if ($proof !== null) {
-            if (!is_string($proof) || !preg_match('/^[a-f0-9]{64}$/D', $proof) || $values['isolation_confirmed']
+        if ($proof !== null || $verifyExisting) {
+            if (($proof !== null && (!is_string($proof) || !preg_match('/^[a-f0-9]{64}$/D', $proof))) || $values['isolation_confirmed']
                 || $values['dns_credential_id'] !== null || $values['dns_hostname'] !== '') throw new CloudException('existing_source_draft_only');
             $verified = $existing->inspect($values['machine_id'], $input['id'] ?? null);
-            if (!hash_equals($verified['proof'], $proof)) throw new CloudException('source_identity_changed');
+            if ($proof !== null && !hash_equals($verified['proof'], $proof)) throw new CloudException('source_identity_changed');
+            $proof = $verified['proof'];
         }
         $locked = function () use ($input, $values, $admin, $proof, $existing, $afterSave) {
             $hostname = $values['dns_hostname'];

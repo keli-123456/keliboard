@@ -30,11 +30,15 @@ class MachineFailoverServiceController extends Controller
     }
     public function save(Request $request, MachineFailoverServiceRegistry $service)
     {
-        return $this->run($request, fn ($admin) => $service->save($request->all(), $admin));
+        return $this->run($request, fn ($admin) => $service->save($request->all(), $admin, true));
     }
     public function addSourceMember(Request $request, MachineFailoverServiceRegistry $service)
     {
-        return $this->run($request, fn ($admin) => $service->addSourceMember($request->all(), $admin));
+        return $this->run($request, fn ($admin) => $service->addSourceMember($request->all(), $admin, true));
+    }
+    public function retrySourceMonitoring(Request $request, MachineFailoverServiceRegistry $service)
+    {
+        return $this->run($request, fn ($admin) => $service->retrySourceMonitoring($request->all(), $admin));
     }
     public function drop(Request $request, MachineFailoverServiceRegistry $service)
     {

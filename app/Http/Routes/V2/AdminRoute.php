@@ -165,6 +165,7 @@ class AdminRoute
                 $router->get('/cloud/failover/services/attention', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'attention']);
                 $router->post('/cloud/failover/services/save', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'save']);
                 $router->post('/cloud/failover/services/source-member', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'addSourceMember']);
+                $router->post('/cloud/failover/services/source-monitoring', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'retrySourceMonitoring'])->middleware('throttle:6,1,failover-source-monitoring');
                 $router->post('/cloud/failover/services/drop', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'drop']);
                 $router->get('/cloud/failover/services/dns', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'fetch']);
                 $router->get('/cloud/failover/services/dns/inspect', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'inspect'])->middleware('throttle:6,1,dns-set-inspection');

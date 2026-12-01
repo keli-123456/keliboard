@@ -59,9 +59,19 @@ final class MachineFailoverSourceAdmission
 
     public function admit(array $scope, string $expected): array
     {
+        $checked = $this->review($scope);
+        if (!hash_equals($checked['scope_sha256'], $expected)) throw new CloudException('source_identity_changed');
+        return $this->admitReviewed($scope, $expected);
+    }
+
+    public function admitConfigured(array $scope): array
+    {
+        return $this->admitReviewed($scope, $this->review($scope)['scope_sha256']);
+    }
+
+    private function admitReviewed(array $scope, string $expected): array
+    {
         return $this->registry->locked(function () use ($scope, $expected) {
-            $checked = $this->review($scope);
-            if (!hash_equals($checked['scope_sha256'], $expected)) throw new CloudException('source_identity_changed');
             return DB::transaction(function () use ($scope, $expected) {
                 MachineFailoverService::query()->whereKey($scope['service_id'])->lockForUpdate()->firstOrFail();
                 [$identity, $member, $policy, $resource, $account, $release, $ip, $plan] = $this->context($scope, true);
