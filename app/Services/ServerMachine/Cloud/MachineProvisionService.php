@@ -32,7 +32,9 @@ class MachineProvisionService
         'orchestration_disabled', 'rotation_disabled', 'native_lineage_changed', 'native_context_changed', 'native_intent_expired', 'budget_released', 'review_hold',
         'bootstrap_too_large', 'invalid_bootstrap_identity', 'bootstrap_compression_unavailable', 'readback_identity_required',
         'initial_source_not_authorized', 'initial_source_scope_changed', 'initial_source_not_empty', 'agent_only_scope_changed',
-        'planned_source_changed', 'planned_source_unverified', 'planned_dns_required'];
+        'planned_source_changed', 'planned_source_unverified', 'planned_dns_required', 'planned_dns_baseline_changed',
+        'planned_dns_baseline_missing', 'dns_inventory_unconfirmed', 'dns_foreign_record', 'dns_orphan_record',
+        'dns_ownership_changed', 'dns_credential_changed', 'native_dns_source_unverified'];
 
     public function __construct(private MachineProvisionProviders $provider, private ProvisionBootstrap $bootstrap,
         private MachineCloudHealth $health, private MachineAddressInventory $addresses) {}
@@ -238,6 +240,7 @@ class MachineProvisionService
                     if ($account->provider === 'linode') LinodeProvisionClient::assertMetadataSize($payload['request']['metadata']['user_data'] ?? null);
                     if (isset($payload['plan']['credential_pool'])) app(MachineFailoverCredentials::class)->assertPlan($payload['plan']);
                     $provider->preflight($account, $payload['plan']);
+                    if ($operator) app(MachineFailoverPlannedReplacement::class)->assertBeforeCreate($task);
                     app(MachineProvisionLimits::class)->assertDispatch($account, $task);
                     $health->authenticatedRead($account, 'preflight');
                     $this->gate($operator); $this->actor($task->admin_id);

@@ -2,9 +2,17 @@
 
 namespace App\Services\ServerMachine\Cloud;
 
+use App\Models\MachineDnsCredential;
+use App\Models\MachineFailoverAttempt as Attempt;
+use App\Models\MachineFailoverExecution as Execution;
+use App\Models\MachineFailoverExecutionMember as Member;
 use App\Models\MachineFailoverPlan as Plan;
 use App\Models\MachineFailoverPolicy as Policy;
 use App\Models\MachineOwnedInstance as Instance;
+use App\Models\MachineProvisionTask as Task;
+use App\Services\ServerMachine\Dns\DnsException;
+use App\Services\ServerMachine\Dns\DnsProviderClient;
+use App\Services\ServerMachine\Dns\MachineDnsRecordSetPlanner;
 
 final class MachineFailoverPlannedReplacement
 {
@@ -38,7 +46,7 @@ final class MachineFailoverPlannedReplacement
     public function issue(array $snapshot, array $pin, string $grant): Plan
     {
         $member = $pin['member_id'];
-        if (!MachineIntentJson::same($this->inspect($snapshot, $member)['pin'], $pin)
+        if (empty($pin['dns_baseline']) || !MachineIntentJson::same($this->inspect($snapshot, $member)['pin'], $this->sourceOnly($pin))
             || MachineFailoverOperatorPermit::current()?->allowsStart($grant, [], $member) !== true)
             throw new CloudException('operator_scope_changed');
         $episode = $this->hash([self::MODE, $grant, $member]);
@@ -57,8 +65,68 @@ final class MachineFailoverPlannedReplacement
             || $plan->policy_id !== ($pin['policy_id'] ?? null) || $plan->policy_revision !== ($pin['policy_revision'] ?? null)
             || ($evidence['episode_key'] ?? null) !== $this->hash([self::MODE, $evidence['grant_id'], $pin['member_id']]))
             throw new CloudException('operator_scope_changed');
-        if (!MachineIntentJson::same($this->inspect($snapshot, $pin['member_id'])['pin'], $pin))
+        if (!MachineIntentJson::same($this->inspect($snapshot, $pin['member_id'])['pin'], $this->sourceOnly($pin)))
             throw new CloudException('planned_source_changed');
+        return $pin;
+    }
+
+    public function dnsBaseline(array $snapshot, int $member): array
+    {
+        $sets = array_values(array_filter($snapshot['dns_sets'] ?? [], fn ($set) => in_array($member, array_column($set['slots'], 'member_id'), true)));
+        if (!$sets) throw new CloudException('planned_dns_required');
+        $sources = app(MachineNativeDnsAdmission::class)->pinSources($snapshot);
+        $addresses = array_map(fn ($source) => $source['addresses'], $sources);
+        $client = app(DnsProviderClient::class);
+        $registry = app(MachineFailoverDnsRegistry::class);
+        $deadline = microtime(true) + 10;
+        $result = [];
+        foreach ($sets as $set) {
+            $current = $registry->snapshot($set['id'], $snapshot['service']['revision'], $set['revision']);
+            $credential = MachineDnsCredential::query()->useWritePdo()->find($set['credential_id']);
+            if (!$credential || $credential->revision !== $set['credential_revision'] || $credential->provider !== $set['provider'])
+                throw new CloudException('dns_credential_changed');
+            try {
+                $records = $client->inspectRecordSet($credential, $current['set'], $deadline);
+            } catch (DnsException) {
+                throw new CloudException('dns_inventory_unconfirmed');
+            }
+            $result[$set['id']] = $this->recordBaseline($current, $addresses, $records);
+        }
+        return $result;
+    }
+
+    public function assertBeforeCreate(Task $task): void
+    {
+        $id = $task->payload['coordinated_attempt'] ?? null;
+        if ($id === null) return;
+        $attempt = Attempt::query()->findOrFail($id);
+        $member = Member::query()->findOrFail($attempt->execution_member_id);
+        if (($member->payload['planned'] ?? false) !== true) return;
+        $expected = $this->storedBaseline($member);
+        if (!$expected) throw new CloudException('planned_dns_baseline_missing');
+        $run = Execution::query()->findOrFail($member->execution_id);
+        if (!MachineIntentJson::same($expected, $this->dnsBaseline($run->payload['snapshot'], $member->member_id)))
+            throw new CloudException('planned_dns_baseline_changed');
+    }
+
+    public function storedBaseline(Member $member): ?array
+    {
+        if (($member->payload['planned'] ?? false) !== true) return null;
+        return Plan::query()->findOrFail($member->plan_id)->evidence['pin']['dns_baseline'] ?? null;
+    }
+
+    public function recordBaseline(array $set, array $addresses, array $records): string
+    {
+        $plan = app(MachineDnsRecordSetPlanner::class)->plan($set, $addresses, $records);
+        if ($plan['actions'] !== []) throw new CloudException('native_dns_source_unverified');
+        $protected = array_column($plan['protected'], null, 'id');
+        ksort($protected, SORT_STRING);
+        return $this->hash(array_values($protected));
+    }
+
+    private function sourceOnly(array $pin): array
+    {
+        unset($pin['dns_baseline']);
         return $pin;
     }
 

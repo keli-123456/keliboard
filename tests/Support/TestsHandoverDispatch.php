@@ -436,8 +436,10 @@ trait TestsHandoverDispatch
         return [$service, $source, app(MachineFailoverOperator::class), $service['members'][0]['id']];
     }
 
-    #[DataProvider('unboundDnsCases')]
-    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound): void
+    public static function plannedDnsCases(): array { return [[false, false], [true, false], [false, true]]; }
+
+    #[DataProvider('plannedDnsCases')]
+    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns): void
     {
         [$service, $source, $operator, $member] = $this->plannedOperator($bound);
         $admin = $this->admin->id;
@@ -481,12 +483,14 @@ trait TestsHandoverDispatch
         $this->report($source, $task, $ip, true, $now - 5, !$bound, uptime: 103);
         self::assertSame('awaiting_dns', $this->operatorTick($run)['members'][0]['phase']);
         self::assertSame(0, $this->dnsWrites);
+        if ($changedBeforeDns) $this->replacePlannedDnsRecord('6321');
         for ($i = 0; $i < 12 && ($run['status'] ?? 'running') === 'running'; $i++) $run = $this->operatorTick($run);
-        self::assertSame('completed', $run['status'], json_encode($run));
-        self::assertSame(1, $this->dnsWrites);
+        self::assertSame($changedBeforeDns ? 'needs_review' : 'completed', $run['status'], json_encode($run));
+        self::assertSame($changedBeforeDns ? 0 : 1, $this->dnsWrites);
         self::assertCount(1, $this->posts);
         self::assertSame(0, $this->candidateDeletes);
-        self::assertSame('retained', MachineOwnedInstance::query()->where('task_id', $source['source']->id)->value('status'));
+        self::assertSame($changedBeforeDns ? 'active' : 'retained',
+            MachineOwnedInstance::query()->where('task_id', $source['source']->id)->value('status'));
     }
 
     public function test_planned_operator_cannot_dispatch_after_the_handover_is_revoked(): void
@@ -516,6 +520,56 @@ trait TestsHandoverDispatch
         self::assertSame(0, Plan::query()->where('status', MachineFailoverPlannedReplacement::MODE)->count());
         Bus::assertNotDispatched(MachineFailoverOperatorRunJob::class);
         self::assertCount(0, $this->posts);
+    }
+
+    public function test_planned_operator_reports_both_handover_and_dns_ownership_blockers_before_create(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $key = array_key_first(array_filter($this->records, fn ($row) => isset($row['DomainName'])));
+        $original = $this->records[$key]['Remark'];
+        $this->records[$key]['Remark'] = 'manually-managed';
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
+        $blocked = $preview();
+        self::assertSame(['handover_not_authorized', 'dns_foreign_record'], $blocked['blockers']);
+        self::assertNull($blocked['confirmation']);
+        $this->issueHandover($service['id'], $service['revision'], createSchema: false, operator: true);
+        $blocked = $preview();
+        self::assertSame(['dns_foreign_record'], $blocked['blockers']);
+        self::assertNull($blocked['confirmation']);
+        $this->records[$key]['Remark'] = $original;
+        self::assertNotNull($preview()['confirmation']);
+        self::assertSame(0, Execution::query()->count());
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_planned_operator_refuses_a_replaced_provider_record_even_with_the_same_address(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->issueHandover($service['id'], $service['revision'], operator: true);
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
+        $reviewed = $preview();
+        self::assertNull($reviewed['blocker'], json_encode($reviewed));
+        $this->replacePlannedDnsRecord('6321');
+        $start = fn (array $scope) => $operator->start($service['id'], $scope['confirmation'], $this->admin->id);
+        $this->code('operator_scope_changed', fn () => $start($reviewed));
+        self::assertSame(0, Execution::query()->count());
+        $start($preview());
+        $this->replacePlannedDnsRecord('6322');
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
+        self::assertSame('planned_dns_baseline_changed', $this->task()->reason);
+        self::assertNull($this->task()->dispatched_at);
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    private function replacePlannedDnsRecord(string $id): void
+    {
+        $key = array_key_first(array_filter($this->records, fn ($row) => isset($row['DomainName'])));
+        $record = $this->records[$key];
+        unset($this->records[$key]);
+        $this->records[$id] = array_replace($record, ['RecordId' => $id]);
     }
 
     public function test_planned_operator_does_not_replace_a_definitely_rejected_attempt(): void

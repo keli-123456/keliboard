@@ -31,9 +31,9 @@ class DnsProviderClient
         return $this->readRecordSet($credential, $set);
     }
 
-    public function inspectRecordSet(MachineDnsCredential $credential, array $set): array
+    public function inspectRecordSet(MachineDnsCredential $credential, array $set, ?float $deadline = null): array
     {
-        return $this->readRecordSet($credential, $set, microtime(true) + 10);
+        return $this->readRecordSet($credential, $set, $deadline ?? microtime(true) + 10);
     }
 
     private function readRecordSet(MachineDnsCredential $credential, array $set, ?float $deadline = null): array

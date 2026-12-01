@@ -170,13 +170,18 @@ class MachineNativeDnsAdmission
         $parent = Execution::query()->findOrFail($context['execution_id']); $sources = $this->workingSources($parent);
         $sets = array_values(array_filter($parent->payload['snapshot']['dns_sets'], fn ($set) => in_array($context['member_id'], array_column($set['slots'], 'member_id'), true)));
         $links = $attempt->fresh()->payload['dns_set_runs'] ?? [];
+        $planned = app(MachineFailoverPlannedReplacement::class);
+        $baseline = $planned->storedBaseline(Member::query()->findOrFail($attempt->execution_member_id));
         foreach ($sets as $set) {
             if (isset($links[$set['id']])) continue;
             $snapshot = app(MachineFailoverDnsRegistry::class)->snapshot($set['id'], $parent->service_revision, $set['revision']);
             $records = app(MachineDnsRecordSetHttpTransport::class)->inventory($parent->id, $snapshot['set']);
             $addresses = array_map(fn ($source) => $source['addresses'], $sources);
             $planner = app(MachineDnsRecordSetPlanner::class);
-            if ($planner->plan($snapshot, $addresses, $records)['actions'] !== []) throw new CloudException('native_dns_source_unverified');
+            if ($baseline !== null) {
+                if (($baseline[$set['id']] ?? null) !== $planned->recordBaseline($snapshot, $addresses, $records))
+                    throw new CloudException('planned_dns_baseline_changed');
+            } elseif ($planner->plan($snapshot, $addresses, $records)['actions'] !== []) throw new CloudException('native_dns_source_unverified');
             $addresses[$context['member_id']] = $context['addresses'];
             $plan = $planner->plan($snapshot, $addresses, $records, 'replace', $context['member_id']);
             $key = self::requestKey($attempt->id, $set['id']);

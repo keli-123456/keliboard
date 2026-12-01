@@ -116,21 +116,31 @@ final class MachineFailoverOperator
                 if (MachineFailoverExistingSource::isDraftSlot($member['policy']['slot'])) throw new CloudException('existing_source_draft_only');
             }
             $planned = null;
+            $blockers = [];
             if ($plannedMember !== null) {
                 if (!isset($candidates[$plannedMember])) throw new CloudException('member_missing');
-                $planned = app(MachineFailoverPlannedReplacement::class)->inspect($snapshot, $plannedMember);
-                $view['valid_until'] = min($view['valid_until'], $planned['valid_until']);
-                $view['members'][] = ['id' => $plannedMember, 'name' => $candidates[$plannedMember]['name'], 'decision' => 'planned', 'reason' => null];
+                $serviceCheck = app(MachineFailoverPlannedReplacement::class);
+                try {
+                    $planned = $serviceCheck->inspect($snapshot, $plannedMember);
+                    $view['valid_until'] = min($view['valid_until'], $planned['valid_until']);
+                    $planned['pin']['dns_baseline'] = $serviceCheck->dnsBaseline($snapshot, $plannedMember);
+                    $view['members'][] = ['id' => $plannedMember, 'name' => $candidates[$plannedMember]['name'], 'decision' => 'planned', 'reason' => null];
+                } catch (CloudException $error) {
+                    $blockers[] = $error->getMessage();
+                }
             } elseif (!$ids) throw new CloudException('operator_no_eligible_members');
             if (count($ids) > 10) throw new CloudException('invalid_native_intent');
-            $grant = Grant::query()->useWritePdo()->where('service_id', $service)->where('service_revision', $revision)
-                ->where('admin_id', $admin)->whereNotNull('writer_slot')->whereNull('execution_id')->first();
-            if (!MachineFailoverOperatorPermit::issuedForOperator($grant)) throw new CloudException('handover_not_authorized');
-            $release = $grant->release['id'] ?? 0;
-            if (!is_int($release) || $release < 1) throw new CloudException('release_unavailable');
-            $expiry = $this->handover->assertStart($grant->id, $service, $revision, $release, $admin);
             $context = $this->registry->fingerprint($snapshot);
-            if (!hash_equals($grant->context_hash, $context)) throw new CloudException('handover_scope_changed');
+            try {
+                [$grant, $release, $expiry] = $this->grant($service, $revision, $admin, $context);
+            } catch (CloudException $error) {
+                if ($plannedMember === null) throw $error;
+                array_unshift($blockers, $error->getMessage());
+            }
+            if ($blockers) {
+                $view['blockers'] = array_values(array_unique($blockers));
+                throw new CloudException($view['blockers'][0]);
+            }
             MachineFailoverOperatorPermit::requireConsumer();
             $view['valid_until'] = min($view['valid_until'], $expiry);
             if ($view['valid_until'] <= now()->getTimestamp()) throw new CloudException('shadow_read_expired');
@@ -142,5 +152,17 @@ final class MachineFailoverOperator
             $view['blocker'] = $error->getMessage();
             return [$view, null];
         }
+    }
+
+    private function grant(int $service, int $revision, int $admin, string $context): array
+    {
+        $grant = Grant::query()->useWritePdo()->where('service_id', $service)->where('service_revision', $revision)
+            ->where('admin_id', $admin)->whereNotNull('writer_slot')->whereNull('execution_id')->first();
+        if (!MachineFailoverOperatorPermit::issuedForOperator($grant)) throw new CloudException('handover_not_authorized');
+        $release = $grant->release['id'] ?? 0;
+        if (!is_int($release) || $release < 1) throw new CloudException('release_unavailable');
+        $expiry = $this->handover->assertStart($grant->id, $service, $revision, $release, $admin);
+        if (!hash_equals($grant->context_hash, $context)) throw new CloudException('handover_scope_changed');
+        return [$grant, $release, $expiry];
     }
 }
