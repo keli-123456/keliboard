@@ -9,7 +9,8 @@ class MachineInstanceRuntime
         $observation = app(MachineRuntimeObservation::class)->normalize(data_get($payload, 'runtime.observation'));
         $nodes = data_get($payload, 'runtime.node_statuses');
         $result = ['binary_sha256' => is_string($hash) && preg_match('/^[a-f0-9]{64}$/Di', $hash) ? strtolower($hash) : null,
-            'observation_session' => $observation['session'] ?? null, 'configured_nodes' => null];
+            'observation_session' => $observation['session'] ?? null,
+            'observation_uptime' => $observation['uptime_seconds'] ?? null, 'configured_nodes' => null];
         if (!is_array($nodes) || !array_is_list($nodes) || count($nodes) > 128) return array_filter($result, fn ($value) => $value !== null);
         $normalized = [];
         foreach ($nodes as $node) {

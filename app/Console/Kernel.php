@@ -49,6 +49,11 @@ class Kernel extends ConsoleKernel
         }
         if (config('machine_failover.admission_enabled') === true) {
             $schedule->command('machines:admit-failover')->everyMinute()->onOneServer()->withoutOverlapping(2)->runInBackground();
+            $initial = config('machine_failover.initial_sources', []);
+            if (is_array($initial)) foreach (array_slice(array_keys($initial), 0, 5) as $service) {
+                if (!is_int($service) || $service < 1) continue;
+                $schedule->command('machines:seed-failover-sources', [$service])->everyMinute()->onOneServer()->withoutOverlapping(2)->runInBackground();
+            }
         }
         // A stop survives worker death even while native execution remains disabled.
         $schedule->command('machines:advance-native-failover', ['--stops-only' => true])->everyMinute()->onOneServer()->withoutOverlapping(2);

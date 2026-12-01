@@ -130,7 +130,7 @@ class MachineNativeDnsAdmission
         $result = array_values(array_intersect(['A', 'AAAA'], array_keys($families)));
         if (!$result || count($result) !== count($families)) throw new CloudException('native_dns_topology_invalid'); return $result;
     }
-    public function policyChecks(Policy $policy, array $checks, ?array $snapshot): array
+    public function policyChecks(Policy $policy, array $checks, ?array $snapshot, ?string $workflow = null): array
     {
         if (empty($snapshot['dns_sets'])) return $checks;
         $registered = app(MachineFailoverServiceRegistry::class)->snapshot($snapshot['service']['id'], $snapshot['service']['revision']);
@@ -141,8 +141,9 @@ class MachineNativeDnsAdmission
         foreach ($snapshot['dns_sets'] as $set) if (in_array($members[0]['id'], array_column($set['slots'], 'member_id'), true))
             app(MachineFailoverDnsRegistry::class)->snapshot($set['id'], $snapshot['service']['revision'], $set['revision']);
         // Only a registered service scope supersedes legacy single-record DNS checks; it grants no execution authority.
-        return array_values(array_filter($checks, fn ($check) => !in_array($check['code'], ['dns_not_configured', 'dns_credential_missing',
-            'dns_credential_changed', 'owned_dns_unsupported', 'dns_record_conflict'], true)));
+        $superseded = ['dns_not_configured', 'dns_credential_missing', 'dns_credential_changed', 'owned_dns_unsupported', 'dns_record_conflict'];
+        if (MachineFailoverAgentOnly::eligible($policy, $snapshot, $workflow ?? MachineFailoverWorkflow::configured())) $superseded[] = 'node_group_empty';
+        return array_values(array_filter($checks, fn ($check) => !in_array($check['code'], $superseded, true)));
     }
     public function pinSources(array $snapshot): array
     {

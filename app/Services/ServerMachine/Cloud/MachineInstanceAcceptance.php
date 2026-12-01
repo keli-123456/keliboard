@@ -72,7 +72,9 @@ class MachineInstanceAcceptance
     {
         if (!$this->available()) throw new CloudException('migration_required');
         $initial = Instance::query()->findOrFail($id);
-        if (MachineFailoverWorkflow::forTask(Task::query()->findOrFail($initial->task_id)) === MachineFailoverWorkflow::READINESS)
+        $task = Task::query()->findOrFail($initial->task_id);
+        if (isset($task->payload['initial_source'])) throw new CloudException('invalid_node_group');
+        if (MachineFailoverWorkflow::forTask($task) === MachineFailoverWorkflow::READINESS)
             return $this->diagnose($initial, $policyRevision, $revision, $admin);
         return $this->locked($initial->policy_id, function ($policy) use ($id, $policyRevision, $revision, $admin) {
             $this->gate($policy->id, 'allow_verification'); $instance = Instance::query()->findOrFail($id);
@@ -194,6 +196,7 @@ class MachineInstanceAcceptance
         if (!$stored || !MachineIntentJson::same($stored->only($fields), $instance->only($fields))) throw new CloudException('acceptance_evidence_changed');
         if ($instance->policy_id !== $policy->id) throw new CloudException('ownership_mismatch');
         $task = Task::query()->findOrFail($instance->task_id);
+        if ($diagnostic && MachineFailoverAgentOnly::forTask($task)) throw new CloudException('invalid_node_group');
         $completedDiagnostic = $diagnostic && $task->status === 'accepted';
         if ($completedDiagnostic) $this->completedDiagnostic($instance, $policy, $task, $admin);
         $account = $this->task($policy, $task, !$completedDiagnostic);
@@ -245,6 +248,7 @@ class MachineInstanceAcceptance
     public function requireVerified(Instance $instance, Policy $policy, int $admin): void
     {
         [$task, $account] = $this->scope($instance, $policy, $policy->revision, $admin);
+        if (MachineFailoverAgentOnly::forTask($task)) throw new CloudException('invalid_node_group');
         if ($instance->policy_revision !== $policy->revision || !$instance->resource_id || $instance->verified_until <= time()
             || empty($instance->verification['cleanup_complete']) || empty($instance->verification['context'])
             || ($instance->verification['verifier_fingerprint'] ?? null) !== $this->verifier->configuration($policy->id)['fingerprint']

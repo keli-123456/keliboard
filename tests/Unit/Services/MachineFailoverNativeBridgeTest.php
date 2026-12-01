@@ -176,16 +176,22 @@ class MachineFailoverNativeBridgeTest extends TestCase
         Carbon::setTestNow(Carbon::createFromTimestampUTC($at)); app(MachineFailoverObserver::class)->observe($f['policy']->id); Carbon::setTestNow();
     }
 
-    private function report(array $f, Task $task, string $ip, bool $healthy, int $at): void
+    private function report(array $f, Task $task, string $ip, bool $healthy, int $at, bool $agentOnly = false, ?string $session = null, ?int $uptime = null): void
     {
         $config = app(MachineEntryProbe::class)->configuration();
         $probe = ['schema' => 1, 'revision' => $config['revision'], 'state' => 'ready', 'checked_at' => $at,
             'targets' => array_map(fn ($target, $index) => ['id' => $target['id'], 'status' => $healthy && $index === 0 ? 'reachable' : 'unreachable', 'source_ip' => $ip], $config['targets'], array_keys($config['targets']))];
         $addresses = ['public_ipv4' => $ip];
         if ($this->dualStack && ($v6 = array_values(array_filter($task->public_ips ?? [], fn ($v) => str_contains($v, ':'))))) $addresses['public_ipv6'] = $v6[0];
+        $session ??= str_repeat('e', 32);
+        $runtime = $agentOnly ? app(\App\Services\ServerMachine\MachineInstanceRuntime::class)->normalize(['runtime' => [
+            'binary_sha256' => $this->release->binary_sha256, 'node_statuses' => [],
+            'observation' => ['schema' => 1, 'session' => $session, 'pid' => 1, 'started_at' => 1, 'uptime_seconds' => $uptime ?? $at]]])
+            : ['binary_sha256' => $this->release->binary_sha256, 'observation_session' => $session,
+                'configured_nodes' => [['id' => $f['machine']->id, 'protocol' => 'hysteria2', 'port' => 8443]]];
         app(MachineAddressInventory::class)->record($f['machine'], $task->installation_id, $addresses, $at,
-            ['version' => $this->release->version, 'binary_sha256' => $this->release->binary_sha256, 'observation_session' => str_repeat('e', 32),
-                'configured_nodes' => [['id' => $f['machine']->id, 'protocol' => 'hysteria2', 'port' => 8443]]], $probe);
+            ['version' => $this->release->version] + $runtime, $probe);
+        if ($agentOnly) return;
         $rows = Cache::get('node_instances:' . $f['machine']->id, []);
         $rows[$task->installation_id] = ['machine_id' => $f['machine']->id, 'installation_id' => $task->installation_id, 'last_seen_at' => $at, 'last_status_at' => $at];
         Cache::put('node_instances:' . $f['machine']->id, $rows, 300);
@@ -242,6 +248,128 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $payload = Attempt::query()->firstOrFail()->payload;
         $this->assertArrayHasKey('readiness_receipt', $payload); $this->assertArrayHasKey('dns_receipt', $payload);
         $this->assertArrayNotHasKey('forwarding_receipt', $payload);
+    }
+
+    public static function unboundDnsCases(): array { return [[false], [true]]; }
+
+    #[DataProvider('unboundDnsCases')]
+    public function test_unbound_member_requires_three_distinct_agent_reports_and_reachable_ipv4_before_aliyun_dns(bool $bindingAdded): void
+    {
+        $this->nodeReadiness = true;
+        $f = $this->fixtures[0];
+        DB::table('v2_server')->where('machine_id', $f['machine']->id)->delete();
+        $run = $this->startSets(['A'], 'aliyun', 1, false);
+        $this->assertTrue(Member::query()->sole()->payload['agent_only']);
+        $run = $this->advance($run); $task = $this->task();
+        $this->assertCount(1, $this->posts);
+        $this->assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
+        $task->refresh()->fill(['dispatched_at' => time() - 10, 'next_check_at' => 0])->save();
+        $ip = $task->public_ips[0]; $now = time();
+        $this->report($f, $task, $ip, true, $now - 7, true, uptime: $now - 7);
+        $this->report($f, $task, $ip, true, $now - 6, true, uptime: $now - 7);
+        $this->report($f, $task, $ip, true, $now - 5, true);
+        $run = $this->advance($run);
+        $this->assertSame('waiting_agent', $task->fresh()->status, json_encode($run));
+        $this->assertSame(0, $this->dnsWrites);
+        foreach ([-4, -3, -2] as $at) $this->report($f, $task, $ip, false, $now + $at, true, str_repeat('f', 32));
+        $task->fresh()->fill(['next_check_at' => 0])->save(); $run = $this->advance($run);
+        $this->assertSame('waiting_ipv4_probe', $task->fresh()->status, json_encode($run));
+        $this->assertSame(0, $this->dnsWrites);
+        $this->report($f, $task, $ip, true, $now - 1, true, str_repeat('f', 32));
+        $task->fresh()->fill(['next_check_at' => 0])->save(); $run = $this->advance($run);
+        $this->assertSame('awaiting_dns', $run['members'][0]['phase'], json_encode($run));
+        $proof = \App\Models\MachineNativeAddressProof::query()->sole();
+        $this->assertSame('native_agent_readiness_v1', $proof->payload['origin']);
+        $this->assertFalse($proof->payload['protocol_verified']);
+        $this->assertSame(0, $this->dnsWrites);
+        if ($bindingAdded) DB::table('v2_server')->insert(['id' => 1, 'machine_id' => $f['machine']->id, 'enabled' => false,
+            'type' => 'hysteria', 'port' => 8443, 'server_port' => 8443]);
+        $run = $this->finishSets($run);
+        $this->assertSame($bindingAdded ? 'needs_review' : 'completed', $run['status'], json_encode($run));
+        $this->assertSame($bindingAdded ? 0 : 3, $this->dnsWrites);
+        $this->assertCount(1, $this->posts);
+        $this->assertSame(0, $this->verifications);
+    }
+
+    public function test_healthy_unbound_source_and_one_failed_report_never_admit_replacement(): void
+    {
+        $this->nodeReadiness = true; $f = $this->fixtures[0];
+        DB::table('v2_server')->where('machine_id', $f['machine']->id)->delete();
+        $service = $this->startSets(['A'], 'aliyun', 1, false, operator: true);
+        $shadow = app(\App\Services\ServerMachine\Cloud\MachineFailoverShadow::class);
+        \App\Models\MachineFailoverObservation::query()->where('policy_id', $f['policy']->id)->delete();
+        Cache::forget('machine_addresses:' . $f['machine']->id . ':' . hash('sha256', $f['machine']->token));
+        $this->sourceReport($f, true, time() - 6);
+        $this->assertSame('healthy', $shadow->report($service['id'], $service['revision'], $this->admin->id)['members'][0]['decision']);
+        $this->sourceReport($f, false, time() - 1);
+        $member = $shadow->report($service['id'], $service['revision'], $this->admin->id)['members'][0];
+        $this->assertSame('awaiting_samples', $member['decision'], json_encode($member));
+        $this->assertNotContains('node_group_empty', $member['blockers']);
+        $this->assertCount(0, $this->posts);
+        $this->assertSame(0, $this->dnsWrites);
+    }
+
+    public static function initialSourceCases(): array { return [['normal'], ['revoked'], ['unknown']]; }
+
+    #[DataProvider('initialSourceCases')]
+    public function test_initial_source_requires_a_pinned_empty_slot_and_never_changes_dns_or_queues(string $mode): void
+    {
+        $f = $this->fixtures[0];
+        $seed = app(\App\Services\ServerMachine\Cloud\MachineFailoverInitialSource::class);
+        $this->nodeReadiness = true; $this->enable();
+        $service = app(MachineFailoverServiceRegistry::class)->save(['name' => 'First source', 'max_parallel' => 1,
+            'attempt_limit' => 1, 'members' => [['policy_id' => $f['policy']->id, 'policy_revision' => 1,
+                'name' => 'Empty member', 'priority' => 1, 'enabled' => true]]], $this->admin->id);
+        $grant = ['service_id' => $service['id'], 'service_revision' => 1, 'member_id' => $service['members'][0]['id'],
+            'release_id' => $this->release->id, 'admin_id' => $this->admin->id, 'expires_at' => time() + 1800];
+        config(['machine_failover.initial_sources' => [$service['id'] => $grant]]);
+        try { $seed->advance($service['id']); $this->fail('A template alone must not enable execution.'); }
+        catch (CloudException $error) { $this->assertSame('initial_source_not_authorized', $error->getMessage()); }
+        config(['machine_failover.admission_enabled' => true]);
+        DB::table('v2_server')->where('machine_id', $f['machine']->id)->delete();
+        try { $seed->advance($service['id']); $this->fail('An installed source without nodes is not empty.'); }
+        catch (CloudException $error) { $this->assertSame('initial_source_not_empty', $error->getMessage()); }
+        $this->assertCount(0, $this->posts);
+
+        MachineOwnedDns::query()->where('policy_id', $f['policy']->id)->delete();
+        MachineOwnedInstance::query()->where('policy_id', $f['policy']->id)->delete();
+        $f['source']->delete();
+        Cache::forget('machine_addresses:' . $f['machine']->id . ':' . hash('sha256', $f['machine']->token));
+        if ($mode === 'revoked') $this->duringPreflight = fn () => config(['machine_failover.initial_sources' => []]);
+        if ($mode === 'unknown') $this->mode = 'unknown_with_instance';
+        $created = $seed->advance($service['id']);
+        if ($mode === 'revoked') {
+            $task = Task::query()->findOrFail($created['task_id']);
+            $this->assertSame('failed', $task->status);
+            $this->assertSame('initial_source_not_authorized', $task->reason);
+            $this->assertNull($task->dispatched_at);
+            $this->assertCount(0, $this->posts);
+            $this->assertSame(0, $this->dnsWrites);
+            Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
+            return;
+        }
+        if ($mode === 'unknown') {
+            $this->assertSame('outcome_unknown', $created['status']);
+            Task::query()->findOrFail($created['task_id'])->fill(['next_check_at' => 0])->save();
+            $reconciled = $seed->advance($service['id']);
+            $this->assertSame($created['task_id'], $reconciled['task_id']);
+            $this->assertCount(1, $this->posts);
+            $created = $reconciled;
+        }
+        $this->assertSame('waiting_initialization', $created['status'], json_encode($created));
+        $task = Task::query()->findOrFail($created['task_id']);
+        $this->assertSame($created, $seed->advance($service['id']));
+        $this->assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
+        $task->refresh()->fill(['dispatched_at' => time() - 10, 'next_check_at' => 0])->save();
+        $now = time(); $ip = $task->public_ips[0];
+        foreach ([-3, -2, -1] as $at) $this->report($f, $task, $ip, true, $now + $at, true);
+        $accepted = $seed->advance($service['id']);
+        $this->assertSame(['task_id' => $task->id, 'status' => 'accepted', 'dns_changed' => false], $accepted);
+        $this->assertSame($accepted, $seed->advance($service['id']));
+        $this->assertSame($task->id, MachineOwnedInstance::query()->where('active_policy_id', $f['policy']->id)->sole()->task_id);
+        $this->assertCount(1, $this->posts);
+        $this->assertSame(0, $this->dnsWrites);
+        Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
     }
 
     public function test_readiness_workflow_waits_through_install_reports_and_ipv4_without_recreating(): void

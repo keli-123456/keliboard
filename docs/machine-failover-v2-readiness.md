@@ -54,6 +54,41 @@ The readiness proof confirms Agent/configuration/IPv4 evidence. It does not
 prove an open service port or end-to-end application traffic. DNS provider
 readback does not claim public-resolver or TTL propagation verification.
 
+## Members Without Proxy Nodes
+
+A member with a registered source and a service DNS record set can use
+Agent-only readiness when it has no direct or replica proxy-node bindings.
+Disabled nodes are still bindings. The original source must still produce
+distinct, fresh failure rounds at the configured threshold. Missing or stale
+reports from a registered source are not a missing machine.
+
+New readiness executions pin that mode before creating a candidate. The
+candidate must report an explicitly empty node configuration, its exact
+installation, release and IP, and three recent reports with advancing
+uptime from the same Agent session. Then its verified public IPv4 must pass
+the current domestic probe. Duplicate reports do not count, and a session,
+binary or IP change starts a new streak. A binding added during the run
+invalidates Agent-only admission. Existing node-backed and protocol runs
+keep their original requirements. Agent-only proof never represents a
+forwarding test.
+
+For an empty logical member, `machines:seed-failover-sources <service>`
+advances an explicitly authorized initial source using the saved cloud
+template. The configuration entry is keyed by service ID in
+`machine_failover.initial_sources` and pins `service_id`, `service_revision`,
+`member_id`, `release_id`, `admin_id` and `expires_at`. The list is empty by
+default; the existing admission and provisioning gates and test-machine
+allowlist still apply. The existing admission schedule runs configured entries
+only. Any existing task, owned resource, DNS ownership or Agent record
+prevents treating a member as empty. A repeat advances the original task;
+uncertain provider outcomes do not authorize a new create. This does not use
+the shared admin job queue.
+
+An accepted first source is recorded for monitoring, but does not publish an
+initial DNS record or take over an existing record. Actual replacement only
+changes a verified, already owned DNS record set after candidate readiness
+passes. No changes were made to live gates or infrastructure.
+
 ## Independent HY2 / TCP / UDP Diagnostic
 
 The advanced acceptance workspace retains the existing real worker challenge,

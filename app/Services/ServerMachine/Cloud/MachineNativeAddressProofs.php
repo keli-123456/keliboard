@@ -84,7 +84,7 @@ class MachineNativeAddressProofs
                 || $row->valid_until <= time() || $row->issued_at > time() || $row->valid_until > $row->issued_at + 1200
                 || $row->valid_until !== $context['deadline_at'] || $row->ip !== ($context['addresses'][$row->family] ?? null)
                 || !hash_equals($row->context_hash, $this->hash($context))
-                || ($row->payload['origin'] ?? null) !== 'native_node_readiness_v1'
+                || ($row->payload['origin'] ?? null) !== $this->readinessOrigin($context)
                 || ($row->payload['protocol_verified'] ?? null) !== false || isset($row->payload['receipt']) || $row->receipt_sha256 !== null
                 || !MachineIntentJson::same($row->payload['context'] ?? null, $context)
                 || !is_string($row->seal) || !hash_equals($row->seal, $this->seal($row))) throw new CloudException('native_address_not_verified');
@@ -120,7 +120,7 @@ class MachineNativeAddressProofs
                     'family' => $family, 'ip' => $context['addresses'][$family], 'state' => 'ready',
                     'context_hash' => $this->hash($context), 'request_sha256' => $this->hash(['node_readiness', $family, $context]),
                     'issued_at' => time(), 'deadline_at' => $context['deadline_at'], 'valid_until' => $context['deadline_at'],
-                    'payload' => ['context' => $context, 'origin' => 'native_node_readiness_v1', 'protocol_verified' => false]]);
+                    'payload' => ['context' => $context, 'origin' => $this->readinessOrigin($context), 'protocol_verified' => false]]);
                 $row->seal = $this->seal($row); $row->save();
                 return $row;
             });
@@ -140,6 +140,10 @@ class MachineNativeAddressProofs
         return hash_hmac('sha256', 'native-address-v2:' . MachineIntentJson::encode([$row->id, $row->attempt_id, $row->instance_id,
             $row->family, $row->ip, $row->state, $row->issued_at, $row->deadline_at, $row->valid_until, $row->context_hash,
             $row->request_sha256, $row->receipt_sha256, $row->payload]), $key);
+    }
+    private function readinessOrigin(array $context): string
+    {
+        return ($context['runtime']['mode'] ?? null) === 'agent_only' ? 'native_agent_readiness_v1' : 'native_node_readiness_v1';
     }
     private function hash(array $v): string { return hash('sha256', MachineIntentJson::encode($v)); }
 }

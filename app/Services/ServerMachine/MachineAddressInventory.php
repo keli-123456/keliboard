@@ -29,6 +29,7 @@ class MachineAddressInventory
                 $next = $status === null ? $previous : $this->group($installation, $status, $now, $previous) + $previous;
                 if ($status !== null) {
                     $next['runtime'] = $runtime;
+                    $next['report_streak'] = $this->reportStreak($previous['report_streak'] ?? [], $status, $runtime, $now);
                     if ($sample = $this->network($net, $now, false)) $next['network'] = $sample;
                 } elseif ($tick !== null) {
                     $fast = $previous['fast_network'] ?? [];
@@ -63,6 +64,27 @@ class MachineAddressInventory
             return [];
         }
         return array_map(fn ($key) => (array) ($cache[$key] ?? []), $keys);
+    }
+
+    private function reportStreak(array $previous, array $status, array $runtime, int $at): array
+    {
+        $ip = MachineEntryProbe::publicIp($status['public_ipv4'] ?? null);
+        $session = $runtime['observation_session'] ?? null;
+        $binary = $runtime['binary_sha256'] ?? null;
+        $version = $runtime['version'] ?? null;
+        $uptime = $runtime['observation_uptime'] ?? null;
+        if (!$ip || str_contains($ip, ':') || !is_string($session) || !preg_match('/^[a-f0-9]{32}$/D', $session)
+            || !is_string($binary) || !preg_match('/^[a-f0-9]{64}$/D', $binary) || !is_string($version)
+            || !is_int($uptime) || $uptime < 0 || ($runtime['configured_nodes'] ?? null) !== []) return [];
+        $pin = ['ipv4' => $ip, 'session' => $session, 'binary' => $binary, 'version' => $version];
+        $same = array_intersect_key($previous, $pin) === $pin;
+        $ats = $same ? $previous['at'] : [];
+        $last = end($ats);
+        $lastUptime = $same ? ($previous['uptime'] ?? -1) : -1;
+        if ($uptime <= $lastUptime || ($last !== false && $at <= $last)) return $same ? $previous : [];
+        if ($last !== false && $at - $last > 90) $ats = [];
+        $ats[] = $at;
+        return $pin + ['at' => array_slice($ats, -3), 'uptime' => $uptime];
     }
 
     public function probes(array $rows, int $now): array

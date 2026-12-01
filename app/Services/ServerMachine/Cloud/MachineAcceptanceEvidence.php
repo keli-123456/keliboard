@@ -22,8 +22,11 @@ class MachineAcceptanceEvidence
         $resource = new MachineCloudResource(['machine_id' => $policy->machine_id, 'installation_id' => $instance->installation_id,
             'machine_authority' => $task->machine_authority, 'public_ips' => $task->public_ips]);
         $health = $this->health->snapshot($resource, $task->dispatched_at);
-        if (!$health['ready'] || $health['nodes'] !== 'fresh') throw new CloudException('reports_not_ready');
+        $agentOnly = MachineFailoverAgentOnly::forTask($task);
+        if (!$health['ready'] || $health['nodes'] !== ($agentOnly ? 'not_bound' : 'fresh')) throw new CloudException('reports_not_ready');
         $row = $this->addresses->snapshots([$machine], true)[$machine->id][$instance->installation_id] ?? [];
+        if ($agentOnly && !MachineFailoverAgentOnly::consecutive($row, $task->dispatched_at, time(), [$instance->ip]))
+            throw new CloudException('reports_not_ready');
         $runtime = $row['runtime'] ?? [];
         if (($runtime['binary_sha256'] ?? null) !== $instance->binary_sha256
             || ltrim((string) ($runtime['version'] ?? ''), 'v') !== ltrim($instance->version, 'v')
@@ -33,7 +36,7 @@ class MachineAcceptanceEvidence
             || ($probe['checked_at'] ?? 0) <= $task->dispatched_at || ($probe['addresses'][$instance->ip]['status'] ?? null) !== 'reachable') throw new CloudException('ipv4_not_verified');
         $bindings = NodeMachineBinding::available() ? DB::table('v2_server_machine_binding')->where('machine_id', $machine->id)->pluck('server_id') : [];
         $nodes = Server::query()->where('enabled', true)->where(fn ($query) => $query->where('machine_id', $machine->id)->orWhereIn('id', $bindings))->orderBy('id')->get();
-        if ($nodes->isEmpty() || $nodes->count() > 128) throw new CloudException('invalid_node_group');
+        if ($nodes->isEmpty() !== $agentOnly || $nodes->count() > 128) throw new CloudException('invalid_node_group');
         $projection = []; $configs = [];
         foreach ($nodes as $node) {
             $port = $node->server_port ?: $node->port;
@@ -44,6 +47,7 @@ class MachineAcceptanceEvidence
         }
         if (($runtime['configured_nodes'] ?? null) !== $projection) throw new CloudException('configuration_not_verified');
         return ['configuration_fingerprint' => hash('sha256', json_encode($configs, JSON_THROW_ON_ERROR)), 'nodes' => $projection,
-            'session' => $runtime['observation_session'], 'binary_sha256' => $instance->binary_sha256, 'ip' => $instance->ip];
+            'session' => $runtime['observation_session'], 'binary_sha256' => $instance->binary_sha256, 'ip' => $instance->ip]
+            + ($agentOnly ? ['mode' => 'agent_only'] : []);
     }
 }

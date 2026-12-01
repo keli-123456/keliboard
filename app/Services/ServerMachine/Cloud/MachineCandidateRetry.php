@@ -179,7 +179,10 @@ class MachineCandidateRetry
         $health = app(MachineCloudHealth::class)->snapshot(new MachineCloudResource(['machine_id' => $task->machine_id,
             'installation_id' => $task->installation_id, 'machine_authority' => $task->machine_authority, 'public_ips' => $task->public_ips]), $task->dispatched_at);
         $ips = array_values(array_filter($task->public_ips ?? [], fn ($ip) => !str_contains($ip, ':')));
-        $valid = $health['ready'] && $health['nodes'] === 'fresh' && $config['enabled'] && $probe !== null
+        $agentOnly = MachineFailoverAgentOnly::forTask($task);
+        $valid = $health['ready'] && $health['nodes'] === ($agentOnly ? 'not_bound' : 'fresh')
+            && (!$agentOnly || MachineFailoverAgentOnly::consecutive($row, $task->dispatched_at, $this->clock(), $ips))
+            && $config['enabled'] && $probe !== null
             && ($snapshot['address_installation_id'] ?? null) === $task->installation_id
             && ($snapshot['valid_until'] ?? 0) >= $this->clock() && ($snapshot['checked_at'] ?? 0) > $task->dispatched_at
             && ($snapshot['checked_at'] ?? PHP_INT_MAX) <= $this->clock()

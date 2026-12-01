@@ -15,6 +15,8 @@ return [
     // Internal, revision-pinned admission only; the execution gate still rejects it.
     'admission_enabled' => false,
     'admission_authorizations' => [],
+    // Revision-pinned initial provisioning only; never authorizes DNS or replaces a source.
+    'initial_sources' => [],
     // Separate authorization is required; collecting a plan never enables creation.
     'allow_replacement' => false,
     'allowed_replacement_policy_ids' => [],

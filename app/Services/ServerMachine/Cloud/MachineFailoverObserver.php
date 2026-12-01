@@ -57,12 +57,15 @@ class MachineFailoverObserver
         MachineFailoverOperatorPermit::requireLegacyClosed();
         if (!$this->available()) throw new CloudException('migration_required');
         $result = ['policies_checked' => 0, 'errors' => 0, 'executed' => false];
-        $ids = Policy::query()->where('slot', 'like', 'adopted-operator:%')
+        $ids = Policy::query()
             ->whereIn('id', Member::query()->where('enabled', true)->select('policy_id'))
             ->whereIn('id', MachineOwnedInstance::query()->whereNotNull('active_policy_id')->select('active_policy_id'))
             ->orderBy('id')->limit(100)->pluck('id');
         foreach ($ids as $id) {
-            try { $this->recordObservation($id, operator: true); $result['policies_checked']++; }
+            try {
+                if (!$this->operatorSource(Policy::query()->findOrFail($id))) continue;
+                $this->recordObservation($id, operator: true); $result['policies_checked']++;
+            }
             catch (\Throwable) { $result['errors']++; }
         }
         return $result;
@@ -167,9 +170,18 @@ class MachineFailoverObserver
 
     private function operatorSource(Policy $policy): bool
     {
-        return MachineFailoverSourceAdmission::managed($policy)
-            && Member::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->where('enabled', true)->exists()
-            && MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->where('policy_revision', $policy->revision)->where('status', 'active')->exists();
+        if (!Schema::hasTable('v2_machine_owned_instance') || !Schema::hasTable('v2_machine_failover_member')) return false;
+        $active = MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->where('policy_revision', $policy->revision)
+            ->where('status', 'active')->exists();
+        if (!$active || !Member::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->where('enabled', true)->exists())
+            return false;
+        if (MachineFailoverSourceAdmission::managed($policy)) return true;
+        if (!str_starts_with($policy->slot, 'independent:') || !Schema::hasTable('v2_machine_provision_task')) return false;
+        // A later healthy replacement keeps collecting for the same seeded member.
+        $seed = MachineProvisionTask::query()->where('machine_id', $policy->machine_id)->where('slot', $policy->slot)
+            ->where('status', 'accepted')->orderBy('created_at')->orderBy('id')->first();
+        return ($seed->payload['initial_source']['policy_id'] ?? null) === $policy->id
+            && ($seed->evidence['initial_source_verified'] ?? null) === true;
     }
 
     private function capture(Policy $policy, int $now): array

@@ -108,6 +108,7 @@ class MachineFailoverNativeBridge
                 $rows[] = ['member_id' => $match[0]['id'], 'policy_id' => $policy->id, 'policy_revision' => $policy->revision, 'plan_id' => $id,
                     'episode_key' => $source['episode_key'], 'payload' => ['source' => $source, 'priority' => $match[0]['priority'],
                         'source_instance_id' => $active->id] + $dnsPayload
+                        + (MachineFailoverAgentOnly::eligible($policy, $snapshot, $workflow) ? ['agent_only' => true] : [])
                         + (($retry = app(MachineCandidateRetry::class)->pin($policy, $workflow)) === null ? [] : ['candidate_retry' => $retry])];
             }
             if ($admission !== null) app(MachineFailoverAdmission::class)->assertStart($admission, $snapshot, $release, array_column($rows, 'episode_key', 'plan_id'));
@@ -414,6 +415,9 @@ class MachineFailoverNativeBridge
             || !MachineIntentJson::same($plan, $this->input($policy, array_intersect_key($plan, array_flip(['account_id', 'provider', 'credential_pool']))))) throw new CloudException('native_lineage_changed');
         if ($task && ($task->admin_id !== $run->admin_id || !$this->bindingCurrent($attempt, $task))) throw new CloudException('native_lineage_changed');
         if (!$task?->dispatched_at) {
+            if (($member->payload['agent_only'] ?? false)
+                && !MachineFailoverAgentOnly::eligible($policy, $run->payload['snapshot'], MachineFailoverWorkflow::forRun($run)))
+                throw new CloudException('agent_only_scope_changed');
             if (MachineFailoverWorkflow::forRun($run) === MachineFailoverWorkflow::READINESS)
                 app(MachineInstanceAcceptance::class)->gate($policy->id, 'allow_readiness');
             $this->source($member, $policy);

@@ -50,8 +50,10 @@ final class MachineFailoverAttention
                     $issues[] = 'policy_changed';
                     continue;
                 }
-                if ($nodes !== null && !$nodes->has($member->machine_id)) $issues[] = 'nodes_missing';
                 $slots = $dns->get($service->id);
+                $agentOnly = $slots?->has($member->id) && MachineFailoverWorkflow::configured() === MachineFailoverWorkflow::READINESS
+                    && $nodes !== null && !$nodes->has($member->machine_id) && MachineFailoverAgentOnly::unbound($member->machine_id);
+                if ($nodes !== null && !$nodes->has($member->machine_id) && !$agentOnly) $issues[] = 'nodes_missing';
                 if ($slots !== null ? !$slots->has($member->id) : (!$policy->dns_hostname || !$policy->dns_credential_id))
                     $issues[] = 'dns_missing';
                 $last = $observations->get($policy->id . ':' . $policy->revision);
