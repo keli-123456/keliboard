@@ -265,7 +265,7 @@ trait TestsHandoverDispatch
         else Cache::forget(MachineFailoverQueue::OPERATOR_HEARTBEAT);
     }
 
-    private function operatorTick(array $run): array
+    protected function operatorTick(array $run): array
     {
         Runtime::query()->whereKey($run['id'])->update(['next_check_at' => 0]);
         $this->task()->fill(['next_check_at' => 0])->save();
@@ -832,7 +832,7 @@ trait TestsHandoverDispatch
         self::assertSame(0, $this->dnsWrites);
     }
 
-    public function test_planned_agent_overlap_only_accepts_the_bound_pair_and_fresh_provider_identity(): void
+    protected function plannedOverlapFixture(): array
     {
         [$service, $source, $operator, $member] = $this->plannedOperator();
         $this->handoverSchema();
@@ -844,19 +844,26 @@ trait TestsHandoverDispatch
         $machine = $source['machine']->fresh();
         self::assertNull(MachineFailoverReportPair::current($machine));
         $task = $this->task();
-        $origin = $source['source']->installation_id;
         $next = $task->installation_id;
-        $third = str_repeat('5', 32);
         self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $next, $this->callbackSecret($task), 'succeeded'));
         $task->refresh();
         $pair = MachineFailoverReportPair::current($machine);
         self::assertNotNull($pair);
+        $run = Execution::query()->findOrFail($accepted['execution_id']);
+        return [$source, $machine, $task, $run, $pair, $this->release];
+    }
+
+    public function test_planned_agent_overlap_only_accepts_the_bound_pair_and_fresh_provider_identity(): void
+    {
+        [$source, $machine, $task, $run, $pair] = $this->plannedOverlapFixture();
+        $origin = $source['source']->installation_id;
+        $next = $task->installation_id;
+        $third = str_repeat('5', 32);
         self::assertTrue($pair->matches([$next, $origin]));
         self::assertFalse($pair->matches([$origin, $next, $third]));
         self::assertFalse($pair->matches([$origin, $third]));
         self::assertFalse($pair->matches([$next, $next]));
         self::assertFalse($pair->allowsWorker());
-        $run = Execution::query()->findOrFail($accepted['execution_id']);
         MachineFailoverOperatorPermit::worker($run, fn () => self::assertTrue($pair->allowsWorker()));
 
         $old = ['installation_id' => $origin, 'ips' => [['ip' => $source['sourceIp'], 'observed' => false]]];
@@ -884,6 +891,19 @@ trait TestsHandoverDispatch
         $private = MachineFailoverReportConflict::mergeReports($redis, $machine, [$origin => $old],
             fn ($rows) => $rows + [$next => $candidate, $third => $candidate]);
         self::assertSame([$origin => $old, $next => $candidate], $private);
+        $publish = fn ($id, $rows, $merge) => MachineFailoverReportConflict::mergeReports($redis, $machine, $rows, $merge, $id);
+        self::assertSame($private, $publish($next, [$origin => $old], fn ($r) => $r + [$next => $candidate]));
+        self::assertSame($private, $publish($next, $private, fn ($r) => [$next => ['at' => 0] + $candidate]));
+        $never = fn () => throw new \LogicException('unexpected evidence merge');
+        self::assertSame($private, $publish($third, $private, $never));
+        unset($redis->values[$key]);
+        self::assertSame($private, $publish($next, $private, $never));
+        $redis->values[$key] = '1';
+        self::assertSame([], $publish($next, [], function () use ($redis, $machine, $origin, $next, $third, $candidate) {
+            MachineFailoverReportConflict::observe($redis, $machine->id, 180, [$origin, $next, $third]);
+            return [$next => $candidate];
+        }));
+        unset($redis->values[$key . ':ambiguous']);
         $read = fn () => MachineFailoverReportConflict::workerReports($redis, $machine, fn () => $private);
         self::assertSame([], $read());
         self::assertSame($private, MachineFailoverOperatorPermit::worker($run, $read));
@@ -929,11 +949,15 @@ trait TestsHandoverDispatch
         self::assertCount(1, $this->posts);
         self::assertSame(0, $this->dnsWrites);
 
-        Runtime::query()->whereKey($run->id)->update(['stop_requested_at' => time()]);
+        self::assertSame([], $publish($next, [], function () use ($run, $next, $candidate) {
+            Runtime::query()->whereKey($run->id)->update(['stop_requested_at' => time()]);
+            return [$next => $candidate];
+        }));
         self::assertNull(MachineFailoverReportPair::current($machine));
         Runtime::query()->whereKey($run->id)->update(['stop_requested_at' => null]);
         Grant::query()->sole()->fill(['expires_at' => time()])->save();
         self::assertNull(MachineFailoverReportPair::current($machine));
+        self::assertSame([], $publish($next, [], $never));
         self::assertSame(0, $this->dnsWrites);
     }
 

@@ -50,11 +50,21 @@ final class MachineFailoverReportConflict
         return $pair->matches(self::pair($redis, (int) $machine->id) ?? []) ? $rows : [];
     }
 
-    public static function mergeReports(Connection $redis, ServerMachine $machine, array $rows, callable $merge): array
+    public static function mergeReports(Connection $redis, ServerMachine $machine, array $rows, callable $merge, ?string $requiredReporter = null): array
     {
+        $id = (int) $machine->id;
+        if ($requiredReporter !== null && ($redis->get('state:conflict:' . $id) !== '1'
+            || !in_array($requiredReporter, self::pair($redis, $id) ?? [], true))) return $rows;
         $pair = self::scope($redis, $machine);
         if (!$pair) return $rows;
-        return $pair->reports($merge($pair->reports($rows), time()));
+        $accepted = $pair->reports($merge($pair->reports($rows), time()));
+        if ($requiredReporter === null) return $accepted;
+        // A bad or late packet cannot evict the last valid receipt or switch to the ordinary writer.
+        if (!isset($accepted[$requiredReporter]) || ($rows[$requiredReporter] ?? null) === $accepted[$requiredReporter]) return $rows;
+        $current = self::scope($redis, $machine);
+        $delta = $current?->reports([$requiredReporter => $accepted[$requiredReporter]]) ?? [];
+        if (!$delta || !$pair->matches(self::pair($redis, $id) ?? []) || $redis->get('state:conflict:' . $id) !== '1') return $rows;
+        return array_replace($current->reports($rows), $delta);
     }
 
     private static function validPair(array $ids): bool

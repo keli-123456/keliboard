@@ -50,3 +50,39 @@ def patch_domain(source: str) -> str:
                 return MachineFailoverReportConflict::mergeReports(MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge);
             });""")
     return source
+
+
+def patch_pair_controller(source: str) -> str:
+    # Only the authenticated shared-report branches opt in, never an omitted argument.
+    full = "->record($machine, $installation, $ip, $now, $runtime, $probeReport, $payload['net'] ?? null, exclusive: !$shared"
+    source = once(source, full + ");", full + ", plannedOverlap: $shared);")
+    fast = "$input['status']['net'] ?? null, array_intersect_key($input, ['session' => true, 'sequence' => true])"
+    return once(source, fast + ");", fast + ", plannedOverlap: true);")
+
+
+def patch_pair_inventory(source: str) -> str:
+    source = once(source, "bool $exclusive = false): void", "bool $exclusive = false, bool $plannedOverlap = false): void")
+    source = once(source, "if ($exclusive && MachineFailoverDomainState::enabled())",
+                  "if (($exclusive || $plannedOverlap) && MachineFailoverDomainState::enabled())")
+    full = "MachineFailoverDomainState::full($machine, $this->group($installation, $status, $now, []) + ['runtime' => $runtime]"
+    source = once(source, full + ");", full + ", $plannedOverlap);")
+    return once(source, "MachineFailoverDomainState::fast($machine, $installation, $probe, $tick['session'] ?? null);",
+                "MachineFailoverDomainState::fast($machine, $installation, $probe, $tick['session'] ?? null, $plannedOverlap);")
+
+
+def patch_pair_publisher(source: str) -> str:
+    """Apply to the already pair-aware private publisher; leave unrelated single-reporter writes alone."""
+    source = once(source, "function full(ServerMachine $machine, array $row):",
+                  "function full(ServerMachine $machine, array $row, bool $pairedOnly = false):")
+    source = once(source, "self::mergeFull($rows, $row, $now));",
+                  "self::mergeFull($rows, $row, $now),\n            $pairedOnly ? (string) ($row['installation_id'] ?? '') : null);")
+    source = once(source, "function fast(ServerMachine $machine, string $id, array $probe, mixed $session):",
+                  "function fast(ServerMachine $machine, string $id, array $probe, mixed $session, bool $pairedOnly = false):")
+    source = once(source, "'fast_session' => $session]);\n            return $rows;\n        });",
+                  "'fast_session' => $session]);\n            return $rows;\n        }, $pairedOnly ? $id : null);")
+    source = once(source, "function publishMachine(ServerMachine $machine, callable $merge):",
+                  "function publishMachine(ServerMachine $machine, callable $merge, ?string $requiredReporter = null):")
+    source = once(source, "use ($machine, $merge): array {\n                if (!self::conflicted((int) $machine->id))",
+                  "use ($machine, $merge, $requiredReporter): array {\n                if ($requiredReporter === null && !self::conflicted((int) $machine->id))")
+    return once(source, "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge);",
+                "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge, $requiredReporter);")
