@@ -66,6 +66,8 @@ final class MachineFailoverHandoverJournal
 
     private function attempt(Execution $run, Member $member, Attempt $attempt, array &$operations, array &$rows): void
     {
+        // The narrow cleanup owns settlement once it has recorded a cloud delete or absence.
+        if (array_key_exists(MachineFailoverStoppedCandidateCleanup::KEY, $attempt->payload)) $this->changed();
         $task = Task::query()->where('request_key', hash('sha256', $run->admin_id . ':' . $attempt->request_id))->lockForUpdate()->first();
         if ($task?->id !== $attempt->task_id) $this->changed();
         $p = $attempt->payload; $cleanup = $p['candidate_retry'] ?? [];

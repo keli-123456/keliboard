@@ -103,7 +103,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
         }
         Schema::create('v2_user', function (Blueprint $t) { $t->id(); $t->boolean('is_admin'); $t->boolean('banned')->default(false); $t->timestamps(); });
         Schema::create('v2_server_machine', function (Blueprint $t) { $t->id(); $t->string('name'); $t->string('token'); $t->boolean('is_active'); $t->timestamps(); });
-        Schema::create('v2_server', function (Blueprint $t) { $t->id(); $t->integer('machine_id'); $t->boolean('enabled'); $t->string('type'); $t->integer('port'); $t->integer('server_port'); $t->text('protocol_settings')->nullable(); });
+        Schema::create('v2_server', function (Blueprint $t) { $t->id(); $t->integer('machine_id'); $t->boolean('enabled'); $t->string('type'); $t->string('host')->nullable(); $t->integer('port'); $t->integer('server_port'); $t->text('protocol_settings')->nullable(); });
         $this->bindTestSettings(['app_url' => 'https://panel.example.test', 'server_entry_probe_enable' => true,
             'server_entry_probe_interval' => 5, 'server_entry_probe_targets' => ['1.1.1.1', '9.9.9.9']]);
         $this->admin = User::query()->create(['is_admin' => true]);
@@ -639,7 +639,11 @@ class MachineFailoverNativeBridgeTest extends TestCase
                 if (str_contains($url, '/account/settings')) { if ($this->duringPreflight) ($this->duringPreflight)(); return Http::response(['backups_enabled' => false]); }
                 if (preg_match('~/linode/instances/(\d+)$~', $url, $m)) {
                     if ($request->method() === 'DELETE') {
-                        $this->candidateDeletes++; unset($this->remote[(int) $m[1]]); return Http::response('', 204);
+                        $this->candidateDeletes++;
+                        unset($this->remote[(int) $m[1]]);
+                        if ($this->mode === 'delete_response_lost')
+                            throw new \Illuminate\Http\Client\ConnectionException('synthetic DELETE acknowledgement lost');
+                        return Http::response('', 204);
                     }
                     if ($this->duringInstanceRead && ($response = ($this->duringInstanceRead)()) !== null) return $response;
                     if (!isset($this->remote[(int) $m[1]])) return Http::response(['errors' => [['reason' => 'Not found']]], 404);

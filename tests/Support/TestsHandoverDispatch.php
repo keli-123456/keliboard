@@ -27,6 +27,7 @@ use App\Services\ServerMachine\Cloud\MachineFailoverQueue;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportConflict;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportPair;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
+use App\Services\ServerMachine\Cloud\MachineFailoverStoppedCandidateCleanup;
 use App\Services\ServerMachine\Cloud\MachineProvisionService;
 use App\Services\ServerMachine\Cloud\ProvisionBootstrap;
 use Illuminate\Redis\Connections\Connection;
@@ -793,6 +794,84 @@ trait TestsHandoverDispatch
         Grant::query()->sole()->fill(['expires_at' => time()])->save();
         self::assertNull(MachineFailoverReportPair::current($machine));
         self::assertSame(0, $this->dnsWrites);
+    }
+
+    public static function retainedCandidateCleanupCases(): array
+    {
+        return ['normal' => [false], 'delete_response_lost' => [true]];
+    }
+
+    #[DataProvider('retainedCandidateCleanupCases')]
+    public function test_stopped_candidate_cleanup_requires_exact_target_and_two_independent_absence_reads(bool $lost): void
+    {
+        [$service, $source, $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        [$recordKey, $record] = $this->enrollManualRecord($service, $operator, $member);
+        $admin = $this->admin->id;
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $admin, $member);
+        $id = $operator->start($service['id'], $preview()['confirmation'], $admin)['execution_id'];
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->first()->handle($this->runner());
+        $task = $this->task();
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
+        $view = $this->runner()->view(Execution::query()->findOrFail($id));
+        $this->runner()->stop($id, $view['revision'], str_repeat('6', 32), $admin);
+        $grant = Grant::query()->sole();
+        app(MachineFailoverHandover::class)->revoke($grant->id, $admin);
+        $cleanup = app(MachineFailoverStoppedCandidateCleanup::class);
+        $target = $task->external_id;
+        $advance = fn () => $cleanup->advance($id, $target, $admin);
+        $this->code('stopped_candidate_scope_changed', fn () => $cleanup->advance($id, $source['source']->external_id, $admin));
+        $this->records[$recordKey]['Value'] = $task->public_ips[0];
+        $this->code('managed_dns_identity_changed', $advance);
+        $this->records[$recordKey] = $record;
+        $node = DB::table('v2_server')->insertGetId(['machine_id' => 99999, 'enabled' => false, 'type' => 'hysteria',
+            'host' => $task->public_ips[0], 'port' => 443, 'server_port' => 443]);
+        $this->code('stopped_candidate_scope_changed', $advance);
+        DB::table('v2_server')->where('id', $node)->delete();
+        self::assertTrue($cleanup->review($id, $target, $admin)['present']);
+        self::assertSame(0, $this->candidateDeletes);
+        self::assertSame(1, $grant->fresh()->writer_slot);
+
+        $this->mode = $lost ? 'delete_response_lost' : 'success';
+        Carbon::setTestNow(now());
+        try {
+            self::assertSame(0, $advance()['absence_reads']);
+            self::assertSame(1, $this->candidateDeletes);
+            self::assertSame(1, $grant->fresh()->writer_slot);
+            self::assertSame(0, $advance()['absence_reads']);
+            self::assertSame(1, $this->candidateDeletes);
+            Carbon::setTestNow(now()->addSeconds(10));
+            self::assertSame(1, $advance()['absence_reads']);
+            self::assertSame(1, $advance()['absence_reads']);
+            self::assertSame(1, $grant->fresh()->writer_slot);
+
+            if ($lost) {
+                Carbon::setTestNow(now()->addSeconds(10));
+                $this->duringInstanceRead = fn () => Http::response([], 503);
+                self::assertSame(0, $advance()['absence_reads']);
+                self::assertSame(1, $grant->fresh()->writer_slot);
+                $this->duringInstanceRead = null;
+                Carbon::setTestNow(now()->addSeconds(10));
+                self::assertSame(1, $advance()['absence_reads']);
+            }
+            Carbon::setTestNow(now()->addSeconds(10));
+            self::assertSame(['state' => 'closed', 'instance_id' => $target, 'absence_reads' => 2], $advance());
+            self::assertSame('closed', $advance()['state']);
+        } finally {
+            Carbon::setTestNow();
+        }
+        self::assertSame(1, $this->candidateDeletes);
+        self::assertNull($grant->fresh()->writer_slot);
+        self::assertSame('candidate_confirmed_absent', $grant->fresh()->closure_receipt['result']);
+        self::assertSame('stopped', Execution::query()->findOrFail($id)->status);
+        self::assertSame('stopped_candidate_absent', $task->fresh()->reason);
+        self::assertSame('released', Attempt::query()->sole()->status);
+        self::assertCount(1, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+        self::assertSame($record, $this->records[$recordKey]);
+        self::assertSame('active', MachineOwnedInstance::query()->where('task_id', $source['source']->id)->sole()->status);
+        self::assertSame(1, ManagedRecord::query()->count());
+        self::assertNull($preview()['blocker']);
     }
 
     public function test_managed_planned_operator_refuses_an_external_remark_change_after_confirmation(): void
