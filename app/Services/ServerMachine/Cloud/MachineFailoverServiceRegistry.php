@@ -90,6 +90,7 @@ class MachineFailoverServiceRegistry
             if (!$service->exists && Service::query()->count() >= 50) throw new CloudException('limit_reached');
             if ($service->exists && Run::query()->where('service_id', $service->id)->where('status', 'running')->exists()) throw new CloudException('run_active');
             if ($service->exists && $this->nativeHistory($service->id, true)) throw new CloudException('run_active');
+            if ($service->exists) app(MachineFailoverManagedDns::class)->rememberSettingsScope($service->id, $service->revision, $admin);
             $seen = []; $machines = []; $values = [];
             $previous = $monitor && $service->exists ? Member::query()->where('service_id', $service->id)->get()->keyBy('policy_id') : collect();
             foreach ($input['members'] as $row) {

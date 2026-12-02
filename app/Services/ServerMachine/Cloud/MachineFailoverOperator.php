@@ -56,7 +56,7 @@ final class MachineFailoverOperator
             if ($scope !== $token['scope']) throw new CloudException('operator_scope_changed');
             if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
             $result = isset($scope['managed_record'])
-                ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'])
+                ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'])
                 : MachineFailoverOperatorPermit::start($scope['grant_id'], $service, $token['revision'], $scope['release_id'], $admin,
                     $scope['plan_ids'], fn () => $this->native->start($service, $token['revision'], $scope['plan_ids'], $scope['release_id'],
                         $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null), $plannedMember);
@@ -139,7 +139,7 @@ final class MachineFailoverOperator
                 if (!isset($candidates[$plannedMember])) throw new CloudException('member_missing');
                 $serviceCheck = app(MachineFailoverPlannedReplacement::class);
                 try {
-                    if ($managed) app(MachineFailoverManagedDns::class)->assertCurrent($managed, $snapshot, $admin, $plannedMember, initiating: true);
+                    if ($managed) app(MachineFailoverManagedDns::class)->assertCurrent($managed, $snapshot, $admin, $plannedMember, initiating: true, settingsOnly: true);
                     $planned = $serviceCheck->inspect($snapshot, $plannedMember);
                     $view['valid_until'] = min($view['valid_until'], $planned['valid_until']);
                     $planned['pin']['dns_baseline'] = $serviceCheck->dnsBaseline($snapshot, $plannedMember, $managed);
@@ -181,6 +181,14 @@ final class MachineFailoverOperator
                     }
                 }
                 throw new CloudException($view['blockers'][0]);
+            }
+            if ($plannedMember !== null) {
+                $checks = app(MachineReplacementService::class)->plannedBlockers($snapshot, $plannedMember);
+                if ($checks) {
+                    $view['blockers'] = array_values(array_unique(array_map(
+                        fn ($code) => $code === 'pre_create_check_unknown' ? 'replacement_guard_failed' : $code, $checks)));
+                    throw new CloudException($view['blockers'][0]);
+                }
             }
             MachineFailoverOperatorPermit::requireConsumer();
             $view['valid_until'] = min($view['valid_until'], $expiry);

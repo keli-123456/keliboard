@@ -85,7 +85,9 @@ class MachineFailoverBudget
             'runtime' => app(MachineFailoverRunner::class)->view($run),
             'members' => $members->map(function ($member) use ($review) {
                 $name = MachineFailoverMember::query()->whereKey($member->member_id)->value('name');
-                return $member->only(['id', 'member_id', 'policy_id', 'policy_revision', 'phase', 'reason']) + ['name' => $name,
+                return $member->only(['id', 'member_id', 'policy_id', 'policy_revision', 'phase']) + ['name' => $name,
+                    'reason' => $this->replacementReason($member->reason, $member->payload['replacement_diagnostic'] ?? null),
+                    'replacement_diagnostic' => CloudException::safeReplacementDiagnostic($member->payload['replacement_diagnostic'] ?? null),
                     'review' => $review->summary($member->id, null),
                     'attempts' => Attempt::query()->where('execution_member_id', $member->id)->orderBy('ordinal')->get()->map(function ($attempt) use ($review) {
                         $task = $attempt->task_id ? Task::query()->find($attempt->task_id) : null;
@@ -93,7 +95,9 @@ class MachineFailoverBudget
                         $proofs = app(MachineFailoverProofView::class)->forAttempt($attempt);
                         return $attempt->only(['id', 'ordinal', 'task_id', 'status', 'reserved_cents', 'created_at']) + [
                             'account_name' => Account::query()->whereKey($attempt->account_id)->value('name'), 'task_status' => $task?->status,
-                            'task_reason' => $task?->reason, 'installation_prefix' => $task ? substr($task->installation_id, 0, 8) : null,
+                            'task_reason' => $this->replacementReason($task?->reason, $task?->evidence['replacement_diagnostic'] ?? null),
+                            'installation_prefix' => $task ? substr($task->installation_id, 0, 8) : null,
+                            'replacement_diagnostic' => CloudException::safeReplacementDiagnostic($task?->evidence['replacement_diagnostic'] ?? null),
                             'external_id' => $task?->external_id, 'initialization' => $task?->bootstrap_state,
                             'readiness_verified' => isset($attempt->payload['readiness_receipt']),
                             'forwarding_verified' => isset($attempt->payload['forwarding_receipt']),
@@ -103,6 +107,14 @@ class MachineFailoverBudget
                             + $proofs;
                     })->all()];
             })->all()];
+    }
+
+    private function replacementReason(?string $reason, mixed $stored): ?string
+    {
+        if ($reason !== 'replacement_guard_failed') return $reason;
+        $diagnostic = CloudException::safeReplacementDiagnostic($stored);
+        $first = ($diagnostic['guard'] ?? null) === 'replacement_preflight' ? $diagnostic['failed_fields'][0] : null;
+        return $first !== null && $first !== 'pre_create_check_unknown' ? $first : $reason;
     }
 
     public function capture(int $id, int $revision, int $admin): array

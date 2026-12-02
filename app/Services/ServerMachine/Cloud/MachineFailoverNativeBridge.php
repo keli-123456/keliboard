@@ -43,19 +43,25 @@ class MachineFailoverNativeBridge
         return $this->enroll($result, $operator);
     }
 
-    public function startManaged(string $bindingId, int $service, int $revision, int $release, string $request, int $admin, array $planned): array
+    public function startManaged(string $bindingId, int $service, int $revision, int $release, string $request, int $admin, array $planned, string $confirmedContext): array
     {
         MachineFailoverOperatorPermit::requireEnabled();
         $this->registry->actor($admin);
-        $result = $this->registry->locked(fn () => DB::transaction(function () use ($bindingId, $service, $revision, $release, $request, $admin, $planned) {
+        $managed = app(MachineFailoverManagedDns::class);
+        $prior = $managed->find($service);
+        if (!$prior || $prior->id !== $bindingId || !is_int($planned['member_id'] ?? null)) throw new CloudException('managed_dns_scope_changed');
+        $review = $managed->reviewSettingsChange($prior, $this->registry->snapshot($service, $revision), $admin, $planned['member_id']);
+        $result = $this->registry->locked(fn () => DB::transaction(function () use ($bindingId, $service, $revision, $release, $request, $admin, $planned, $review, $confirmedContext) {
             $key = $this->hash([$admin, $request]);
             if ($existing = Execution::query()->useWritePdo()->where('request_key', $key)->where('service_id', $service)->first())
                 return $this->report($existing->id, $admin);
             $binding = app(MachineFailoverManagedDns::class)->find($service);
             if (!$binding || $binding->id !== $bindingId || ($binding->payload['release']['id'] ?? null) !== $release
                 || !is_int($planned['member_id'] ?? null)) throw new CloudException('managed_dns_scope_changed');
-            $grant = app(MachineFailoverHandover::class)->openManaged($binding, $this->registry->snapshot($service, $revision),
-                $admin, $planned['member_id'], $request);
+            $snapshot = $this->registry->snapshot($service, $revision);
+            if (!hash_equals($confirmedContext, $this->registry->fingerprint($snapshot))) throw new CloudException('operator_scope_changed');
+            $grant = app(MachineFailoverHandover::class)->openManaged($binding, $snapshot,
+                $admin, $planned['member_id'], $request, $review);
             return MachineFailoverOperatorPermit::start($grant->id, $service, $revision, $release, $admin, [],
                 fn () => $this->persistStart($service, $revision, [], $release, $request, $admin, null, $grant->id, $planned),
                 $planned['member_id']);

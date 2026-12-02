@@ -632,6 +632,16 @@ class MachineFailoverNativeBridgeTest extends TestCase
                 }
                 if (str_ends_with($url, '/v4/account')) return Http::response(['euuid' => 'fixture-account-' . substr(hash('sha256', $request->header('Authorization')[0]), 0, 16)]);
                 if (str_ends_with($url, '/profile/grants')) return Http::response('', 204);
+                $catalogPath = parse_url($url, PHP_URL_PATH);
+                $catalog = [
+                    '/v4/regions' => [['id' => 'sg-sin-2', 'status' => 'ok', 'site_type' => 'core', 'capabilities' => ['Linodes', 'Metadata']]],
+                    '/v4/linode/types' => [['id' => 'g6-standard-4', 'class' => 'standard', 'disk' => 163840, 'memory' => 8192, 'vcpus' => 4]],
+                    '/v4/images' => [['id' => 'linode/debian12', 'is_public' => true, 'deprecated' => false, 'status' => 'available', 'capabilities' => ['cloud-init']]],
+                ];
+                if (isset($catalog[$catalogPath])) {
+                    if ($this->mode === 'catalog_unavailable') return Http::response(['errors' => [['reason' => 'private-provider-details']]], 503);
+                    return Http::response(['page' => 1, 'pages' => 1, 'results' => 1, 'data' => $catalog[$catalogPath]]);
+                }
                 if (str_contains($url, '/volumes?')) return Http::response(['page' => 1, 'pages' => 1, 'results' => 0, 'data' => []]);
                 if (str_contains($url, '/regions/')) return Http::response(['id' => 'sg-sin-2', 'status' => 'ok', 'capabilities' => ['Metadata']]);
                 if (str_contains($url, '/images/')) return Http::response(['id' => 'linode/debian12', 'status' => 'available', 'deprecated' => false, 'capabilities' => ['cloud-init']]);

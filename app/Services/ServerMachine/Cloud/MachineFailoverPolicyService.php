@@ -129,6 +129,7 @@ class MachineFailoverPolicyService
                         'updated_by' => $admin, 'revision' => $policy->exists ? $policy->revision + 1 : 1]);
                     if ($catalog !== null) $policy->catalog_checked_at = $catalog['checked_at'];
                     if (!$policy->exists) $policy->slot = $proof === null ? 'independent:' . Str::uuid() : MachineFailoverExistingSource::slot($proof);
+                    if ($policy->exists && $afterSave === null) app(MachineFailoverManagedDns::class)->linkPolicySettings($policy, $admin);
                     $policy->save();
                     $saved = $policy->fresh();
                     return $afterSave ? $afterSave($saved) : $this->present($saved);
@@ -201,7 +202,8 @@ class MachineFailoverPolicyService
         });
     }
 
-    public function localChecks(Policy $policy, ?\App\Models\MachineProvisionTask $task = null, ?\App\Models\MachineFailoverAttempt $attempt = null): array
+    public function localChecks(Policy $policy, ?\App\Models\MachineProvisionTask $task = null,
+        ?\App\Models\MachineFailoverAttempt $attempt = null, bool $readOnlyCatalog = false): array
     {
         $credentials = app(MachineFailoverCredentials::class); $grouped = $credentials->grouped($policy);
         $account = Account::query()->find($policy->account_id, ['id', 'provider', 'revision']);
@@ -233,7 +235,7 @@ class MachineFailoverPolicyService
         $supported = MachineProvisionProviders::templateSupported($credentials->provider($policy) ?? '', $policy->region, $policy->size, $policy->image);
         $add($supported ? 'template_supported' : 'template_unsupported', $supported ? 'passed' : 'blocked');
         if ($grouped && ($task === null || $task->dispatched_at === null)) {
-            try { app(MachineCloudCatalog::class)->validateSavedTemplate($policy); $add('provider_template_valid', 'passed'); }
+            try { app(MachineCloudCatalog::class)->validateSavedTemplate($policy, $readOnlyCatalog); $add('provider_template_valid', 'passed'); }
             catch (CloudException $error) { $add($error->getMessage(), 'blocked'); }
         }
         if (!$policy->dns_credential_id || $policy->dns_hostname === '') $add('dns_not_configured', 'blocked');

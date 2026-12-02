@@ -3,6 +3,7 @@
 namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineCloudAccount;
+use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineDnsTransition;
 use App\Models\MachineFailoverPlan as Plan;
 use App\Models\MachineFailoverPolicy as Policy;
@@ -62,8 +63,30 @@ class MachineReplacementService
             'monthly_limit_usd' => $policy->monthly_limit_usd];
     }
 
+    public function plannedBlockers(array $snapshot, int $memberId): array
+    {
+        $member = collect($snapshot['members'])->firstWhere('id', $memberId);
+        if (!$member) throw new CloudException('member_missing');
+        $policy = Policy::query()->useWritePdo()->findOrFail($member['policy_id']);
+        if ($policy->revision !== $member['policy_revision']) throw new CloudException('config_changed');
+        $mode = MachineFailoverWorkflow::configured();
+        $workflow = MachineFailoverAgentOnly::eligible($policy, $snapshot, $mode) ? $mode : MachineFailoverWorkflow::PROTOCOL;
+        return $this->policyBlockers($policy, $snapshot, $workflow, readOnly: true);
+    }
+
+    private function policyBlockers(Policy $policy, ?array $dnsScope, ?string $workflow,
+        ?Task $task = null, ?Attempt $attempt = null, bool $readOnly = false): array
+    {
+        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, $task, $attempt, $readOnly);
+        $checks = app(MachineNativeDnsAdmission::class)->policyChecks($policy, $checks, $dnsScope, $workflow);
+        $blocked = array_filter($checks, fn ($check) => $check['status'] !== 'passed'
+            && !in_array($check['code'], ['execution_disabled', 'provider_not_checked',
+                'external_ownership_unverified', 'forwarding_not_verified'], true));
+        return CloudException::replacementBlockerCodes(array_column($blocked, 'code'));
+    }
+
     // Called under the provisioning account lock, again immediately before the provider POST.
-    public function validate(int $planId, array $input, ?Task $current = null, ?\App\Models\MachineFailoverAttempt $attempt = null, ?array $dnsScope = null): array
+    public function validate(int $planId, array $input, ?Task $current = null, ?Attempt $attempt = null, ?array $dnsScope = null): array
     {
         $input = ProvisionPlan::normalize($input);
         $plan = Plan::query()->findOrFail($planId);
@@ -76,7 +99,6 @@ class MachineReplacementService
         if ($plan->policy_revision !== $policy->revision) throw new CloudException('config_changed');
         if ($attempt) app(MachineFailoverNativeBridge::class)->assertAttempt($attempt, $current);
         if (!MachineIntentJson::same(ProvisionPlan::normalize($attempt ? $attempt->payload['plan'] : $this->input($policy, $current)), $input)) throw new CloudException('source_changed');
-        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, $current, $attempt);
         $workflow = $planned ? MachineFailoverWorkflow::configured() : null;
         if ($attempt) {
             $member = \App\Models\MachineFailoverExecutionMember::query()->findOrFail($attempt->execution_member_id);
@@ -88,11 +110,8 @@ class MachineReplacementService
             if (($member->payload['agent_only'] ?? false) && !MachineFailoverAgentOnly::eligible($policy, $dnsScope, $workflow))
                 throw new CloudException('agent_only_scope_changed');
         }
-        $checks = app(MachineNativeDnsAdmission::class)->policyChecks($policy, $checks, $dnsScope, $workflow);
-        foreach ($checks as $check) {
-            if ($check['status'] !== 'passed' && !in_array($check['code'], ['execution_disabled', 'provider_not_checked',
-                'external_ownership_unverified', 'forwarding_not_verified'], true)) throw new CloudException('replacement_guard_failed');
-        }
+        $blockers = $this->policyBlockers($policy, $dnsScope, $workflow, $current, $attempt);
+        if ($blockers) throw CloudException::replacementGuardFailed($blockers);
         $active = MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->first();
         $manual = $planned ? app(MachineFailoverPlannedReplacement::class)->validate($plan, $dnsScope ?? []) : null;
         $source = $manual['source_installation_id'] ?? $plan->evidence['installation_id'] ?? null;

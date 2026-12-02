@@ -8,9 +8,14 @@ use App\Models\MachineFailoverDnsRun as DnsRun;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverHandoverGrant as Grant;
 use App\Models\MachineFailoverManagedRecord as Binding;
+use App\Models\MachineFailoverPolicy as Policy;
+use App\Models\MachineFailoverMember;
+use App\Models\MachineFailoverService;
+use App\Models\MachineOwnedInstance;
 use App\Models\ServerMachineRelease;
 use App\Services\ServerMachine\Dns\DnsException;
 use App\Services\ServerMachine\Dns\DnsProviderClient;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -137,6 +142,7 @@ final class MachineFailoverManagedDns
                     'service_revision' => $revision, 'admin_id' => $admin, 'context_hash' => $review['context_hash'],
                     'proof_hash' => $requestHash, 'enrolled_at' => time(),
                     'payload' => ['pin' => $review['pin'], 'release' => $review['release'], 'authority_sha256' => $review['authority_sha256'],
+                        'settings_scope' => $this->settingsScope($snapshot, $review['pin']['member_id']),
                         'stop_receipt' => ['manual_attestation_sha256' => $requestHash, 'baseline_sha256' => $review['baseline_sha256'],
                             'observed_at' => time()]]]);
             });
@@ -160,12 +166,15 @@ final class MachineFailoverManagedDns
         return is_array($policy) ? $policy : null;
     }
 
-    public function assertCurrent(Binding $binding, array $snapshot, int $admin, int $member, bool $initiating = false): void
+    public function assertCurrent(Binding $binding, array $snapshot, int $admin, int $member, bool $initiating = false, bool $settingsOnly = false): void
     {
         if ($binding->admin_id !== $admin || $binding->active_service_id !== $snapshot['service']['id']
-            || $binding->service_revision !== $snapshot['service']['revision']
-            || !hash_equals($binding->context_hash, $this->registry->fingerprint($snapshot))
             || ($binding->payload['pin']['member_id'] ?? null) !== $member)
+            throw new CloudException('managed_dns_scope_changed');
+        $anchored = $settingsOnly && $initiating
+            && isset($binding->payload['stop_receipt']['manual_attestation_sha256'], $binding->payload['settings_scope']);
+        if ($anchored ? !hash_equals($binding->payload['settings_scope'], $this->settingsScope($snapshot, $member))
+            : !$this->exactContext($binding, $snapshot))
             throw new CloudException('managed_dns_scope_changed');
         $this->assertNoLegacyWriter($this->oneA($snapshot, $member)['hostname']);
         if ($initiating && isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) {
@@ -178,6 +187,100 @@ final class MachineFailoverManagedDns
         $current = ServerMachineRelease::query()->useWritePdo()->find($release['id'] ?? null);
         if (!$current || $current->status !== ServerMachineRelease::STATUS_ACTIVE
             || !MachineIntentJson::same($current->only(array_keys($release)), $release)) throw new CloudException('release_changed');
+    }
+
+    private function exactContext(Binding $binding, array $snapshot): bool
+    {
+        return $binding->service_revision === $snapshot['service']['revision']
+            && hash_equals($binding->context_hash, $this->registry->fingerprint($snapshot));
+    }
+
+    public function linkPolicySettings(Policy $next, int $admin): void
+    {
+        if (array_diff(array_keys($next->getDirty()), ['daily_limit', 'cooldown_seconds', 'revision', 'updated_by', 'catalog_checked_at'])
+            || !Schema::hasTable(Binding::TABLE)) return;
+        $member = MachineFailoverMember::query()->where('policy_id', $next->id)->where('enabled', true)->first();
+        $binding = $member ? $this->find($member->service_id) : null;
+        if (!$binding || !isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) return;
+        if (DB::transactionLevel() < 1) throw new CloudException('operator_scope_changed');
+        $revision = MachineFailoverService::query()->findOrFail($member->service_id)->revision;
+        $snapshot = $this->registry->snapshot($member->service_id, $revision);
+        $this->assertIdle($member->service_id);
+        $this->assertCurrent($binding, $snapshot, $admin, $member->id, initiating: true, settingsOnly: true);
+        $this->rememberSettingsScope($member->service_id, $revision, $admin);
+        $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member->id];
+        if ($next->revision !== $member->policy_revision + 1
+            || MachineOwnedInstance::query()->whereKey($source['instance']['id'])->where('active_policy_id', $next->id)
+                ->where('policy_revision', $member->policy_revision)->update(['policy_revision' => $next->revision]) !== 1)
+            throw new CloudException('source_ownership_unverified');
+        $member->fill(['policy_revision' => $next->revision])->save();
+    }
+
+    private function settingsScope(array $snapshot, int $member): string
+    {
+        $this->oneA($snapshot, $member);
+        $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member];
+        $policy = Policy::query()->useWritePdo()->findOrFail($snapshot['members'][0]['policy_id'])->getAttributes();
+        // Compare all other fields, including new ones, the physical source and the exact DNS slots.
+        foreach (['revision', 'daily_limit', 'cooldown_seconds', 'updated_by', 'updated_at', 'catalog_checked_at'] as $field) unset($policy[$field]);
+        unset($source['instance']['policy_revision'], $snapshot['service']['revision'], $snapshot['service']['attempt_limit'],
+            $snapshot['members'][0]['policy_revision'], $snapshot['members'][0]['attempt_limit'], $snapshot['members'][0]['policy']['daily_limit']);
+        return MachineFailoverHandoverEvidence::hash([$snapshot, $policy, $source]);
+    }
+
+    /** Anchor an exact legacy registration, or its proven successor after a completed cutover. */
+    public function rememberSettingsScope(int $service, int $revision, int $admin, ?string $acceptedTask = null, ?string $settledBinding = null): void
+    {
+        if (DB::transactionLevel() < 1) throw new CloudException('operator_scope_changed');
+        $binding = $this->find($service);
+        if (!$binding || $binding->admin_id !== $admin || $binding->service_revision !== $revision
+            || ($acceptedTask !== null && $binding->id !== $settledBinding)
+            || !isset($binding->payload['stop_receipt']['manual_attestation_sha256'])
+            || ($acceptedTask === null && isset($binding->payload['settings_scope']))) return;
+        try {
+            $snapshot = $this->registry->snapshot($service, $revision);
+            if (!$this->exactContext($binding, $snapshot)) return;
+            $member = $binding->payload['pin']['member_id'];
+            // A worker settling its already-bound grant does not need the Web-only enrollment policy.
+            $this->assertCurrent($binding, $snapshot, $admin, $member, initiating: $acceptedTask === null);
+            if ($acceptedTask !== null && app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member]['task']['id'] !== $acceptedTask) return;
+            $scope = $this->settingsScope($snapshot, $member);
+        } catch (CloudException|ModelNotFoundException) { return; } // A stale registration cannot acquire a new scope.
+        $binding->fill(['payload' => array_replace($binding->payload, ['settings_scope' => $scope])])->save();
+    }
+
+    public function reviewSettingsChange(Binding $binding, array $snapshot, int $admin, int $member): ?array
+    {
+        if ($this->exactContext($binding, $snapshot)) return null;
+        $this->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true);
+        $context = $this->registry->fingerprint($snapshot);
+        return ['context' => $context] + $this->review(['service_id' => $binding->service_id,
+            'service_revision' => $snapshot['service']['revision'], 'context_hash' => $context], $member);
+    }
+
+    /** No provider I/O in the transaction. Bind the readback to this exact snapshot and A record. */
+    public function bindingForStart(Binding $binding, array $snapshot, int $admin, int $member, ?array $review): Binding
+    {
+        if (DB::transactionLevel() < 1) throw new CloudException('operator_scope_changed');
+        $this->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true);
+        if (!isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) return $binding;
+        if ($this->exactContext($binding, $snapshot)) {
+            if (!isset($binding->payload['settings_scope']))
+                $binding->fill(['payload' => $binding->payload + ['settings_scope' => $this->settingsScope($snapshot, $member)]])->save();
+            return $binding;
+        }
+        $revision = $snapshot['service']['revision'];
+        $context = $this->registry->fingerprint($snapshot);
+        $payload = $binding->payload;
+        if (!$review || $review['context'] !== $context || !MachineIntentJson::same($payload['pin'], $review['pin']))
+            throw new CloudException('managed_dns_identity_changed');
+        $payload['previous_binding'] = $binding->id;
+        $payload['stop_receipt']['baseline_sha256'] = $review['baseline_sha256'];
+        $binding->fill(['active_service_id' => null, 'superseded_at' => time()])->save();
+        return Binding::query()->create(['id' => (string) Str::uuid(), 'service_id' => $binding->service_id,
+            'active_service_id' => $binding->service_id, 'service_revision' => $revision, 'admin_id' => $admin, 'context_hash' => $context,
+            'proof_hash' => MachineFailoverHandoverEvidence::hash(['settings_continuity_v1', $binding->id, $binding->proof_hash, $context, $review]),
+            'enrolled_at' => $binding->enrolled_at, 'payload' => $payload]);
     }
 
     public function forGrant(?Grant $grant): ?Binding

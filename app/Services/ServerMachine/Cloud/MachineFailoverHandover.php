@@ -95,16 +95,17 @@ final class MachineFailoverHandover
         });
     }
 
-    public function openManaged(Binding $binding, array $snapshot, int $admin, int $member, string $request): Grant
+    public function openManaged(Binding $binding, array $snapshot, int $admin, int $member, string $request, ?array $review): Grant
     {
         $this->available();
         if (DB::transactionLevel() < 1 || !preg_match('/^[a-f0-9]{32}$/D', $request))
             throw new CloudException('operator_scope_changed');
         $binding = Binding::query()->useWritePdo()->lockForUpdate()->findOrFail($binding->id);
-        app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin, $member, initiating: true);
+        app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true);
         $this->requireSettled($binding->service_id);
         if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
         $this->releasePreviouslySettledReservations($binding);
+        $binding = app(MachineFailoverManagedDns::class)->bindingForStart($binding, $snapshot, $admin, $member, $review);
         $now = time();
         try {
             $grant = Grant::query()->create(['id' => (string) Str::uuid(), 'service_id' => $binding->service_id,
@@ -170,6 +171,8 @@ final class MachineFailoverHandover
             // Close the temporary execution grant, not the durable ownership or the original writer fence.
             $grant->fill(['writer_slot' => null, 'released_at' => time(), 'released_by' => $grant->admin_id,
                 'closure_receipt' => ['origin' => MachineFailoverManagedDns::PURPOSE, 'result' => $result]])->save();
+            if ($result === 'completed') app(MachineFailoverManagedDns::class)->rememberSettingsScope(
+                $grant->service_id, $grant->service_revision, $grant->admin_id, $attempt->task_id, $grant->stop_receipt['managed_record_id']);
             return true;
         });
     }

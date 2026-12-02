@@ -500,7 +500,8 @@ class MachineProvisionService
     }
     private function captureReplacementFailure(Task $task, CloudException $error): void
     {
-        if ($error->getMessage() !== 'replacement_evidence_changed' || $error->replacementDiagnostic() === null) return;
+        if (!in_array($error->getMessage(), ['replacement_evidence_changed', 'replacement_guard_failed'], true)
+            || $error->replacementDiagnostic() === null) return;
         $previous = $task->evidence;
         try {
             $evidence = $previous ?? [];
