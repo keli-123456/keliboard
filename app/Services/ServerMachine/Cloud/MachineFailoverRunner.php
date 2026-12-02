@@ -23,7 +23,7 @@ class MachineFailoverRunner
     private const REASONS = ['cancelled_by_admin', 'permission_revoked', 'deadline', 'native_context_changed', 'config_changed',
         'native_lease_lost', 'native_stop_requested', 'runner_disabled', 'queue_unavailable', 'worker_interrupted', 'worker_busy', 'worker_failed', 'orchestration_disabled',
         'handover_revoked', 'handover_expired', 'handover_not_authorized', 'handover_execution_pending', 'handover_execution_changed', 'handover_scope_changed',
-        'operator_scope_changed'];
+        'operator_scope_changed', 'managed_dns_scope_changed', 'legacy_dns_writer_active'];
 
     public function available(): bool
     {
@@ -256,6 +256,7 @@ class MachineFailoverRunner
                     $this->event($row, $state === 'finished' ? 'finished' : 'yielded', $waiting);
                 });
                 if ($state === 'idle' && !$isolated) $this->dispatch($id, true, operator: $operator);
+                if ($state === 'finished' && $operator) app(MachineFailoverHandover::class)->settleManaged($id);
             }
         } finally {
             if ($previous) app()->instance(MachineFailoverLease::class, $previous); else app()->forgetInstance(MachineFailoverLease::class);
@@ -316,12 +317,17 @@ class MachineFailoverRunner
         $run = $id ? Execution::query()->useWritePdo()->find($id) : null;
         if (!MachineFailoverOperatorPermit::matches($run)) return $result;
         $row = Runtime::query()->useWritePdo()->find($id);
-        if (!$row || !in_array($row->state, ['idle', 'queued', 'processing', 'stopping'], true)) return $result;
-        if ($row->stop_requested_at) {
+        if (!$row) return $result;
+        if ($row->stop_requested_at && $row->state !== 'stopped') {
             if ($this->settleStop($id)) $result['stopped']++;
             return $result;
         }
-        if ($run->status !== 'running') { $this->settleTerminal($id); return $result; }
+        if ($run->status !== 'running') {
+            $this->settleTerminal($id);
+            app(MachineFailoverHandover::class)->settleManaged($id);
+            return $result;
+        }
+        if (!in_array($row->state, ['idle', 'queued', 'processing', 'stopping'], true)) return $result;
         try {
             MachineFailoverOperatorPermit::requireEnabled();
             app(MachineFailoverServiceRegistry::class)->actor($run->admin_id);
@@ -437,7 +443,10 @@ class MachineFailoverRunner
             $runtime->fill(['state' => 'stopped', 'lease_until' => null, 'ticket_hash' => null, 'revision' => $runtime->revision + 1])->save();
             $this->event($runtime, 'stopped', $runtime->reason); return true;
         });
-        if ($done) app(MachineOperationNotifier::class)->failoverRun($id);
+        if ($done) {
+            app(MachineOperationNotifier::class)->failoverRun($id);
+            app(MachineFailoverHandover::class)->settleManaged($id);
+        }
         return $done;
     }
     public function view(Execution $run): array

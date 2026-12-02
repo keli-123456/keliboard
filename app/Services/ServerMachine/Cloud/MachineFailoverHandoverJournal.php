@@ -10,6 +10,7 @@ use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverDnsRun as DnsRun;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverExecutionMember as Member;
+use App\Models\MachineFailoverPlan as Plan;
 use App\Models\MachineProvisionTask as Task;
 use App\Services\ServerMachine\Dns\MachineDnsRecordSetExecution;
 use Illuminate\Support\Facades\Schema;
@@ -24,9 +25,23 @@ final class MachineFailoverHandoverJournal
     {
         $members = Member::query()->where('execution_id', $run->id)->orderBy('id')->lockForUpdate()->get();
         $plans = $members->pluck('plan_id')->all(); sort($plans);
-        $intent = [$run->service_id, $run->service_revision, $plans, $run->payload['release'], ['workflow' => MachineFailoverWorkflow::READINESS],
+        $planned = $members->filter(fn ($row) => ($row->payload['planned'] ?? false) === true);
+        $pin = null;
+        if ($planned->isNotEmpty()) {
+            if ($members->count() !== 1 || !MachineFailoverOperatorPermit::matches($run)) $this->changed();
+            $member = $planned->first();
+            $plan = Plan::query()->whereKey($member->plan_id)->lockForUpdate()->first();
+            $pin = $plan?->evidence['pin'] ?? null;
+            if (!$plan || $plan->status !== MachineFailoverPlannedReplacement::MODE || $plan->observation_id !== 0
+                || $plan->policy_id !== $member->policy_id || $plan->policy_revision !== $member->policy_revision
+                || ($plan->evidence['grant_id'] ?? null) !== $run->payload['handover_grant_id']
+                || ($plan->evidence['episode_key'] ?? null) !== $member->episode_key
+                || !is_array($pin) || ($pin['member_id'] ?? null) !== $member->member_id) $this->changed();
+        }
+        $intent = [$run->service_id, $run->service_revision, $pin === null ? $plans : [], $run->payload['release'], ['workflow' => MachineFailoverWorkflow::READINESS],
             ['handover_grant_id' => $run->payload['handover_grant_id']]];
         if (MachineFailoverOperatorPermit::matches($run)) $intent[] = ['launch_mode' => MachineFailoverOperatorPermit::MODE];
+        if ($pin !== null) $intent[] = ['planned' => $pin];
         if (!$plans || count(array_unique($plans)) !== count($plans)
             || !hash_equals($run->intent_hash, hash('sha256', json_encode($intent, JSON_THROW_ON_ERROR)))) $this->changed();
         $attempts = Attempt::query()->whereIn('execution_member_id', $members->modelKeys())->orderBy('ordinal')->lockForUpdate()->get()->groupBy('execution_member_id');

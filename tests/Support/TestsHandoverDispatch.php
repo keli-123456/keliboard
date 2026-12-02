@@ -11,6 +11,7 @@ use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverExecutionMember as Member;
 use App\Models\MachineFailoverPlan as Plan;
 use App\Models\MachineFailoverHandoverGrant as Grant;
+use App\Models\MachineFailoverManagedRecord as ManagedRecord;
 use App\Models\MachineFailoverRuntime as Runtime;
 use App\Models\MachineOwnedInstance;
 use App\Services\ServerMachine\Cloud\MachineFailoverExecutionGate;
@@ -436,17 +437,42 @@ trait TestsHandoverDispatch
         return [$service, $source, app(MachineFailoverOperator::class), $service['members'][0]['id']];
     }
 
-    public static function plannedDnsCases(): array { return [[false, false], [true, false], [false, true]]; }
+    private function managedRecord(array $service): array
+    {
+        (require base_path('database/migrations/2026_12_01_000000_create_machine_failover_managed_records.php'))->up();
+        $key = array_key_first(array_filter($this->records, fn ($row) => isset($row['DomainName'])));
+        $this->records[$key]['Remark'] = 'operator-maintained';
+        $policy = $this->operatorPolicy($service);
+        $input = $this->operatorScopeInput();
+        $review = $this->operatorControl($policy, 'managed-scope', $input);
+        self::assertSame($this->records[$key]['RecordId'], $review['record']['id']);
+        $input += ['record_id' => $review['record']['id'], 'proof' => HandoverEvidenceFixture::stop(
+            $review['scope'], $policy['admin_id'], ['baseline_sha256' => $review['scope']['baseline_sha256']])];
+        $this->code('managed_dns_identity_changed', fn () =>
+            $this->operatorControl($policy, 'managed-enroll', ['record_id' => '999999'] + $input));
+        self::assertSame(0, ManagedRecord::query()->count());
+        $res = $this->operatorControl($policy, 'managed-enroll', $input);
+        self::assertTrue($res['managed']);
+        self::assertSame($res, $this->operatorControl($policy, 'managed-enroll', $input));
+        self::assertSame(1, ManagedRecord::query()->count());
+        self::assertSame(0, Grant::query()->count());
+        self::assertSame(0, $this->dnsWrites);
+        self::assertCount(0, $this->posts);
+        return [$key, $this->records[$key]];
+    }
+
+    public static function plannedDnsCases(): array { return [[false, false], [true, false], [false, true], [false, false, true]]; }
 
     #[DataProvider('plannedDnsCases')]
-    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns): void
+    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns, bool $manage = false): void
     {
         [$service, $source, $operator, $member] = $this->plannedOperator($bound);
         $admin = $this->admin->id;
         $preview = fn (?int $target = null) => $operator->preview($service['id'], $service['revision'], $admin, $target);
         $this->handoverSchema();
         self::assertNotNull($preview($member)['blocker']);
-        $this->issueHandover($service['id'], $service['revision'], createSchema: false, operator: true);
+        if ($manage) [$recordKey, $original] = $this->managedRecord($service);
+        else $this->issueHandover($service['id'], $service['revision'], createSchema: false, operator: true);
         self::assertSame('operator_no_eligible_members', $preview()['blocker']);
         self::assertNotNull($preview($member + 100)['blocker']);
         $planned = $preview($member);
@@ -491,6 +517,88 @@ trait TestsHandoverDispatch
         self::assertSame(0, $this->candidateDeletes);
         self::assertSame($changedBeforeDns ? 'active' : 'retained',
             MachineOwnedInstance::query()->where('task_id', $source['source']->id)->value('status'));
+        if ($manage) {
+            self::assertSame($this->records[$recordKey], array_replace($original, ['Value' => $ip]));
+            $grant = Grant::query()->sole();
+            self::assertSame(ManagedRecord::query()->sole()->id, $grant->stop_receipt['managed_record_id']);
+            self::assertNull($grant->writer_slot);
+            self::assertSame('completed', $grant->closure_receipt['result']);
+            $next = $preview($member);
+            self::assertNull($next['blocker'], json_encode($next));
+            self::assertSame(1, Grant::query()->count());
+        }
+    }
+
+    public function test_managed_planned_operator_holds_unknown_create_and_blocks_new_work(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $this->managedRecord($service);
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
+        $ready = $preview();
+        self::assertNull($ready['blocker'], json_encode($ready));
+        $this->mode = 'unknown_absent';
+        $run = $operator->start($service['id'], $ready['confirmation'], $this->admin->id);
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->first()->handle($this->runner());
+        self::assertCount(1, $this->posts);
+        self::assertSame('outcome_unknown', $this->task()->status);
+        $view = $this->runner()->view(Execution::query()->findOrFail($run['execution_id']));
+        $this->runner()->stop($run['execution_id'], $view['revision'], str_repeat('8', 32), $this->admin->id);
+        self::assertSame(1, Grant::query()->sole()->writer_slot);
+        self::assertNull($preview()['confirmation']);
+        self::assertSame(0, $this->dnsWrites);
+        self::assertSame(0, $this->candidateDeletes);
+        $grant = Grant::query()->sole();
+        $policy = $this->operatorPolicy($service);
+        $this->operatorControl($policy, 'revoke', ['grant_id' => $grant->id]);
+        $scope = $this->operatorControl($policy, 'closure-scope', ['grant_id' => $grant->id])['scope'];
+        self::assertSame(ManagedRecord::query()->sole()->id, $scope['managed_record_id']);
+        self::assertNotEmpty($scope['operations']);
+        self::assertSame(1, $grant->fresh()->writer_slot);
+    }
+
+    public function test_managed_planned_operator_can_start_again_after_an_undispatched_stop(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $this->managedRecord($service);
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
+        $start = fn (array $scope) => $operator->start($service['id'], $scope['confirmation'], $this->admin->id);
+        $first = $preview();
+        $run = $start($first);
+        $view = $this->runner()->view(Execution::query()->findOrFail($run['execution_id']));
+        $this->runner()->stop($run['execution_id'], $view['revision'], str_repeat('5', 32), $this->admin->id);
+        $released = Grant::query()->sole();
+        self::assertNull($released->writer_slot);
+        self::assertSame('not_dispatched', $released->closure_receipt['result']);
+        self::assertSame($run['execution_id'], $start($first)['execution_id']);
+        $ready = $preview();
+        self::assertNull($ready['blocker'], json_encode($ready));
+        $next = $start($ready);
+        self::assertNotSame($run['execution_id'], $next['execution_id']);
+        self::assertSame(2, Grant::query()->count());
+        self::assertSame($next['execution_id'], Grant::query()->whereNotNull('writer_slot')->sole()->execution_id);
+        self::assertSame(1, ManagedRecord::query()->count());
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_managed_planned_operator_refuses_an_external_remark_change_after_confirmation(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        [$key] = $this->managedRecord($service);
+        $preview = $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
+        self::assertNull($preview['blocker'], json_encode($preview));
+        $operator->start($service['id'], $preview['confirmation'], $this->admin->id);
+        $this->records[$key]['Remark'] = 'another-writer';
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->first()->handle($this->runner());
+        self::assertSame('managed_dns_identity_changed', $this->task()->reason);
+        self::assertNull($this->task()->dispatched_at);
+        self::assertSame('another-writer', $this->records[$key]['Remark']);
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+        self::assertNull(Grant::query()->sole()->writer_slot);
     }
 
     public function test_planned_operator_cannot_dispatch_after_the_handover_is_revoked(): void

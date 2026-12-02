@@ -34,7 +34,8 @@ class MachineProvisionService
         'initial_source_not_authorized', 'initial_source_scope_changed', 'initial_source_not_empty', 'agent_only_scope_changed',
         'planned_source_changed', 'planned_source_unverified', 'planned_dns_required', 'planned_dns_baseline_changed',
         'planned_dns_baseline_missing', 'dns_inventory_unconfirmed', 'dns_foreign_record', 'dns_orphan_record',
-        'dns_ownership_changed', 'dns_credential_changed', 'native_dns_source_unverified'];
+        'dns_ownership_changed', 'dns_credential_changed', 'native_dns_source_unverified',
+        'managed_dns_identity_changed', 'managed_dns_single_a_required', 'managed_dns_scope_changed'];
 
     public function __construct(private MachineProvisionProviders $provider, private ProvisionBootstrap $bootstrap,
         private MachineCloudHealth $health, private MachineAddressInventory $addresses) {}

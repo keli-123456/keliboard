@@ -36,6 +36,36 @@ class MachineFailoverNativeBridge
     public function start(int $service, int $revision, array $planIds, int $releaseId, string $request, int $admin, ?array $admission = null,
         ?string $handoverGrantId = null, ?array $planned = null): array
     {
+        $this->gate->assertAllowed('start');
+        $operator = MachineFailoverOperatorPermit::current() !== null;
+        $result = $this->registry->locked(fn () => $this->persistStart(
+            $service, $revision, $planIds, $releaseId, $request, $admin, $admission, $handoverGrantId, $planned));
+        return $this->enroll($result, $operator);
+    }
+
+    public function startManaged(string $bindingId, int $service, int $revision, int $release, string $request, int $admin, array $planned): array
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $this->registry->actor($admin);
+        $result = $this->registry->locked(fn () => DB::transaction(function () use ($bindingId, $service, $revision, $release, $request, $admin, $planned) {
+            $key = $this->hash([$admin, $request]);
+            if ($existing = Execution::query()->useWritePdo()->where('request_key', $key)->where('service_id', $service)->first())
+                return $this->report($existing->id, $admin);
+            $binding = app(MachineFailoverManagedDns::class)->find($service);
+            if (!$binding || $binding->id !== $bindingId || ($binding->payload['release']['id'] ?? null) !== $release
+                || !is_int($planned['member_id'] ?? null)) throw new CloudException('managed_dns_scope_changed');
+            $grant = app(MachineFailoverHandover::class)->openManaged($binding, $this->registry->snapshot($service, $revision),
+                $admin, $planned['member_id'], $request);
+            return MachineFailoverOperatorPermit::start($grant->id, $service, $revision, $release, $admin, [],
+                fn () => $this->persistStart($service, $revision, [], $release, $request, $admin, null, $grant->id, $planned),
+                $planned['member_id']);
+        }));
+        return $this->enroll($result, true);
+    }
+
+    private function persistStart(int $service, int $revision, array $planIds, int $releaseId, string $request, int $admin,
+        ?array $admission, ?string $handoverGrantId, ?array $planned): array
+    {
         $this->gate->assertAllowed('start'); $this->registry->actor($admin);
         $operator = MachineFailoverOperatorPermit::current();
         $selected = $planned['member_id'] ?? null;
@@ -49,7 +79,7 @@ class MachineFailoverNativeBridge
             || count(array_unique($planIds, SORT_REGULAR)) !== count($planIds)) throw new CloudException('invalid_native_intent');
         foreach ($planIds as $id) if (!is_int($id) || $id < 1) throw new CloudException('invalid_native_intent');
         sort($planIds);
-        $result = $this->registry->locked(fn () => DB::transaction(function () use ($service, $revision, $planIds, $releaseId, $request, $admin, $admission, $handoverGrantId, $operator, $planned) {
+        return DB::transaction(function () use ($service, $revision, $planIds, $releaseId, $request, $admin, $admission, $handoverGrantId, $operator, $planned) {
             $this->gate->assertAllowed('start'); $this->registry->actor($admin);
             $snapshot = $this->registry->snapshot($service, $revision);
             foreach ($snapshot['members'] as $member) {
@@ -130,9 +160,13 @@ class MachineFailoverNativeBridge
             if ($handoverGrantId !== null) app(MachineFailoverHandover::class)->bindExecution($handoverGrantId, $run->id);
             if ($operator) Runtime::query()->firstOrCreate(['execution_id' => $run->id]);
             return $this->report($run->id, $admin);
-        }));
+        });
+    }
+
+    private function enroll(array $result, bool $operator): array
+    {
         app(\App\Services\ServerMachine\MachineOperationNotifier::class)->failoverRun($result['id']);
-        app(MachineFailoverRunner::class)->enroll($result['id'], operator: $operator !== null);
+        app(MachineFailoverRunner::class)->enroll($result['id'], operator: $operator);
         return $result;
     }
 

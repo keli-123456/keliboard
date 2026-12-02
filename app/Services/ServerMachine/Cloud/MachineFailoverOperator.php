@@ -54,9 +54,11 @@ final class MachineFailoverOperator
             if ($scope === null) throw new CloudException($view['blocker']);
             if ($scope !== $token['scope']) throw new CloudException('operator_scope_changed');
             if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
-            $result = MachineFailoverOperatorPermit::start($scope['grant_id'], $service, $token['revision'], $scope['release_id'], $admin,
-                $scope['plan_ids'], fn () => $this->native->start($service, $token['revision'], $scope['plan_ids'], $scope['release_id'],
-                    $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null), $plannedMember);
+            $result = isset($scope['managed_record'])
+                ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'])
+                : MachineFailoverOperatorPermit::start($scope['grant_id'], $service, $token['revision'], $scope['release_id'], $admin,
+                    $scope['plan_ids'], fn () => $this->native->start($service, $token['revision'], $scope['plan_ids'], $scope['release_id'],
+                        $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null), $plannedMember);
         } catch (CloudException $error) {
             // A concurrent submission can bind this grant before the second check finishes.
             $existing = $this->receipt($service, $request, $admin);
@@ -117,13 +119,16 @@ final class MachineFailoverOperator
             }
             $planned = null;
             $blockers = [];
+            $managed = $plannedMember !== null ? app(MachineFailoverManagedDns::class)->find($service) : null;
             if ($plannedMember !== null) {
                 if (!isset($candidates[$plannedMember])) throw new CloudException('member_missing');
                 $serviceCheck = app(MachineFailoverPlannedReplacement::class);
                 try {
+                    if ($managed) app(MachineFailoverManagedDns::class)->assertCurrent($managed, $snapshot, $admin, $plannedMember);
                     $planned = $serviceCheck->inspect($snapshot, $plannedMember);
                     $view['valid_until'] = min($view['valid_until'], $planned['valid_until']);
-                    $planned['pin']['dns_baseline'] = $serviceCheck->dnsBaseline($snapshot, $plannedMember);
+                    $planned['pin']['dns_baseline'] = $serviceCheck->dnsBaseline($snapshot, $plannedMember, $managed);
+                    if ($managed) $view['dns_managed'] = true;
                     $view['members'][] = ['id' => $plannedMember, 'name' => $candidates[$plannedMember]['name'], 'decision' => 'planned', 'reason' => null];
                 } catch (CloudException $error) {
                     $blockers[] = $error->getMessage();
@@ -132,7 +137,14 @@ final class MachineFailoverOperator
             if (count($ids) > 10) throw new CloudException('invalid_native_intent');
             $context = $this->registry->fingerprint($snapshot);
             try {
-                [$grant, $release, $expiry] = $this->grant($service, $revision, $admin, $context);
+                if ($managed) {
+                    $this->handover->assertSettledForManaged($service);
+                    if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
+                    $release = $managed->payload['release']['id'];
+                    $expiry = $view['valid_until'];
+                } else {
+                    [$grant, $release, $expiry] = $this->grant($service, $revision, $admin, $context);
+                }
             } catch (CloudException $error) {
                 if ($plannedMember === null) throw $error;
                 array_unshift($blockers, $error->getMessage());
@@ -146,7 +158,8 @@ final class MachineFailoverOperator
             if ($view['valid_until'] <= now()->getTimestamp()) throw new CloudException('shadow_read_expired');
             $ids = array_values($ids);
             sort($ids);
-            return [$view, ['context' => $context, 'plan_ids' => $ids, 'grant_id' => $grant->id, 'release_id' => $release]
+            return [$view, ['context' => $context, 'plan_ids' => $ids, 'release_id' => $release]
+                + ($managed ? ['managed_record' => $managed->id] : ['grant_id' => $grant->id])
                 + ($planned !== null ? ['planned' => $planned['pin']] : [])];
         } catch (CloudException $error) {
             $view['blocker'] = $error->getMessage();

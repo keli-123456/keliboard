@@ -7,7 +7,10 @@ namespace App\Services\ServerMachine\Cloud;
 use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverExecutionMember as Member;
+use App\Models\MachineFailoverDnsRun as DnsRun;
+use App\Models\MachineDnsSetRuntime as DnsRuntime;
 use App\Models\MachineFailoverHandoverGrant as Grant;
+use App\Models\MachineFailoverManagedRecord as Binding;
 use App\Models\MachineFailoverRuntime as Runtime;
 use App\Models\MachineProvisionTask as Task;
 use App\Models\ServerMachineRelease;
@@ -53,6 +56,7 @@ final class MachineFailoverHandover
             return $this->registry->locked(fn () => DB::transaction(function () use ($scope, $admin, $proof, $pin, $mode, $authority) {
                 $this->registry->actor($admin);
                 $this->window(now()->getTimestamp(), $scope['expires_at']);
+                if (app(MachineFailoverManagedDns::class)->find($scope['service_id'])) throw new CloudException('managed_dns_operator_only');
                 if (Grant::query()->useWritePdo()->where('evidence_sha256', $scope['evidence_sha256'])->exists())
                     throw new CloudException('handover_evidence_used');
                 if (Grant::query()->useWritePdo()->where('writer_slot', self::SLOT)->exists())
@@ -88,6 +92,78 @@ final class MachineFailoverHandover
             $this->requireSettled($grant->service_id);
             $this->active($grant);
             return $grant->expires_at;
+        });
+    }
+
+    public function openManaged(Binding $binding, array $snapshot, int $admin, int $member, string $request): Grant
+    {
+        $this->available();
+        if (DB::transactionLevel() < 1 || !preg_match('/^[a-f0-9]{32}$/D', $request))
+            throw new CloudException('operator_scope_changed');
+        $binding = Binding::query()->useWritePdo()->lockForUpdate()->findOrFail($binding->id);
+        app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin, $member);
+        $this->requireSettled($binding->service_id);
+        if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
+        $now = time();
+        try {
+            $grant = Grant::query()->create(['id' => (string) Str::uuid(), 'service_id' => $binding->service_id,
+                'service_revision' => $binding->service_revision, 'admin_id' => $admin, 'context_hash' => $binding->context_hash,
+                'release' => $binding->payload['release'], 'writer_slot' => self::SLOT, 'issued_at' => $now, 'expires_at' => $now + 1200,
+                'evidence_sha256' => MachineFailoverHandoverEvidence::hash([MachineFailoverManagedDns::PURPOSE, $binding->id, $admin, $request]),
+                'stop_receipt' => $binding->payload['stop_receipt'] + ['launch_mode' => MachineFailoverOperatorPermit::MODE,
+                    'managed_record_id' => $binding->id, 'ownership_proof' => $binding->proof_hash,
+                    'authority_sha256' => $binding->payload['authority_sha256']]]);
+        } catch (UniqueConstraintViolationException) { throw new CloudException('handover_conflict'); }
+        $this->current($grant);
+        return $grant;
+    }
+
+    public function assertSettledForManaged(int $service): void
+    {
+        $this->available();
+        $this->requireSettled($service);
+    }
+
+    public function settleManaged(string $id): bool
+    {
+        if (!Schema::hasTable(Binding::TABLE)) return false;
+        return DB::transaction(function () use ($id) {
+            $runtime = Runtime::query()->useWritePdo()->lockForUpdate()->find($id);
+            if (!$runtime || !in_array($runtime->state, ['finished', 'stopped'], true) || $runtime->lease_until !== null) return false;
+            $grant = Grant::query()->useWritePdo()->where('execution_id', $id)->whereNotNull('writer_slot')->lockForUpdate()->first();
+            if (!app(MachineFailoverManagedDns::class)->forGrant($grant)) return false;
+            $run = Execution::query()->useWritePdo()->lockForUpdate()->findOrFail($id);
+            if ($run->status === 'running') return false;
+            $this->assertOriginal($grant, $run);
+            $member = Member::query()->useWritePdo()->where('execution_id', $id)->sole();
+            $attempts = Attempt::query()->useWritePdo()->where('execution_member_id', $member->id)->get();
+            if ($run->status === 'completed') {
+                if ($member->phase !== 'completed' || $attempts->count() !== 1) return false;
+                $attempt = $attempts->first();
+                $children = $attempt->payload['dns_set_runs'] ?? [];
+                if (!$attempt->task_id || Task::query()->useWritePdo()->whereKey($attempt->task_id)->value('status') !== 'accepted'
+                    || count($children) !== 1) return false;
+                $child = array_values($children)[0];
+                if (DnsRun::query()->useWritePdo()->whereKey($child)->value('status') !== 'completed'
+                    || !DnsRuntime::query()->useWritePdo()->whereKey($child)->whereNotNull('finished_at')->whereNull('lease_until')->exists()) return false;
+                $result = 'completed';
+            } else {
+                $result = 'not_dispatched';
+                foreach ($attempts as $attempt) {
+                    if (!empty($attempt->payload['dns_set_runs']) || isset($attempt->payload['transition_id'])) return false;
+                    if (!$attempt->task_id) continue;
+                    $task = Task::query()->useWritePdo()->find($attempt->task_id);
+                    if (!$task || $task->external_id !== null) return false;
+                    if ($task->dispatched_at !== null) {
+                        if ($attempt->status !== 'rejected' || !app(MachineFailoverNativeBridge::class)->definitelyRejected($task)) return false;
+                        $result = 'confirmed_rejected';
+                    }
+                }
+            }
+            // Close the temporary execution grant, not the durable ownership or the original writer fence.
+            $grant->fill(['writer_slot' => null, 'released_at' => time(), 'released_by' => $grant->admin_id,
+                'closure_receipt' => ['origin' => MachineFailoverManagedDns::PURPOSE, 'result' => $result]])->save();
+            return true;
         });
     }
 
@@ -195,6 +271,7 @@ final class MachineFailoverHandover
                 'journal_sha256' => $journal, 'operations' => $operations];
             if (isset($grant->stop_receipt['manual_usdo1']))
                 $scope['manual_scope_sha256'] = MachineFailoverHandoverEvidence::hash($grant->stop_receipt['manual_usdo1']);
+            if (isset($grant->stop_receipt['managed_record_id'])) $scope['managed_record_id'] = $grant->stop_receipt['managed_record_id'];
             return $work($grant, $scope);
         });
     }
@@ -284,6 +361,10 @@ final class MachineFailoverHandover
     private function requireStopReceipt(Grant $grant): void
     {
         $receipt = $grant->stop_receipt ?? [];
+        if (array_key_exists('managed_record_id', $receipt)) {
+            if (!app(MachineFailoverManagedDns::class)->forGrant($grant)) throw new CloudException('managed_dns_scope_changed');
+            return;
+        }
         if (!$this->digest($receipt['proof_sha256'] ?? null) || !$this->digest($receipt['fence_sha256'] ?? null)
             || !$this->digest($receipt['baseline_sha256'] ?? null)) throw new CloudException('handover_evidence_required');
     }
@@ -298,6 +379,9 @@ final class MachineFailoverHandover
         $release = ServerMachineRelease::query()->useWritePdo()->find($grant->release['id']);
         if (!$release || $release->status !== ServerMachineRelease::STATUS_ACTIVE
             || !MachineIntentJson::same($release->only(self::RELEASE_FIELDS), $grant->release)) throw new CloudException('release_changed');
+        $managed = app(MachineFailoverManagedDns::class);
+        if ($binding = $managed->forGrant($grant))
+            $managed->assertCurrent($binding, $snapshot, $grant->admin_id, $binding->payload['pin']['member_id']);
         if (isset($grant->stop_receipt['manual_usdo1']))
             MachineUsdo1HandoverScope::assertCurrent($grant->stop_receipt['manual_usdo1'], $snapshot, $grant->execution_id);
         return $snapshot;

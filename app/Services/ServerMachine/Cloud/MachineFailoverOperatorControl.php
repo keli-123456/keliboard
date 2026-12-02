@@ -48,6 +48,21 @@ final class MachineFailoverOperatorControl
             $proof = $this->proof($input);
             return $this->using($evidence, fn () => ['grant_id' => $this->handover->issue($scope, $admin, $proof, $mode, $authority)]);
         }
+        if (in_array($action, ['managed-scope', 'managed-enroll'], true)) {
+            $this->keys($input, $action === 'managed-scope' ? ['expires_at', 'evidence_sha256'] : ['expires_at', 'evidence_sha256', 'record_id', 'proof']);
+            $scope = $this->scope($policy, $input);
+            [$evidence, $authority] = $this->authority($policy);
+            $managed = app(MachineFailoverManagedDns::class);
+            $review = $managed->review($scope, $policy['member_id']);
+            $record = $review['pin']['id'];
+            $scope += ['launch_mode' => MachineFailoverManagedDns::PURPOSE, 'authority_sha256' => $authority, 'record_id' => $record,
+                'baseline_sha256' => $review['baseline_sha256']];
+            if ($action === 'managed-scope') return ['scope' => $scope + ['operator_id' => $admin],
+                'record' => ['id' => $record, 'hostname' => $review['pin']['hostname'], 'type' => 'A', 'line' => 'default', 'ttl' => $review['pin']['ttl']]];
+            if ($input['record_id'] !== $record) throw new CloudException('managed_dns_identity_changed');
+            $binding = $managed->enroll($scope, $review, $this->proof($input), $admin, $evidence);
+            return ['managed' => true, 'service_id' => $binding->service_id, 'service_revision' => $binding->service_revision];
+        }
         if ($action === 'status') {
             $this->keys($input, []);
             $id = Grant::query()->useWritePdo()->where('service_id', $policy['service_id'])

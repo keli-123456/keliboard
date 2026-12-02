@@ -4,6 +4,7 @@ namespace App\Services\ServerMachine\Dns;
 use App\Models\MachineDnsCredential;
 use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\MachineFailoverExecutionGate;
+use App\Services\ServerMachine\Cloud\MachineFailoverManagedDns;
 
 class MachineDnsRecordSetHttpTransport implements MachineDnsRecordSetTransport
 {
@@ -11,11 +12,15 @@ class MachineDnsRecordSetHttpTransport implements MachineDnsRecordSetTransport
     public function inventory(string $run, array $set): array
     {
         $this->gate->assertAllowed('dns_set_read');
-        return $this->client->recordSetInventory($this->credential($set), $set);
+        $records = $this->client->recordSetInventory($this->credential($set), $set);
+        $managed = app(MachineFailoverManagedDns::class);
+        return ($binding = $managed->forRun($run)) ? $managed->applyIdentity($binding, $set, $records) : $records;
     }
     public function write(string $run, array $set, array $action, ?string $knownId = null): string
     {
         $this->gate->assertAllowed('dns_set_write');
+        $managed = app(MachineFailoverManagedDns::class);
+        if ($binding = $managed->forRun($run)) $managed->assertUpdate($binding, $set, $action, $knownId);
         return $this->client->recordSetWrite($this->credential($set), $set, $action, $knownId);
     }
     public function verifyTtl(array $set, array $wire): void

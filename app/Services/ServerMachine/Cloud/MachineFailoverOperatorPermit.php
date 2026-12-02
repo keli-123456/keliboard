@@ -89,6 +89,8 @@ final class MachineFailoverOperatorPermit
         self::requireEnabled();
         $grant = Grant::query()->useWritePdo()->find($grantId);
         if (!self::issuedForOperator($grant)) throw new CloudException('handover_not_authorized');
+        if (($managed = app(MachineFailoverManagedDns::class)->forGrant($grant)) && $managed->payload['pin']['member_id'] !== $plannedMember)
+            throw new CloudException('managed_dns_scope_changed');
         app(MachineFailoverHandover::class)->assertStart($grantId, $service, $revision, $release, $admin);
         if ($plannedMember !== null) {
             if ($planIds || $plannedMember < 1) throw new CloudException('operator_scope_changed');

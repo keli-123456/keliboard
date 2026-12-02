@@ -6,6 +6,7 @@ use App\Models\MachineDnsCredential;
 use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverExecutionMember as Member;
+use App\Models\MachineFailoverManagedRecord as Binding;
 use App\Models\MachineFailoverPlan as Plan;
 use App\Models\MachineFailoverPolicy as Policy;
 use App\Models\MachineOwnedInstance as Instance;
@@ -70,7 +71,7 @@ final class MachineFailoverPlannedReplacement
         return $pin;
     }
 
-    public function dnsBaseline(array $snapshot, int $member): array
+    public function dnsBaseline(array $snapshot, int $member, ?Binding $managed = null): array
     {
         $sets = array_values(array_filter($snapshot['dns_sets'] ?? [], fn ($set) => in_array($member, array_column($set['slots'], 'member_id'), true)));
         if (!$sets) throw new CloudException('planned_dns_required');
@@ -90,6 +91,7 @@ final class MachineFailoverPlannedReplacement
             } catch (DnsException) {
                 throw new CloudException('dns_inventory_unconfirmed');
             }
+            if ($managed) $records = app(MachineFailoverManagedDns::class)->applyIdentity($managed, $current['set'], $records);
             $result[$set['id']] = $this->recordBaseline($current, $addresses, $records);
         }
         return $result;
@@ -105,7 +107,8 @@ final class MachineFailoverPlannedReplacement
         $expected = $this->storedBaseline($member);
         if (!$expected) throw new CloudException('planned_dns_baseline_missing');
         $run = Execution::query()->findOrFail($member->execution_id);
-        if (!MachineIntentJson::same($expected, $this->dnsBaseline($run->payload['snapshot'], $member->member_id)))
+        $managed = app(MachineFailoverManagedDns::class)->forRun($run->id);
+        if (!MachineIntentJson::same($expected, $this->dnsBaseline($run->payload['snapshot'], $member->member_id, $managed)))
             throw new CloudException('planned_dns_baseline_changed');
     }
 
