@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\Schema;
 final class MachineFailoverOperator
 {
     private const PURPOSE = 'native_failover_start_v1';
+    private const ENROLL = 'native_failover_dns_enroll_v1';
 
     public function __construct(private MachineFailoverServiceRegistry $registry, private MachineFailoverShadow $shadow,
         private MachineFailoverTriggerPreview $plans, private MachineFailoverNativeBridge $native, private MachineFailoverRunner $runner,
@@ -79,6 +80,20 @@ final class MachineFailoverOperator
         return ['execution_id' => $run?->id, 'status' => $run?->status];
     }
 
+    public function enroll(int $service, string $confirmation, int $admin): array
+    {
+        try {
+            $token = json_decode(Crypt::decryptString($confirmation), true, 4, JSON_THROW_ON_ERROR);
+        } catch (DecryptException | \JsonException) {
+            throw new CloudException('operator_confirmation_invalid');
+        }
+        if (($token['purpose'] ?? null) !== self::ENROLL || ($token['admin'] ?? null) !== $admin
+            || ($token['service'] ?? null) !== $service) throw new CloudException('operator_confirmation_invalid');
+        app(MachineFailoverManagedDns::class)->enrollManual($service, $token['revision'], $token['member'], $admin,
+            $token['review'], hash('sha256', $confirmation), $token['expires_at']);
+        return ['managed' => true];
+    }
+
     private function inspect(int $service, int $revision, int $admin, ?int $plannedMember = null): array
     {
         $this->registry->actor($admin);
@@ -124,7 +139,7 @@ final class MachineFailoverOperator
                 if (!isset($candidates[$plannedMember])) throw new CloudException('member_missing');
                 $serviceCheck = app(MachineFailoverPlannedReplacement::class);
                 try {
-                    if ($managed) app(MachineFailoverManagedDns::class)->assertCurrent($managed, $snapshot, $admin, $plannedMember);
+                    if ($managed) app(MachineFailoverManagedDns::class)->assertCurrent($managed, $snapshot, $admin, $plannedMember, initiating: true);
                     $planned = $serviceCheck->inspect($snapshot, $plannedMember);
                     $view['valid_until'] = min($view['valid_until'], $planned['valid_until']);
                     $planned['pin']['dns_baseline'] = $serviceCheck->dnsBaseline($snapshot, $plannedMember, $managed);
@@ -151,6 +166,20 @@ final class MachineFailoverOperator
             }
             if ($blockers) {
                 $view['blockers'] = array_values(array_unique($blockers));
+                if (!$managed && $planned !== null && $view['blockers'] === ['handover_not_authorized', 'dns_foreign_record']) {
+                    try {
+                        $review = app(MachineFailoverManagedDns::class)->manualReview($snapshot, $plannedMember, $admin);
+                        if ($review) {
+                            $token = ['purpose' => self::ENROLL, 'admin' => $admin, 'service' => $service, 'revision' => $revision,
+                                'member' => $plannedMember, 'expires_at' => $view['valid_until'],
+                                'review' => MachineFailoverHandoverEvidence::hash($review)];
+                            $view['enrollment'] = ['hostname' => $review['pin']['hostname'],
+                                'confirmation' => Crypt::encryptString(json_encode($token, JSON_THROW_ON_ERROR))];
+                        }
+                    } catch (CloudException $error) {
+                        $view['blockers'] = [$error->getMessage()];
+                    }
+                }
                 throw new CloudException($view['blockers'][0]);
             }
             MachineFailoverOperatorPermit::requireConsumer();

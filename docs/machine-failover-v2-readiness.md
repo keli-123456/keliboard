@@ -128,3 +128,25 @@ regression results, frontend tests and the existing build-size check. These
 results are not evidence of real cloud, HY2 or DNS acceptance. A future live
 round requires a new approved scope and a newly frozen matching harness; old
 R29 packages and results remain historical.
+
+## One-Time Management of a Manually Maintained A Record
+
+The optional deployment setting `MACHINE_FAILOVER_MANUAL_RECORD_ENROLLMENT` is a
+JSON object keyed by service ID. Each entry pins the integer `service_revision`,
+`admin_id`, `member_id` and `release_id`, plus the exact `hostname` and Aliyun
+`record_id` strings. Leave it unset for records ever managed by an external
+controller or where another writer cannot be ruled out. Those records retain
+the independent handover path.
+
+In the planned replacement dialog, the authorized administrator can attest
+that other writes have stopped and enroll the original default A once. This
+only saves ownership and audit evidence; it does not edit the record, open a
+writer slot or start a replacement. A subsequent planned replacement still
+requires explicit confirmation and normal candidate admission. Changes to
+record identity, revision or scope block new work. Uncertain provider writes
+remain held for reconciliation; neither automatic rollback nor deletion is
+added.
+
+The scope is checked by Web for enrollment and for a new replacement, even
+when Laravel's configuration is cached. An already authorized run uses its
+original grant and record pins; the worker does not need the enrollment setting.

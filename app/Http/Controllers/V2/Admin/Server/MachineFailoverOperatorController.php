@@ -30,6 +30,12 @@ final class MachineFailoverOperatorController extends Controller
             fn ($input, $admin) => $operator->receipt((int) $input['service_id'], $input['request_id'], $admin));
     }
 
+    public function enroll(Request $request, MachineFailoverOperator $operator)
+    {
+        return $this->run($request, ['service_id' => 'required|integer|min:1', 'confirmation' => 'required|string|max:4096', 'confirmed' => 'required|accepted'],
+            fn ($input, $admin) => $operator->enroll((int) $input['service_id'], $input['confirmation'], $admin));
+    }
+
     private function run(Request $request, array $rules, callable $work)
     {
         abort_unless($request->user()?->is_admin && !$request->user()->banned, 403);

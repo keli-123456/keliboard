@@ -10,6 +10,8 @@ return [
     // Only admin-confirmed, handover-bound tasks; never enables automatic admission.
     'operator_enabled' => filter_var(env('MACHINE_FAILOVER_OPERATOR_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
     'operator_failure_directory' => env('MACHINE_FAILOVER_OPERATOR_FAILURE_DIRECTORY'),
+    // Exact administrator, service revision, member, release and RecordId for manual-only DNS enrollment.
+    'manual_record_enrollment_scopes' => [],
     // Recovers existing native intents only; the separate hard gate still rejects all execution.
     'runner_enabled' => false,
     // Internal, revision-pinned admission only; the execution gate still rejects it.

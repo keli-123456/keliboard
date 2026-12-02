@@ -101,7 +101,7 @@ final class MachineFailoverHandover
         if (DB::transactionLevel() < 1 || !preg_match('/^[a-f0-9]{32}$/D', $request))
             throw new CloudException('operator_scope_changed');
         $binding = Binding::query()->useWritePdo()->lockForUpdate()->findOrFail($binding->id);
-        app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin, $member);
+        app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin, $member, initiating: true);
         $this->requireSettled($binding->service_id);
         if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
         $now = time();
@@ -265,13 +265,15 @@ final class MachineFailoverHandover
             [$journal, $operations, $journalAt] = app(MachineFailoverHandoverJournal::class)->snapshot($run);
             $scope = ['grant_id' => $grant->id, 'execution_id' => $run->id, 'operator_id' => $admin, 'service_id' => $grant->service_id,
                 'service_revision' => $grant->service_revision, 'context_sha256' => $grant->context_hash,
-                'legacy_fence_sha256' => $grant->stop_receipt['fence_sha256'], 'stop_proof_sha256' => $grant->stop_receipt['proof_sha256'],
                 'runtime_revision' => $runtime->revision, 'runtime_generation' => $runtime->generation,
                 'settled_at' => max($runtime->updated_at, $journalAt, $grant->revoked_at ?? $grant->expires_at),
                 'journal_sha256' => $journal, 'operations' => $operations];
             if (isset($grant->stop_receipt['manual_usdo1']))
                 $scope['manual_scope_sha256'] = MachineFailoverHandoverEvidence::hash($grant->stop_receipt['manual_usdo1']);
             if (isset($grant->stop_receipt['managed_record_id'])) $scope['managed_record_id'] = $grant->stop_receipt['managed_record_id'];
+            $scope += isset($grant->stop_receipt['manual_attestation_sha256'])
+                ? ['manual_attestation_sha256' => $grant->stop_receipt['manual_attestation_sha256']]
+                : ['legacy_fence_sha256' => $grant->stop_receipt['fence_sha256'], 'stop_proof_sha256' => $grant->stop_receipt['proof_sha256']];
             return $work($grant, $scope);
         });
     }

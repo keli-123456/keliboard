@@ -461,17 +461,63 @@ trait TestsHandoverDispatch
         return [$key, $this->records[$key]];
     }
 
-    public static function plannedDnsCases(): array { return [[false, false], [true, false], [false, true], [false, false, true]]; }
+    private function enrollManualRecord(array $service, MachineFailoverOperator $operator, int $member): array
+    {
+        (require base_path('database/migrations/2026_12_01_000000_create_machine_failover_managed_records.php'))->up();
+        $key = array_key_first(array_filter($this->records, fn ($row) => isset($row['DomainName'])));
+        $this->records[$key]['Remark'] = 'operator-maintained';
+        $original = $this->records[$key];
+        $admin = $this->admin->id;
+        $id = $service['id'];
+        $preview = fn () => $operator->preview($id, $service['revision'], $admin, $member);
+        self::assertArrayNotHasKey('enrollment', $preview());
+        $policy = ['admin_id' => $admin, 'member_id' => $member, 'service_revision' => $service['revision'],
+            'release_id' => $this->release->id, 'hostname' => 'native-sets.example.test', 'record_id' => $original['RecordId']];
+        config(['machine_failover.manual_record_enrollment_scopes' => [$id => ['record_id' => '999999'] + $policy]]);
+        self::assertSame('managed_dns_identity_changed', $preview()['blocker']);
+        config(['machine_failover.manual_record_enrollment_scopes' => [$id => $policy]]);
+        $view = $preview();
+        self::assertSame($policy['hostname'], $view['enrollment']['hostname'] ?? null, json_encode($view));
+        self::assertNull($view['confirmation']);
+        $token = $view['enrollment']['confirmation'];
+        $this->code('operator_confirmation_invalid', fn () => $operator->enroll($id, $token, $admin + 1));
+        $this->code('operator_confirmation_invalid', fn () => $operator->start($id, $token, $admin));
+        $this->records[$key]['Remark'] = 'inventory-changed';
+        $this->code('managed_dns_scope_changed', fn () => $operator->enroll($id, $token, $admin));
+        self::assertSame(0, ManagedRecord::query()->count());
+        $this->records[$key] = $original;
+        self::assertSame(['managed' => true], $operator->enroll($id, $token, $admin));
+        self::assertSame(['managed' => true], $operator->enroll($id, $token, $admin));
+        $binding = ManagedRecord::query()->sole();
+        self::assertArrayHasKey('manual_attestation_sha256', $binding->payload['stop_receipt']);
+        self::assertArrayNotHasKey('fence_sha256', $binding->payload['stop_receipt']);
+        self::assertSame(0, Grant::query()->count());
+        self::assertSame(0, Execution::query()->count());
+        Bus::assertNotDispatched(MachineFailoverOperatorRunJob::class);
+        self::assertSame($original, $this->records[$key]);
+        self::assertSame(0, $this->dnsWrites);
+        self::assertCount(0, $this->posts);
+        config(['machine_failover.manual_record_enrollment_scopes' => []]);
+        self::assertSame('managed_dns_scope_changed', $preview()['blocker']);
+        config(['machine_failover.manual_record_enrollment_scopes' => [$id => $policy]]);
+        return [$key, $original];
+    }
+
+    public static function plannedDnsCases(): array
+    {
+        return [[false, false], [true, false], [false, true], [false, false, true], [false, false, true, true]];
+    }
 
     #[DataProvider('plannedDnsCases')]
-    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns, bool $manage = false): void
+    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns, bool $manage = false, bool $manual = false): void
     {
         [$service, $source, $operator, $member] = $this->plannedOperator($bound);
         $admin = $this->admin->id;
         $preview = fn (?int $target = null) => $operator->preview($service['id'], $service['revision'], $admin, $target);
         $this->handoverSchema();
         self::assertNotNull($preview($member)['blocker']);
-        if ($manage) [$recordKey, $original] = $this->managedRecord($service);
+        if ($manual) [$recordKey, $original] = $this->enrollManualRecord($service, $operator, $member);
+        elseif ($manage) [$recordKey, $original] = $this->managedRecord($service);
         else $this->issueHandover($service['id'], $service['revision'], createSchema: false, operator: true);
         self::assertSame('operator_no_eligible_members', $preview()['blocker']);
         self::assertNotNull($preview($member + 100)['blocker']);
@@ -529,11 +575,15 @@ trait TestsHandoverDispatch
         }
     }
 
-    public function test_managed_planned_operator_holds_unknown_create_and_blocks_new_work(): void
+    public static function managedEnrollmentCases(): array { return [[false], [true]]; }
+
+    #[DataProvider('managedEnrollmentCases')]
+    public function test_managed_planned_operator_holds_unknown_create_and_blocks_new_work(bool $manual): void
     {
         [$service, , $operator, $member] = $this->plannedOperator();
         $this->handoverSchema();
-        $this->managedRecord($service);
+        if ($manual) $this->enrollManualRecord($service, $operator, $member);
+        else $this->managedRecord($service);
         $preview = fn () => $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
         $ready = $preview();
         self::assertNull($ready['blocker'], json_encode($ready));
@@ -555,6 +605,14 @@ trait TestsHandoverDispatch
         self::assertSame(ManagedRecord::query()->sole()->id, $scope['managed_record_id']);
         self::assertNotEmpty($scope['operations']);
         self::assertSame(1, $grant->fresh()->writer_slot);
+        if ($manual) {
+            self::assertArrayHasKey('manual_attestation_sha256', $scope);
+            self::assertArrayNotHasKey('legacy_fence_sha256', $scope);
+            $input = ['grant_id' => $grant->id, 'proof' => HandoverEvidenceFixture::close($scope)];
+            $this->code('handover_authority_changed', fn () => $this->operatorControl($policy, 'close', $input));
+            $policy['old_writer'] = 'manual';
+            self::assertSame(['released' => true], $this->operatorControl($policy, 'close', $input));
+        }
     }
 
     public function test_managed_planned_operator_can_start_again_after_an_undispatched_stop(): void

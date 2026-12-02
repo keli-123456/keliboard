@@ -84,7 +84,83 @@ final class MachineFailoverManagedDns
         }));
     }
 
-    public function assertCurrent(Binding $binding, array $snapshot, int $admin, int $member): void
+    public function manualReview(array $snapshot, int $member, int $admin): ?array
+    {
+        $service = $snapshot['service'];
+        $policy = $this->manualPolicy($service['id']);
+        if (!is_array($policy) || ($policy['service_revision'] ?? null) !== $service['revision']
+            || ($policy['admin_id'] ?? null) !== $admin || ($policy['member_id'] ?? null) !== $member) return null;
+
+        MachineFailoverOperatorPermit::requireLegacyClosed();
+        $this->assertIdle($service['id']);
+        $releaseId = $policy['release_id'] ?? null;
+        if (!is_int($releaseId) || $releaseId < 1) throw new CloudException('release_unavailable');
+        $release = ServerMachineRelease::query()->useWritePdo()->find($releaseId);
+        if (!$release || $release->status !== ServerMachineRelease::STATUS_ACTIVE || $release->component !== 'kelinode-rs'
+            || $release->platform !== 'linux-x86_64' || !is_string($release->version) || trim($release->version) === ''
+            || strlen($release->version) > 120 || !preg_match('/^[a-f0-9]{64}$/D', (string) $release->sha256)
+            || !preg_match('/^[a-f0-9]{64}$/D', (string) $release->binary_sha256)) throw new CloudException('release_unavailable');
+        $scope = ['service_id' => $service['id'], 'service_revision' => $service['revision'],
+            'context_hash' => $this->registry->fingerprint($snapshot),
+            'release' => $release->only(['id', 'component', 'platform', 'version', 'sha256', 'binary_sha256'])];
+        $review = $this->review($scope, $member);
+        if (($policy['record_id'] ?? null) !== $review['pin']['id']
+            || ($policy['hostname'] ?? null) !== $review['pin']['hostname'])
+            throw new CloudException('managed_dns_identity_changed');
+        return $scope + $review + ['authority_sha256' => MachineFailoverHandoverEvidence::hash($policy)];
+    }
+
+    public function enrollManual(int $service, int $revision, int $member, int $admin, string $reviewHash, string $requestHash, int $expires): void
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $this->registry->actor($admin);
+        $this->registry->locked(function () use ($service, $revision, $member, $admin, $reviewHash, $requestHash, $expires) {
+            $this->registry->actor($admin);
+            $snapshot = $this->registry->snapshot($service, $revision);
+            if ($current = $this->find($service)) {
+                if (!hash_equals($current->proof_hash, $requestHash)) throw new CloudException('managed_dns_already_enrolled');
+                $this->assertCurrent($current, $snapshot, $admin, $member, initiating: true);
+                return;
+            }
+            $review = $this->manualReview($snapshot, $member, $admin);
+            if (!$review || !hash_equals($reviewHash, MachineFailoverHandoverEvidence::hash($review)))
+                throw new CloudException('managed_dns_scope_changed');
+            DB::transaction(function () use ($service, $revision, $admin, $review, $requestHash, $expires) {
+                $this->registry->actor($admin);
+                $snapshot = $this->registry->snapshot($service, $revision);
+                if (!hash_equals($review['context_hash'], $this->registry->fingerprint($snapshot)))
+                    throw new CloudException('managed_dns_scope_changed');
+                $this->assertNoLegacyWriter($review['pin']['hostname']);
+                $this->assertIdle($service);
+                if ($expires <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
+                Binding::query()->create(['id' => (string) Str::uuid(), 'service_id' => $service, 'active_service_id' => $service,
+                    'service_revision' => $revision, 'admin_id' => $admin, 'context_hash' => $review['context_hash'],
+                    'proof_hash' => $requestHash, 'enrolled_at' => time(),
+                    'payload' => ['pin' => $review['pin'], 'release' => $review['release'], 'authority_sha256' => $review['authority_sha256'],
+                        'stop_receipt' => ['manual_attestation_sha256' => $requestHash, 'baseline_sha256' => $review['baseline_sha256'],
+                            'observed_at' => time()]]]);
+            });
+        });
+    }
+
+    private function assertIdle(int $service): void
+    {
+        if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()
+            || Execution::query()->useWritePdo()->where('service_id', $service)->where('status', 'running')->exists())
+            throw new CloudException('run_active');
+        app(MachineFailoverHandover::class)->assertSettledForManaged($service);
+    }
+
+    private function manualPolicy(int $service): ?array
+    {
+        // The Web container's scope may be supplied independently of the shared configuration cache.
+        $env = env('MACHINE_FAILOVER_MANUAL_RECORD_ENROLLMENT');
+        $scopes = is_string($env) ? json_decode($env, true) : config('machine_failover.manual_record_enrollment_scopes');
+        $policy = is_array($scopes) ? ($scopes[$service] ?? null) : null;
+        return is_array($policy) ? $policy : null;
+    }
+
+    public function assertCurrent(Binding $binding, array $snapshot, int $admin, int $member, bool $initiating = false): void
     {
         if ($binding->admin_id !== $admin || $binding->active_service_id !== $snapshot['service']['id']
             || $binding->service_revision !== $snapshot['service']['revision']
@@ -92,6 +168,12 @@ final class MachineFailoverManagedDns
             || ($binding->payload['pin']['member_id'] ?? null) !== $member)
             throw new CloudException('managed_dns_scope_changed');
         $this->assertNoLegacyWriter($this->oneA($snapshot, $member)['hostname']);
+        if ($initiating && isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) {
+            $policy = $this->manualPolicy($binding->service_id);
+            if ($policy === null
+                || !hash_equals($binding->payload['authority_sha256'], MachineFailoverHandoverEvidence::hash($policy)))
+                throw new CloudException('managed_dns_scope_changed');
+        }
         $release = $binding->payload['release'];
         $current = ServerMachineRelease::query()->useWritePdo()->find($release['id'] ?? null);
         if (!$current || $current->status !== ServerMachineRelease::STATUS_ACTIVE

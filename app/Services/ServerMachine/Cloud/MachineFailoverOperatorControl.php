@@ -177,7 +177,10 @@ final class MachineFailoverOperatorControl
     private function close(array $policy, Grant $grant, int $admin, array $proof): array
     {
         [$evidence, $authority] = $this->authority($policy);
-        if (!hash_equals((string) ($grant->stop_receipt['authority_sha256'] ?? ''), $authority))
+        $binding = $policy['old_writer'] === 'manual' && isset($grant->stop_receipt['manual_attestation_sha256'])
+            ? app(MachineFailoverManagedDns::class)->forGrant($grant) : null;
+        $manualRecord = ($binding?->payload['pin']['member_id'] ?? null) === $policy['member_id'];
+        if (!$manualRecord && !hash_equals((string) ($grant->stop_receipt['authority_sha256'] ?? ''), $authority))
             throw new CloudException('handover_authority_changed');
         return $this->using($evidence, function () use ($grant, $admin, $proof) {
             $this->handover->releaseStopped($grant->id, $admin, $proof);
