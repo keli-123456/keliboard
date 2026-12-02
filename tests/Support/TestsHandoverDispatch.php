@@ -24,9 +24,12 @@ use App\Services\ServerMachine\Cloud\MachineFailoverOperatorControl;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
 use App\Services\ServerMachine\Cloud\MachineFailoverPlannedReplacement;
 use App\Services\ServerMachine\Cloud\MachineFailoverQueue;
+use App\Services\ServerMachine\Cloud\MachineFailoverReportConflict;
+use App\Services\ServerMachine\Cloud\MachineFailoverReportPair;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
 use App\Services\ServerMachine\Cloud\MachineProvisionService;
 use App\Services\ServerMachine\Cloud\ProvisionBootstrap;
+use Illuminate\Redis\Connections\Connection;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
@@ -684,6 +687,111 @@ trait TestsHandoverDispatch
         Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
         self::assertCount(1, $this->posts);
         self::assertNull($prior->fresh()->task_id);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_planned_agent_overlap_only_accepts_the_bound_pair_and_fresh_provider_identity(): void
+    {
+        [$service, $source, $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $this->enrollManualRecord($service, $operator, $member);
+        $admin = $this->admin->id;
+        $view = $operator->preview($service['id'], $service['revision'], $admin, $member);
+        $accepted = $operator->start($service['id'], $view['confirmation'], $admin);
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->first()->handle($this->runner());
+        $machine = $source['machine']->fresh();
+        self::assertNull(MachineFailoverReportPair::current($machine));
+        $task = $this->task();
+        $origin = $source['source']->installation_id;
+        $next = $task->installation_id;
+        $third = str_repeat('5', 32);
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $next, $this->callbackSecret($task), 'succeeded'));
+        $task->refresh();
+        $pair = MachineFailoverReportPair::current($machine);
+        self::assertNotNull($pair);
+        self::assertTrue($pair->matches([$next, $origin]));
+        self::assertFalse($pair->matches([$origin, $next, $third]));
+        self::assertFalse($pair->matches([$origin, $third]));
+        self::assertFalse($pair->matches([$next, $next]));
+        self::assertFalse($pair->allowsWorker());
+        $run = Execution::query()->findOrFail($accepted['execution_id']);
+        MachineFailoverOperatorPermit::worker($run, fn () => self::assertTrue($pair->allowsWorker()));
+
+        $old = ['installation_id' => $origin, 'ips' => [['ip' => $source['sourceIp'], 'observed' => false]]];
+        $candidate = ['installation_id' => $next, 'at' => $task->dispatched_at + 1,
+            'ips' => [['ip' => $task->public_ips[0], 'observed' => false]],
+            'runtime' => ['binary_sha256' => $this->release->binary_sha256, 'configured_nodes' => [],
+                'version' => ltrim($this->release->version, 'v')]];
+        self::assertSame([$origin => $old, $next => $candidate], $pair->reports(
+            [$origin => $old, $next => $candidate, $third => array_replace($candidate, ['installation_id' => $third])]));
+        $redis = new class extends Connection {
+            public array $values = [];
+            public function createSubscription($channels, \Closure $callback, $method = 'subscribe') {}
+            public function command($method, array $parameters = [])
+            {
+                return match ($method) {
+                    'get' => $this->values[$parameters[0]] ?? false,
+                    'setex' => $this->values[$parameters[0]] = $parameters[2],
+                    default => throw new \LogicException('unexpected Redis operation'),
+                };
+            }
+        };
+        $key = 'state:conflict:' . $machine->id;
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, [$origin, $next]);
+        self::assertSame('1', $redis->get($key));
+        $private = MachineFailoverReportConflict::mergeReports($redis, $machine, [$origin => $old],
+            fn ($rows) => $rows + [$next => $candidate, $third => $candidate]);
+        self::assertSame([$origin => $old, $next => $candidate], $private);
+        $read = fn () => MachineFailoverReportConflict::workerReports($redis, $machine, fn () => $private);
+        self::assertSame([], $read());
+        self::assertSame($private, MachineFailoverOperatorPermit::worker($run, $read));
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, [$origin, $next, $third]);
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, [$origin, $next]);
+        self::assertNull(MachineFailoverReportConflict::scope($redis, $machine));
+        self::assertSame([], MachineFailoverOperatorPermit::worker($run, $read));
+        unset($redis->values[$key . ':ambiguous']); // Simulate expiration, then a legacy report with no installation list.
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, []);
+        self::assertSame([], MachineFailoverOperatorPermit::worker($run, $read));
+        foreach ([
+            ['at' => $task->dispatched_at], ['ips' => [['ip' => $source['sourceIp'], 'observed' => false]]],
+            ['ips' => [['ip' => $task->public_ips[0], 'observed' => true]]],
+            ['runtime' => ['binary_sha256' => str_repeat('f', 64)] + $candidate['runtime']],
+            ['runtime' => ['configured_nodes' => [['id' => 1]]] + $candidate['runtime']],
+        ] as $invalid) {
+            self::assertSame([$origin => $old], $pair->reports([$origin => $old, $next => $invalid + $candidate]));
+        }
+        unset($redis->values[$key . ':ambiguous']);
+        app()->instance(\App\Services\ServerMachine\MachineAddressInventory::class,
+            new class($redis) extends \App\Services\ServerMachine\MachineAddressInventory {
+                public function __construct(private Connection $redis) {}
+                public function snapshots(iterable $machines, bool $strict = false): array
+                {
+                    $rows = parent::snapshots($machines, $strict);
+                    foreach ($machines as $machine) {
+                        if ($this->redis->get('state:conflict:' . $machine->id) === '1') {
+                            $ordinary = $rows[$machine->id] ?? [];
+                            $rows[$machine->id] = MachineFailoverReportConflict::workerReports($this->redis, $machine,
+                                fn () => MachineFailoverReportConflict::mergeReports($this->redis, $machine, [], fn () => $ordinary));
+                        }
+                    }
+                    return $rows;
+                }
+            });
+        $now = time();
+        $task->fill(['dispatched_at' => $now - 15])->save();
+        $this->report($source, $task, $task->public_ips[0], true, $now - 8, true, uptime: 100);
+        $this->report($source, $task, $task->public_ips[0], true, $now - 7, true, uptime: 101);
+        self::assertSame('waiting_reports', $this->operatorTick(['id' => $run->id])['members'][0]['phase']);
+        $this->report($source, $task, $task->public_ips[0], true, $now - 6, true, uptime: 102);
+        self::assertSame('awaiting_dns', $this->operatorTick(['id' => $run->id])['members'][0]['phase']);
+        self::assertCount(1, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+
+        Runtime::query()->whereKey($run->id)->update(['stop_requested_at' => time()]);
+        self::assertNull(MachineFailoverReportPair::current($machine));
+        Runtime::query()->whereKey($run->id)->update(['stop_requested_at' => null]);
+        Grant::query()->sole()->fill(['expires_at' => time()])->save();
+        self::assertNull(MachineFailoverReportPair::current($machine));
         self::assertSame(0, $this->dnsWrites);
     }
 
