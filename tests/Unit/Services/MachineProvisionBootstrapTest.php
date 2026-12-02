@@ -2,6 +2,7 @@
 namespace Tests\Unit\Services;
 
 use App\Models\ServerMachine;
+use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\ProvisionBootstrap;
 use App\Services\ServerMachine\MachineInstallScript;
 use App\Support\Setting;
@@ -77,6 +78,21 @@ class MachineProvisionBootstrapTest extends TestCase
     private function diagnostics(string $script): array
     {
         return json_decode(file_get_contents($this->directory . '/private/diagnostic-' . $script . '.json'), true, 8, JSON_THROW_ON_ERROR);
+    }
+
+    public function test_worker_preflight_requires_each_provisioning_template(): void
+    {
+        foreach (array_slice(ProvisionBootstrap::TEMPLATES, 0, -1) as $file)
+            file_put_contents($this->directory . '/' . $file, 'fixture');
+        try {
+            ProvisionBootstrap::requireTemplates($this->directory);
+            self::fail('Missing provisioning template accepted');
+        } catch (CloudException $error) {
+            self::assertSame('bootstrap_templates_missing', $error->getMessage());
+        }
+        file_put_contents($this->directory . '/provision-diagnostics.sh', 'fixture');
+        ProvisionBootstrap::requireTemplates($this->directory);
+        $this->addToAssertionCount(1);
     }
 
     public function test_explicit_installer_exit_records_phase_code_and_exit_line_without_command_text(): void

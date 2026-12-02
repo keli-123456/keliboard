@@ -26,6 +26,7 @@ use App\Services\ServerMachine\Cloud\MachineFailoverPlannedReplacement;
 use App\Services\ServerMachine\Cloud\MachineFailoverQueue;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
 use App\Services\ServerMachine\Cloud\MachineProvisionService;
+use App\Services\ServerMachine\Cloud\ProvisionBootstrap;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
@@ -638,6 +639,51 @@ trait TestsHandoverDispatch
         self::assertSame($next['execution_id'], Grant::query()->whereNotNull('writer_slot')->sole()->execution_id);
         self::assertSame(1, ManagedRecord::query()->count());
         self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_managed_operator_releases_provably_unused_reservation_after_bootstrap_failure(): void
+    {
+        [$service, $source, $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $this->enrollManualRecord($service, $operator, $member);
+        $admin = $this->admin->id;
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $admin, $member);
+        $start = fn () => $operator->start($service['id'], $preview()['confirmation'], $admin);
+        $start();
+        app()->instance(ProvisionBootstrap::class, new class extends ProvisionBootstrap {
+            public function build(\App\Models\ServerMachine $machine, string $origin, string $task, string $installation,
+                string $secret, ?\App\Services\ServerMachine\Cloud\MachineUsdo1LaunchScope $usdo1 = null): string
+            {
+                throw new \App\Services\ServerMachine\Cloud\CloudException('bootstrap_templates_missing');
+            }
+        });
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->first()->handle($this->runner());
+        $memberRow = Member::query()->sole();
+        self::assertSame('bootstrap_templates_missing', $memberRow->reason);
+        $prior = Attempt::query()->sole();
+        self::assertSame('released', $prior->status);
+        self::assertNull($prior->task_id);
+        self::assertSame('not_dispatched', Grant::query()->sole()->closure_receipt['result']);
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+
+        // Simulate the earlier installed version's unlinked but still-reserved row.
+        $prior->fill(['status' => 'reserved'])->save();
+        app()->forgetInstance(ProvisionBootstrap::class);
+        app()->forgetInstance(MachineProvisionService::class);
+        $task = $source['source']->fresh();
+        $original = $task->request_key;
+        $task->fill(['request_key' => hash('sha256', $admin . ':' . $prior->request_id)])->save();
+        $this->code('handover_execution_pending', $start);
+        self::assertSame('reserved', $prior->fresh()->status);
+        self::assertSame(1, Execution::query()->count());
+        $task->fill(['request_key' => $original])->save();
+        $start();
+        self::assertSame('released', $prior->fresh()->status);
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
+        self::assertCount(1, $this->posts);
+        self::assertNull($prior->fresh()->task_id);
         self::assertSame(0, $this->dnsWrites);
     }
 

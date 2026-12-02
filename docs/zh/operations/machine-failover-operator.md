@@ -20,6 +20,7 @@
 ## 放行前核对
 
 - Web 与手动进程使用配套版本和共享缓存。以独立服务运行一份 `php artisan machines:work-operator-failover`，单独设置 CPU、内存和重启限制；不要加入既有 Horizon。仅该进程消费手动队列并发布短期存活凭据。后台未读到存活凭据时不接单。
+- 单独装配工作器时，必须把同版的 `resources/server-machine/install-script.sh`、`apt-dependencies.sh` 和 `provision-diagnostics.sh` 一起放进只读运行目录。使用实际工作器用户核对三个文件的读取权限和哈希，再用合成参数生成启动文件验证，不调用云 API。缺文件时工作器不接单，也不发布心跳。
 - 以单独的定时器运行 `php artisan machines:advance-operator-failover --observe-admitted`。它只采集已接纳且仍启用的源机，恢复已登记的手动任务，不自动签发任务。不要改原调度器、业务队列或 Horizon 的配置。
 - `MACHINE_FAILOVER_OBSERVE_ENABLED` 只采集证据。`MACHINE_FAILOVER_OPERATOR_ENABLED` 仅允许确认后的手动任务，且要求保留传统执行开关为关闭。两个开关默认都关闭，单开任意一项不会创建机器。
 - 确认源机已登记，服务和成员配置没有变更，候选版本和 DNS 归属已核定。按故障发起切换时必须有同一安装身份的连续失败证据；主动替换不要求源机故障。只读接入的源机不能走此入口。

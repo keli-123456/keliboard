@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorFailureJournal;
 use App\Services\ServerMachine\Cloud\MachineFailoverQueue as Queue;
+use App\Services\ServerMachine\Cloud\ProvisionBootstrap;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Events\Dispatcher as DispatcherContract;
@@ -43,7 +44,10 @@ class WorkMachineFailoverOperator extends Command
             return self::FAILURE;
         }
 
-        try { return $this->runWorker($journal); }
+        try {
+            ProvisionBootstrap::requireTemplates();
+            return $this->runWorker($journal);
+        }
         catch (Throwable $error) {
             try { $journal->workerError($error); } catch (Throwable) { /* Leave the prior durable state intact. */ }
             $this->error('Operator worker stopped. Check the dedicated failure journal.');

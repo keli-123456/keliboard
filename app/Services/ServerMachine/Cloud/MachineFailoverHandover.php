@@ -104,6 +104,7 @@ final class MachineFailoverHandover
         app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin, $member, initiating: true);
         $this->requireSettled($binding->service_id);
         if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
+        $this->releasePreviouslySettledReservations($binding);
         $now = time();
         try {
             $grant = Grant::query()->create(['id' => (string) Str::uuid(), 'service_id' => $binding->service_id,
@@ -149,9 +150,14 @@ final class MachineFailoverHandover
                 $result = 'completed';
             } else {
                 $result = 'not_dispatched';
+                $unused = [];
                 foreach ($attempts as $attempt) {
                     if (!empty($attempt->payload['dns_set_runs']) || isset($attempt->payload['transition_id'])) return false;
-                    if (!$attempt->task_id) continue;
+                    if (!$attempt->task_id) {
+                        if ($this->unlinkedTaskExists($run, $attempt)) return false;
+                        if ($attempt->status === 'reserved') $unused[] = $attempt;
+                        continue;
+                    }
                     $task = Task::query()->useWritePdo()->find($attempt->task_id);
                     if (!$task || $task->external_id !== null) return false;
                     if ($task->dispatched_at !== null) {
@@ -159,12 +165,47 @@ final class MachineFailoverHandover
                         $result = 'confirmed_rejected';
                     }
                 }
+                foreach ($unused as $attempt) $attempt->fill(['status' => 'released'])->save();
             }
             // Close the temporary execution grant, not the durable ownership or the original writer fence.
             $grant->fill(['writer_slot' => null, 'released_at' => time(), 'released_by' => $grant->admin_id,
                 'closure_receipt' => ['origin' => MachineFailoverManagedDns::PURPOSE, 'result' => $result]])->save();
             return true;
         });
+    }
+
+    private function unlinkedTaskExists(Execution $run, Attempt $attempt): bool
+    {
+        return Task::query()->useWritePdo()->where('request_key', hash('sha256', $run->admin_id . ':' . $attempt->request_id))->exists();
+    }
+
+    private function releasePreviouslySettledReservations(Binding $binding): void
+    {
+        // Earlier releases closed the grant but left some provably unused reservations counted as active.
+        $previous = Grant::query()->useWritePdo()->where('service_id', $binding->service_id)->whereNull('writer_slot')
+            ->whereNotNull('released_at')->whereNotNull('closure_receipt')->whereIn('execution_id',
+                Member::query()->whereIn('id', Attempt::query()->where('status', 'reserved')->whereNull('task_id')
+                    ->select('execution_member_id'))->select('execution_id'))->get();
+        foreach ($previous as $grant) {
+            if (($grant->closure_receipt['origin'] ?? null) !== MachineFailoverManagedDns::PURPOSE
+                || ($grant->closure_receipt['result'] ?? null) !== 'not_dispatched'
+                || ($grant->stop_receipt['managed_record_id'] ?? null) !== $binding->id) continue;
+            if (app(MachineFailoverManagedDns::class)->forGrant($grant)?->id !== $binding->id)
+                throw new CloudException('handover_execution_pending');
+            $run = Execution::query()->useWritePdo()->findOrFail($grant->execution_id);
+            $this->assertOriginal($grant, $run);
+            $runtime = Runtime::query()->useWritePdo()->lockForUpdate()->find($run->id);
+            if (!$runtime || $runtime->lease_until !== null || !in_array($runtime->state, ['finished', 'stopped'], true)
+                || !in_array($run->status, ['needs_review', 'cancelled', 'stopped'], true))
+                throw new CloudException('handover_execution_pending');
+            $member = Member::query()->useWritePdo()->where('execution_id', $run->id)->sole();
+            $attempts = Attempt::query()->useWritePdo()->where('execution_member_id', $member->id)->lockForUpdate()->get();
+            foreach ($attempts as $attempt) {
+                if ($attempt->task_id || !empty($attempt->payload['dns_set_runs']) || isset($attempt->payload['transition_id'])
+                    || $this->unlinkedTaskExists($run, $attempt)) throw new CloudException('handover_execution_pending');
+                if ($attempt->status === 'reserved') $attempt->fill(['status' => 'released'])->save();
+            }
+        }
     }
 
     /** Native start binds inside its intent transaction, before any enqueue. */

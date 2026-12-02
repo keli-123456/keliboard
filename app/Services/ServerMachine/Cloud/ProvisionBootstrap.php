@@ -10,6 +10,17 @@ class ProvisionBootstrap
 {
     // Bound local parsing/compression independently of each provider's wire limit.
     private const MAX_CONFIG_BYTES = 65535;
+    public const TEMPLATES = ['install-script.sh', 'apt-dependencies.sh', 'provision-diagnostics.sh'];
+
+    public static function requireTemplates(?string $directory = null): void
+    {
+        $directory ??= resource_path('server-machine');
+        foreach (self::TEMPLATES as $file) {
+            $path = $directory . '/' . $file;
+            if (!is_file($path) || !is_readable($path) || !filesize($path))
+                throw new CloudException('bootstrap_templates_missing');
+        }
+    }
 
     public static function compactFiles(string $bootstrap): string
     {
@@ -58,6 +69,7 @@ class ProvisionBootstrap
         ?MachineUsdo1LaunchScope $usdo1 = null): string
     {
         $origin = $this->origin($origin);
+        self::requireTemplates();
         $usdo1?->assertIndependent($origin);
         if (!Str::isUuid($task) || !preg_match('/^[a-f0-9]{32}$/D', $installation)
             || !preg_match('/^[a-f0-9]{64}$/D', $secret)) throw new CloudException('invalid_bootstrap_identity');
