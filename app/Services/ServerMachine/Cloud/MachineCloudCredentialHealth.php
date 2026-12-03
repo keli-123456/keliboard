@@ -56,13 +56,13 @@ class MachineCloudCredentialHealth
     public function deletedPairBinding(Account $account, bool $lock = false): array
     {
         $token = $account->credentials['api_token'] ?? null;
-        if ($account->provider !== 'linode' || !is_string($token) || trim($token) === '' || !$this->available())
+        if (!in_array($account->provider, MachineProvisionProviders::SUPPORTED, true) || !is_string($token) || trim($token) === '' || !$this->available())
             throw new CloudException('account_identity_required');
         $row = DB::table('v2_machine_cloud_identity')->useWritePdo()->where('account_id', $account->id)
             ->when($lock, fn ($q) => $q->lockForUpdate())->first(['provider', 'credential_key', 'identity_key', 'verified_at']);
         if (!$row) throw new CloudException('account_identity_required');
         $key = $this->credentialKey($account);
-        if ($row->provider !== 'linode' || !hash_equals($key, (string) $row->credential_key)
+        if ($row->provider !== $account->provider || !hash_equals($key, (string) $row->credential_key)
             || ($row->identity_key === null && $row->verified_at !== null))
             throw new CloudException('credential_identity_changed');
         return ['credential' => $key, 'identity' => $row->identity_key];

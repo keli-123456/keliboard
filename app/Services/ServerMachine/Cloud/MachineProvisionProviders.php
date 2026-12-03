@@ -8,6 +8,15 @@ class MachineProvisionProviders
 {
     public const SUPPORTED = ['linode', 'digitalocean', 'vultr'];
 
+    public static function validInstanceId(string $provider, string $id): bool
+    {
+        return match ($provider) {
+            'linode', 'digitalocean' => (bool) preg_match('/^[1-9][0-9]{0,15}$/D', $id),
+            'vultr' => \Illuminate\Support\Str::isUuid($id),
+            default => false,
+        };
+    }
+
     public function client(MachineCloudAccount $account, ?array $plan = null): ProvisionClient
     {
         if ($plan !== null && ($plan['provider'] ?? 'linode') !== $account->provider) throw new CloudException('provider_mismatch');

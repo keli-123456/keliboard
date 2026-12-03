@@ -7,10 +7,10 @@ return [
     'supported_regions' => ['sg-sin-2', 'jp-tyo-3'],
     'supported_sizes' => ['g6-standard-4'],
     'supported_images' => ['linode/debian12'],
-    // Provider-native template IDs must be explicitly approved before any live test.
+    // Narrow defaults; the credential's live catalog and regional availability still have to match.
     'providers' => [
-        'digitalocean' => ['regions' => [], 'sizes' => [], 'images' => []],
-        'vultr' => ['regions' => [], 'sizes' => [], 'images' => []],
+        'digitalocean' => ['regions' => ['sgp1'], 'sizes' => ['s-1vcpu-1gb'], 'images' => ['debian-12-x64']],
+        'vultr' => ['regions' => ['sgp'], 'sizes' => ['vc2-1c-1gb'], 'images' => ['2136']],
     ],
     'timeout_seconds' => 1200,
     'poll_seconds' => 20,

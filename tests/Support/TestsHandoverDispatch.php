@@ -796,12 +796,14 @@ trait TestsHandoverDispatch
     public static function externalDeletionCases(): array
     {
         return ['absent' => [false], 'source reappears before create' => [true], 'original credential without identity history' => [false, true],
-            'live account changes before next create' => [false, true, true]];
+            'live account changes before next create' => [false, true, true],
+            'DigitalOcean destruction receipts' => [false, false, false, 'digitalocean'], 'Vultr destruction receipts' => [false, false, false, 'vultr']];
     }
 
     #[DataProvider('externalDeletionCases')]
-    public function test_external_deletion_of_both_instances_only_releases_a_finished_pre_dns_manual_run(bool $reappears, bool $legacy = false, bool $changedAccount = false): void
+    public function test_external_deletion_of_both_instances_only_releases_a_finished_pre_dns_manual_run(bool $reappears, bool $legacy = false, bool $changedAccount = false, string $provider = 'linode'): void
     {
+        if ($provider !== 'linode') $this->fixtures = [$this->fixture(2, $provider)];
         [$service, $source, $operator, $member] = $this->plannedOperator();
         $this->handoverSchema();
         [$record, $original] = $this->enrollManualRecord($service, $operator, $member);
@@ -824,6 +826,30 @@ trait TestsHandoverDispatch
         $grant = Grant::query()->sole();
         Carbon::setTestNow(Carbon::createFromTimestamp($grant->expires_at + 1));
         $ids = [$source['source']->fresh()->external_id, $task->external_id];
+        if ($provider !== 'linode') {
+            \Illuminate\Support\Sleep::fake(true, true);
+            try {
+                $recovery = app(MachineFailoverDeletedPair::class);
+                $args = [$run, ...$ids, $admin];
+                unset($this->remote[$ids[1]]);
+                $this->jsonDestructions[$ids[0]] = gmdate('Y-m-d\TH:i:s\Z');
+                $this->code('provider_scope_unverified', fn () => $recovery->reconcile(...[...$args, true]));
+                self::assertSame(1, $grant->fresh()->writer_slot);
+                $this->jsonDestructions[$ids[1]] = gmdate('Y-m-d\TH:i:s\Z');
+                self::assertSame('verified', $recovery->reconcile(...$args)['state']);
+                self::assertSame(1, $grant->fresh()->writer_slot);
+                self::assertSame(['state' => 'closed', 'absence_reads' => 2], $recovery->reconcile(...[...$args, true]));
+                self::assertNull($grant->fresh()->writer_slot);
+                $sourceTask = $source['source']->fresh();
+                $recovery->recheckSource(\App\Models\MachineCloudAccount::findOrFail($sourceTask->account_id),
+                    $sourceTask, app($admission)->sourceForMember(Member::query()->sole()));
+                self::assertCount(1, $this->posts);
+                self::assertSame(0, $this->candidateDeletes);
+                self::assertSame(0, $this->dnsWrites);
+                self::assertSame($original, $this->records[$record]);
+            } finally { \Illuminate\Support\Sleep::fake(false); Carbon::setTestNow(); }
+            return;
+        }
         $calls = []; $responses = [];
         $changeOnSecondRead = false;
         $client = $this->createStub(LinodeClient::class);
@@ -1366,12 +1392,15 @@ trait TestsHandoverDispatch
 
     public static function retainedCandidateCleanupCases(): array
     {
-        return ['normal' => [false], 'delete_response_lost' => [true]];
+        return ['normal' => [false], 'delete_response_lost' => [true],
+            'DigitalOcean acknowledged without audit access' => [false, 'digitalocean'], 'Vultr acknowledged without audit access' => [false, 'vultr'],
+            'DigitalOcean lost delete response' => [true, 'digitalocean'], 'Vultr lost delete response' => [true, 'vultr']];
     }
 
     #[DataProvider('retainedCandidateCleanupCases')]
-    public function test_stopped_candidate_cleanup_requires_exact_target_and_two_independent_absence_reads(bool $lost): void
+    public function test_stopped_candidate_cleanup_requires_exact_target_and_two_independent_absence_reads(bool $lost, string $provider = 'linode'): void
     {
+        if ($provider !== 'linode') $this->fixtures = [$this->fixture(2, $provider)];
         [$service, $source, $operator, $member] = $this->plannedOperator();
         $this->handoverSchema();
         [$recordKey, $record] = $this->enrollManualRecord($service, $operator, $member);
@@ -1409,6 +1438,16 @@ trait TestsHandoverDispatch
             self::assertSame(0, $advance()['absence_reads']);
             self::assertSame(1, $this->candidateDeletes);
             Carbon::setTestNow(now()->addSeconds(10));
+            if ($provider !== 'linode') {
+                $events = $this->jsonDestructions;
+                $this->jsonDestructions = [];
+                if ($lost) {
+                    $this->code('provider_scope_unverified', $advance);
+                    self::assertSame(1, $grant->fresh()->writer_slot);
+                    self::assertSame(1, $this->candidateDeletes);
+                    $this->jsonDestructions = $events;
+                }
+            }
             self::assertSame(1, $advance()['absence_reads']);
             self::assertSame(1, $advance()['absence_reads']);
             self::assertSame(1, $grant->fresh()->writer_slot);
@@ -1439,6 +1478,11 @@ trait TestsHandoverDispatch
         self::assertSame($record, $this->records[$recordKey]);
         self::assertSame('active', MachineOwnedInstance::query()->where('task_id', $source['source']->id)->sole()->status);
         self::assertSame(1, ManagedRecord::query()->count());
+        if ($provider === 'vultr') {
+            // Unverified account aliases share a cooldown; releasing the writer must not erase it.
+            self::assertSame('credential_group_exhausted', $preview()['blocker']);
+            $task->forceFill(['created_at' => time() - $source['policy']->cooldown_seconds - 1])->save();
+        }
         self::assertNull($preview()['blocker']);
     }
 

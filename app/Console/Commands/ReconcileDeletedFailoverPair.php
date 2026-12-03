@@ -9,7 +9,7 @@ use Illuminate\Console\Command;
 final class ReconcileDeletedFailoverPair extends Command
 {
     protected $signature = 'machines:reconcile-deleted-failover {execution} {source} {candidate} {admin} {--apply}';
-    protected $description = 'Verify two externally removed Linode IDs and unchanged managed DNS; --apply closes only their finished execution';
+    protected $description = 'Verify two externally removed cloud instances and unchanged managed DNS; --apply closes only their finished execution';
 
     public function handle(MachineFailoverDeletedPair $recovery): int
     {

@@ -16,6 +16,32 @@ class DigitalOceanClient extends JsonCloudClient
         return $limit;
     }
 
+    public function destruction(MachineCloudAccount $account, string $id, string $created, ?array $known): array
+    {
+        $this->id($id);
+        $created = $this->timestamp($created);
+        for ($page = 1; $page <= 3; $page++) {
+            if ($known !== null) {
+                if (!is_int($known['action'] ?? null) || $known['action'] < 1) throw new CloudException('provider_scope_unverified');
+                $rows = [$this->request($account, 'GET', '/actions/' . $known['action'])['action'] ?? null];
+            } else {
+                $data = $this->request($account, 'GET', '/actions', ['page' => $page, 'per_page' => 100]);
+                $rows = $data['actions'] ?? null;
+                if (!is_array($rows) || !array_is_list($rows) || count($rows) > 100) throw new CloudException('provider_invalid');
+            }
+            foreach ($rows as $row) {
+                if (($row['type'] ?? null) !== 'destroy' || ($row['status'] ?? null) !== 'completed'
+                    || ($row['resource_type'] ?? null) !== 'droplet' || !is_int($row['resource_id'] ?? null)
+                    || (string) $row['resource_id'] !== $id || !is_int($row['id'] ?? null) || $row['id'] < 1) continue;
+                $at = $this->timestamp($row['completed_at'] ?? null);
+                $proof = ['action' => $row['id'], 'at' => $at];
+                if ($at >= $created && ($known === null || MachineIntentJson::same($proof, $known))) return $proof;
+            }
+            if ($known !== null || count($rows) < 100) break;
+        }
+        throw new CloudException('provider_scope_unverified');
+    }
+
     public function inventory(MachineCloudAccount $account, int $page): array
     {
         $data = $this->request($account, 'GET', '/droplets', ['page' => $page, 'per_page' => 100]);

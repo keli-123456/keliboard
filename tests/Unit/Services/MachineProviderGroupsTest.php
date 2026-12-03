@@ -108,8 +108,8 @@ class MachineProviderGroupsTest extends TestCase
                 'sizes' => [['slug' => 's-1vcpu-1gb', 'available' => true, 'vcpus' => 1, 'memory' => 1024, 'disk' => 25, 'price_monthly' => 6, 'regions' => ['sgp1']]],
                 'images' => [['slug' => 'debian-12-x64', 'name' => 'Debian 12', 'public' => true, 'status' => 'available', 'type' => 'base', 'regions' => ['sgp1'], 'min_disk_size' => 10],
                     ['slug' => null, 'name' => 'Private snapshot', 'public' => false]]],
-            'vultr' => ['regions' => [['id' => '40', 'city' => 'Singapore']],
-                'plans' => [['id' => 'vc2-1c-1gb', 'type' => 'vc2', 'vcpu_count' => 1, 'ram' => 1024, 'disk' => 25, 'monthly_cost' => 5, 'locations' => ['40']]],
+            'vultr' => ['regions' => [['id' => 'sgp', 'city' => 'Singapore']],
+                'plans' => [['id' => 'vc2-1c-1gb', 'type' => 'vc2', 'vcpu_count' => 1, 'ram' => 1024, 'disk' => 25, 'monthly_cost' => 5, 'locations' => ['sgp']]],
                 'os' => [['id' => 2136, 'name' => 'Debian 12', 'arch' => 'x64', 'family' => 'debian']]],
         };
     }
@@ -172,7 +172,9 @@ class MachineProviderGroupsTest extends TestCase
         $this->code('member_in_use', fn () => $registry->addSourceMember($request, $this->admin->id));
         $this->assertSame(2, $saved->fresh()->revision);
         $overview = $policies->overview();
-        $this->assertSame(['linode' => $overview['options']], $overview['replacement_templates']);
+        $this->assertSame(['linode' => $overview['options'],
+            'digitalocean' => ['regions' => ['sgp1'], 'sizes' => ['s-1vcpu-1gb'], 'images' => ['debian-12-x64']],
+            'vultr' => ['regions' => ['sgp'], 'sizes' => ['vc2-1c-1gb'], 'images' => ['2136']]], $overview['replacement_templates']);
         $this->assertFalse($result['execution_enabled']); $this->assertFalse($result['dns_cutover']);
         $this->assertSame(0, Task::query()->count());
         Http::assertNotSent(fn ($request) => $request->method() !== 'GET'); Bus::assertNothingDispatched();
@@ -206,7 +208,7 @@ class MachineProviderGroupsTest extends TestCase
             'status' => $status, 'deadline_at' => time() + 900]);
     }
 
-    public static function providers(): array { return [['linode', 'sg-sin-2', 'g6-standard-4', 'linode/debian12'], ['digitalocean', 'sgp1', 's-1vcpu-1gb', 'debian-12-x64'], ['vultr', '40', 'vc2-1c-1gb', '2136']]; }
+    public static function providers(): array { return [['linode', 'sg-sin-2', 'g6-standard-4', 'linode/debian12'], ['digitalocean', 'sgp1', 's-1vcpu-1gb', 'debian-12-x64'], ['vultr', 'sgp', 'vc2-1c-1gb', '2136']]; }
     #[DataProvider('providers')]
     public function test_native_catalog_and_group_policy_do_not_select_or_create_a_cloud_instance(string $provider, string $region, string $size, string $image): void
     {
@@ -222,7 +224,7 @@ class MachineProviderGroupsTest extends TestCase
         $this->assertSame($catalog, $this->catalog($provider)); Http::assertSentCount(3);
         $result = app(MachineFailoverPolicyService::class)->rehearse($policy->id, $policy->revision, 'initial_setup');
         $this->assertNotContains('provider_creation_unsupported', array_column($result['checks'], 'code'));
-        if ($provider !== 'linode') $this->assertContains('template_unsupported', array_column($result['checks'], 'code'));
+        $this->assertNotContains('template_unsupported', array_column($result['checks'], 'code'));
         $this->assertFalse($result['executed']); Http::assertSentCount(3);
         $this->assertSame(0, Task::query()->count()); Bus::assertNothingDispatched();
         $this->assertFalse(config('machine_provision.allow_live')); $this->assertFalse(config('machine_acceptance.allow_dns')); $this->assertFalse(config('machine_failover.allow_replacement'));

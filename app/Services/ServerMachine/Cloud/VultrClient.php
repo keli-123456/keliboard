@@ -35,6 +35,28 @@ class VultrClient extends JsonCloudClient
         return $row;
     }
 
+    public function destruction(MachineCloudAccount $account, string $id, string $created, ?array $known): array
+    {
+        $this->id($id);
+        $created = $this->timestamp($created);
+        $end = $known === null ? time() : min(time(), strtotime($this->timestamp($known['at'] ?? null)) + 60);
+        $start = max(strtotime($created), $end - ($known === null ? 86400 : 120));
+        $data = $this->request($account, 'GET', '/logs', ['resource_id' => $id,
+            'start_time' => gmdate(DATE_ATOM, $start), 'end_time' => gmdate(DATE_ATOM, $end)]);
+        $rows = $data['logs'] ?? null;
+        if (!is_array($rows) || !array_is_list($rows)) throw new CloudException('provider_invalid');
+        foreach ($rows as $row) {
+            $meta = $row['metadata'] ?? [];
+            if (($row['resource_id'] ?? null) !== $id || ($meta['method'] ?? null) !== 'DELETE'
+                || ($meta['request_path'] ?? null) !== '/v2/instances/' . $id || ($meta['http_status_code'] ?? null) !== 204) continue;
+            $timestamp = $row['timestamp'] ?? null;
+            if (!is_string($timestamp)) throw new CloudException('provider_invalid');
+            $proof = ['at' => $this->timestamp(preg_replace('/\.\d{1,9}(?=Z$|\+00:00$)/D', '', $timestamp))];
+            if (strtotime($proof['at']) >= $start && strtotime($proof['at']) <= $end && ($known === null || $proof === $known)) return $proof;
+        }
+        throw new CloudException('provider_scope_unverified');
+    }
+
     protected function normalize(mixed $row): array
     {
         if (!is_array($row)) throw new CloudException('provider_invalid');

@@ -11,7 +11,7 @@ use Illuminate\Console\Command;
 final class CleanupStoppedFailoverCandidate extends Command
 {
     protected $signature = 'machines:cleanup-stopped-failover-candidate {execution} {instance} {admin} {--apply}';
-    protected $description = 'Review or settle one stopped manual failover candidate by exact Linode instance ID';
+    protected $description = 'Review or settle one stopped manual failover candidate by its exact provider instance ID';
 
     public function handle(MachineFailoverStoppedCandidateCleanup $cleanup): int
     {

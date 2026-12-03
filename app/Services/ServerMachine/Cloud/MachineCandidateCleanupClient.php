@@ -33,16 +33,16 @@ class MachineCandidateCleanupClient
         return $snapshot;
     }
 
-    public function delete(Task $task, ?callable $beforeDelete = null): void
+    public function delete(Task $task, ?callable $beforeDelete = null, ?callable $onNoContent = null): void
     {
         [$account] = $this->context($task);
         // Account locks belong to the caller and must precede this account-independent identity lock.
         $key = self::lockKey($account->provider, $task->external_id);
         $lock = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::lock($key, 120) : Cache::lock($key, 120);
-        $lock->block(2, fn () => $this->deleteLocked($task, $beforeDelete));
+        $lock->block(2, fn () => $this->deleteLocked($task, $beforeDelete, $onNoContent));
     }
 
-    private function deleteLocked(Task $task, ?callable $beforeDelete): void
+    private function deleteLocked(Task $task, ?callable $beforeDelete, ?callable $onNoContent): void
     {
         [$account, $client] = $this->context($task);
         $snapshot = $client->reconcile($account, $task->payload['request'], $task->dispatched_at);
@@ -70,6 +70,7 @@ class MachineCandidateCleanupClient
             $account->provider, 'DELETE', $response->status(),
             strlen($response->body()) <= 524288 ? $response->json() : null, $response->headers()));
         // Any 2xx is only a dispatch acknowledgement, not proof that the resource is gone.
+        if ($response->status() === 204 && $onNoContent !== null) $onNoContent($account);
     }
 
     private function context(Task $task): array
@@ -84,8 +85,7 @@ class MachineCandidateCleanupClient
         $account = MachineCloudAccount::query()->find($task->account_id);
         if (!$account || $account->revision !== $task->account_revision) throw new CloudException('account_changed');
         $client = $this->providers->client($account, $plan);
-        if ($account->provider === 'vultr' ? !Str::isUuid($task->external_id)
-            : !preg_match('/^[1-9][0-9]{0,15}$/D', $task->external_id)) throw new CloudException('invalid_resource');
+        if (!MachineProvisionProviders::validInstanceId($account->provider, $task->external_id)) throw new CloudException('invalid_resource');
         $identity = MachineProvisionProviders::requestIdentity($account->provider, $request);
         if (($plan['account_id'] ?? null) !== $task->account_id
             || $identity['label'] !== 'keli-' . str_replace('-', '', $task->id)

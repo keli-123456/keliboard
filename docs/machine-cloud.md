@@ -1809,8 +1809,21 @@ account's exact provider. It never falls back between providers. Linode's
 existing payload and preflight stay unchanged. DigitalOcean and Vultr use
 their own native region, size/plan and image/OS identifiers, not Linode codes.
 Their explicit `machine_provision.providers.<provider>` region/size/image
-allowlists default to **empty**. Catalog compatibility is necessary but is not
-permission to create, and unreviewed templates remain blocked in rehearsal.
+allowlists include one Singapore Debian 12 template each: DigitalOcean
+`sgp1 / s-1vcpu-1gb / debian-12-x64`, Vultr `sgp / vc2-1c-1gb / 2136`.
+Selection still requires the credential's compatible catalog and preflight;
+a listed default is neither proof of stock nor authorization to create.
+
+Stopped-candidate cleanup uses the original credential, candidate identity and
+exact provider ID (numeric on Linode/DigitalOcean, UUID on Vultr). An acknowledged
+DigitalOcean/Vultr DELETE 204 still requires two separate exact-ID absence reads
+at least ten seconds apart. A lost acknowledgement or external deletion requires
+positive provider history: a [completed DigitalOcean destroy action](https://docs.digitalocean.com/reference/doctl/reference/compute/action/list/)
+or a [Vultr instance DELETE log](https://github.com/vultr/govultr/blob/master/logs.go)
+with status 204. Initial discovery is bounded (three action pages or a one-day
+log window); later reads check the same event. Insufficient history or permission
+means manual review, not another DELETE, a new candidate or a released writer.
+Closing an externally deleted pair additionally requires both IDs and unchanged DNS.
 
 - DigitalOcean creates one Droplet at the fixed `/v2/droplets` endpoint, sends
   cloud-init as plain `user_data`, disables backups and optional monitoring,

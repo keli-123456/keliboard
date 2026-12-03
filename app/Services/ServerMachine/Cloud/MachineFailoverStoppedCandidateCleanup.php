@@ -23,7 +23,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
-/** Recovery for an unadmitted Linode candidate, not permission to advance a stopped execution. */
+/** Recovery for an unadmitted candidate, not permission to advance a stopped execution. */
 final class MachineFailoverStoppedCandidateCleanup
 {
     public const KEY = 'stopped_candidate_cleanup';
@@ -40,6 +40,7 @@ final class MachineFailoverStoppedCandidateCleanup
         $context = $this->context($execution, $instance, $admin);
         $this->verifyDns($context);
         $cloud = $this->client->inspect($context['task']);
+        if ($cloud === null) $this->absenceProof($context);
         return ['state' => 'reviewed', 'instance_id' => $instance, 'present' => $cloud !== null,
             'dns_unchanged' => true, 'delete_already_requested' => $context['journal']['delete_at'] !== null];
     }
@@ -78,6 +79,8 @@ final class MachineFailoverStoppedCandidateCleanup
             $journal['blocked'] = $journal['delete_at'] === null;
             $journal['absent_at'] = [];
         } else {
+            $proof = $this->absenceProof($context);
+            if ($proof !== null) $journal['destruction'] = $proof;
             $journal['seen_absent'] = true;
             $now = $this->clock();
             if (($journal['absent_at'][0] ?? $now) < $now - 60) $journal['absent_at'] = [];
@@ -103,6 +106,11 @@ final class MachineFailoverStoppedCandidateCleanup
                 $journal['next_check_at'] = $this->clock() + self::GAP;
                 $this->persist($context, $journal);
                 $sent = true;
+            }, function (Account $account) use ($context, &$journal) {
+                if ($account->provider === 'linode') return;
+                $previous = array_replace($context, ['journal' => $journal]);
+                $journal['delete_ack_scope'] = app(MachineCloudDeletionProof::class)->scope($account, $context['task']);
+                $this->persist($previous, $journal);
             });
         } catch (CloudRequestFailure $error) {
             if (!$sent) throw $error;
@@ -140,7 +148,9 @@ final class MachineFailoverStoppedCandidateCleanup
             || !empty($attempt->payload['dns_set_runs'])) $this->changed();
 
         $account = $query(Account::class)->find($task->account_id);
-        if (!$account || $account->provider !== 'linode' || $account->revision !== $task->account_revision) $this->changed();
+        if (!$account || !MachineProvisionProviders::validInstanceId($account->provider, $instance)
+            || ($task->payload['plan']['provider'] ?? 'linode') !== $account->provider
+            || $account->revision !== $task->account_revision) $this->changed();
         $source = app(MachineNativeDnsAdmission::class)->sourceForMember($member);
         $addresses = $task->public_ips ?? [];
         if (!$addresses || $source['task']['machine_id'] !== $task->machine_id
@@ -155,7 +165,7 @@ final class MachineFailoverStoppedCandidateCleanup
             || Server::query()->useWritePdo()->whereIn('host', [...$addresses, $set['hostname']])->exists()
             || MachineOwnedInstance::query()->useWritePdo()->where('task_id', $task->id)->orWhere('installation_id', $task->installation_id)
                 ->orWhereIn('ip', $addresses)->exists()
-            || Resource::query()->useWritePdo()->where('provider', 'linode')->where('external_id', $instance)->exists()
+            || Resource::query()->useWritePdo()->where('provider', $account->provider)->where('external_id', $instance)->exists()
             || Task::query()->useWritePdo()->where('external_id', $instance)->whereKeyNot($task->id)->exists()
             || MachineOwnedDns::query()->useWritePdo()->whereIn('ip', $addresses)->exists()
             || MachineDnsBinding::query()->useWritePdo()->where('enabled', true)
@@ -173,7 +183,23 @@ final class MachineFailoverStoppedCandidateCleanup
             || !is_bool($journal['blocked'] ?? null)
             || ($journal['absent_at'] && (!$journal['seen_absent'] || !$this->journalTime($journal['absent_at'][0], $task->dispatched_at)
                 || $journal['next_check_at'] < $journal['absent_at'][0] + self::GAP))) $this->changed();
-        return compact('run', 'runtime', 'grant', 'binding', 'member', 'attempt', 'task', 'admin', 'identity', 'journal');
+        return compact('run', 'runtime', 'grant', 'binding', 'member', 'attempt', 'task', 'account', 'admin', 'identity', 'journal');
+    }
+
+    private function absenceProof(array $context): ?array
+    {
+        $account = $context['account'];
+        if ($account->provider === 'linode') return null;
+        $proof = app(MachineCloudDeletionProof::class);
+        $ack = $context['journal']['delete_ack_scope'] ?? null;
+        if ($ack !== null) {
+            if ($context['journal']['delete_at'] === null || $ack !== $proof->scope($account, $context['task'])) $this->changed();
+            return null;
+        }
+        $prior = $context['journal']['destruction'] ?? null;
+        if ($prior !== null && !is_array($prior)) $this->changed();
+        app(MachineCloudCredentialHealth::class)->deletedPairBinding($account);
+        return $proof->event($account, $context['task'], $prior);
     }
 
     private function verifyDns(array $context): void
@@ -230,7 +256,8 @@ final class MachineFailoverStoppedCandidateCleanup
 
     private function input(string $execution, string $instance, int $admin): void
     {
-        if (!Str::isUuid($execution) || !preg_match('/^[1-9][0-9]{0,15}$/D', $instance))
+        if (!Str::isUuid($execution) || (!MachineProvisionProviders::validInstanceId('digitalocean', $instance)
+            && !MachineProvisionProviders::validInstanceId('vultr', $instance)))
             throw new CloudException('stopped_candidate_invalid_scope');
         $this->registry->actor($admin);
     }

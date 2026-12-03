@@ -119,11 +119,9 @@ class MachineFailoverNativeBridgeTest extends TestCase
         bool $usdo1 = false): array
     {
         [$region, $size, $image] = match ($provider) {
-            'digitalocean' => ['sgp1', 's-1vcpu-1gb', 'debian-12-x64'], 'vultr' => ['40', 'vc2-1c-1gb', '2136'],
+            'digitalocean' => ['sgp1', 's-1vcpu-1gb', 'debian-12-x64'], 'vultr' => ['sgp', 'vc2-1c-1gb', '2136'],
             default => ['sg-sin-2', 'g6-standard-4', 'linode/debian12'],
         };
-        if ($provider !== 'linode') foreach (['regions' => $region, 'sizes' => $size, 'images' => $image] as $key => $value)
-            config(['machine_provision.providers.' . $provider . '.' . $key => [$value]]);
         $machine = ServerMachine::query()->create(['name' => 'Isolated fixture ' . $n, 'token' => 'synthetic-machine-' . $n, 'is_active' => true]);
         DB::table('v2_server')->insert(['id' => $n, 'machine_id' => $machine->id, 'enabled' => true, 'type' => 'hysteria', 'port' => 8443, 'server_port' => 8443]);
         $group = MachineCloudGroup::query()->create(['name' => 'Fixture pool ' . $n, 'name_key' => hash('sha256', 'pool' . $n), 'revision' => 1]);
@@ -717,10 +715,39 @@ class MachineFailoverNativeBridgeTest extends TestCase
         });
     }
 
+    private array $jsonDestructions = [];
+
     private function jsonProvider($request)
     {
         $provider = str_contains($request->url(), 'api.digitalocean.com') ? 'digitalocean' : 'vultr';
         $path = substr(parse_url($request->url(), PHP_URL_PATH), 3);
+        if ($request->method() === 'DELETE') {
+            $prefix = $provider === 'digitalocean' ? '/droplets/' : '/instances/';
+            self::assertStringStartsWith($prefix, $path);
+            $id = substr($path, strlen($prefix));
+            self::assertArrayHasKey($id, $this->remote);
+            unset($this->remote[$id]);
+            $this->candidateDeletes++;
+            $this->jsonDestructions[$id] = gmdate('Y-m-d\TH:i:s\Z');
+            if ($this->mode === 'delete_response_lost') throw new \Illuminate\Http\Client\ConnectionException('fixture');
+            return Http::response('', 204);
+        }
+        if ($path === '/logs' || str_starts_with($path, '/actions')) {
+            self::assertSame('GET', $request->method());
+            $rows = [];
+            foreach ($this->jsonDestructions as $id => $at) {
+                if ($provider === 'digitalocean') {
+                    $action = ['id' => 100 + (int) $id, 'resource_id' => (int) $id, 'resource_type' => 'droplet',
+                        'type' => 'destroy', 'status' => 'completed', 'completed_at' => $at];
+                    if ($path === '/actions/' . $action['id']) return Http::response(['action' => $action]);
+                    $rows[] = $action;
+                } elseif ($request['resource_id'] === $id) {
+                    $rows[] = ['resource_id' => $id, 'timestamp' => $at, 'metadata' => ['method' => 'DELETE',
+                        'http_status_code' => 204, 'request_path' => '/v2/instances/' . $id]];
+                }
+            }
+            return Http::response([$provider === 'digitalocean' ? 'actions' : 'logs' => $rows]);
+        }
         if ($path === '/account') return Http::response(['account' => $provider === 'digitalocean'
             ? ['status' => 'active', 'droplet_limit' => 100, 'uuid' => 'fixture-account-' . substr(hash('sha256', $request->header('Authorization')[0]), 0, 16)] : ['balance' => 20]]);
         if ($request->method() === 'POST') {
@@ -753,13 +780,14 @@ class MachineFailoverNativeBridgeTest extends TestCase
             'regions' => [['slug' => 'sgp1', 'name' => 'Singapore', 'available' => true]],
             'sizes' => [['slug' => 's-1vcpu-1gb', 'available' => true, 'regions' => ['sgp1'], 'vcpus' => 1, 'memory' => 1024, 'disk' => 25, 'price_monthly' => 6]],
             'images' => [['slug' => 'debian-12-x64', 'name' => 'Debian', 'public' => true, 'type' => 'base', 'status' => 'available', 'regions' => ['sgp1'], 'min_disk_size' => 4]],
-        ] : ['regions' => [['id' => '40', 'city' => 'Singapore']],
-            'plans' => [['id' => 'vc2-1c-1gb', 'type' => 'vc2', 'locations' => ['40'], 'vcpu_count' => 1, 'ram' => 1024, 'disk' => 25, 'monthly_cost' => 5]],
+        ] : ['regions' => [['id' => 'sgp', 'city' => 'Singapore']],
+            'plans' => [['id' => 'vc2-1c-1gb', 'type' => 'vc2', 'locations' => ['sgp'], 'vcpu_count' => 1, 'ram' => 1024, 'disk' => 25, 'monthly_cost' => 5]],
             'os' => [['id' => 2136, 'name' => 'Debian', 'arch' => 'x64', 'family' => 'debian']]];
         if (isset($catalog[$key])) return Http::response([$key => $catalog[$key], 'meta' => ['total' => count($catalog[$key])]]);
         if (str_ends_with($path, '/availability')) return Http::response(['available_plans' => ['vc2-1c-1gb']]);
         if (preg_match('~^/(?:droplets|instances)/([^/]+)$~', $path, $m)) {
             if ($this->duringInstanceRead && ($response = ($this->duringInstanceRead)()) !== null) return $response;
+            if (!isset($this->remote[$m[1]])) return Http::response([], 404);
             return Http::response([$provider === 'digitalocean' ? 'droplet' : 'instance' => $this->remote[$m[1]]]);
         }
         if (in_array($path, ['/droplets', '/instances'], true)) {
@@ -783,7 +811,8 @@ class MachineFailoverNativeBridgeTest extends TestCase
                 MachineOwnedDns::query()->where('policy_id', $f['policy']->id)->delete();
             }
             $task = $f['source']; $ips = [$f['sourceIp']]; if ($this->dualStack) $ips[] = '2600:3c00::' . ($i + 1);
-            $task->fill(['external_id' => (string) (900 + $i), 'provider_created_at' => gmdate('Y-m-d\TH:i:s\Z', time() - 86400), 'public_ips' => $ips])->save();
+            $sourceId = $f['accounts'][0]->provider === 'vultr' ? sprintf('40000000-0000-4000-8000-%012d', 900 + $i) : (string) (900 + $i);
+            $task->fill(['external_id' => $sourceId, 'provider_created_at' => gmdate('Y-m-d\TH:i:s\Z', time() - 86400), 'public_ips' => $ips])->save();
             $resource = \App\Models\MachineCloudResource::query()->create(['account_id' => $task->account_id, 'provider' => $f['accounts'][0]->provider,
                 'external_id' => $task->external_id, 'provider_created_at' => $task->provider_created_at, 'public_ips' => $ips, 'status' => 'running',
                 'label' => $task->marker, 'region' => $f['policy']->region, 'size' => $f['policy']->size,

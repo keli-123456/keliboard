@@ -26,11 +26,11 @@ final class MachineFailoverDeletedPair
     private const ORIGIN = 'managed_pair_absent_v2';
 
     public function __construct(private MachineFailoverServiceRegistry $registry, private MachineFailoverManagedDns $dns,
-        private LinodeClient $linode, private MachineFailoverNativeBridge $bridge) {}
+        private MachineCloudService $cloud, private MachineFailoverNativeBridge $bridge) {}
 
     public function reconcile(string $execution, string $source, string $candidate, int $admin, bool $apply = false): array
     {
-        if (!Str::isUuid($execution) || $source === $candidate || !ctype_digit($source) || !ctype_digit($candidate))
+        if (!Str::isUuid($execution) || $source === $candidate || !self::possibleId($source) || !self::possibleId($candidate))
             throw new CloudException('invalid_resource');
         $this->registry->actor($admin);
         MachineFailoverOperatorPermit::requireLegacyClosed();
@@ -47,7 +47,7 @@ final class MachineFailoverDeletedPair
         $finish = function () use ($first, $args, $at, $admin, $apply, $authority) {
             $current = $this->context(...$args);
             if ($current['hash'] !== $first['hash']) $this->changed();
-            if ($this->observe($current) !== $authority) $this->changed();
+            if ($this->observe($current, $authority) !== $authority) $this->changed();
             $end = now()->timestamp;
             if ($end - $at < 10 || $end - $at > 60) $this->changed();
             if (!$apply) return ['state' => 'verified', 'absence_reads' => 2];
@@ -83,14 +83,23 @@ final class MachineFailoverDeletedPair
         return $grant;
     }
 
-    private function observe(array $c): array
+    private static function possibleId(string $id): bool
+    {
+        return MachineProvisionProviders::validInstanceId('digitalocean', $id) || MachineProvisionProviders::validInstanceId('vultr', $id);
+    }
+
+    private function observe(array $c, array $prior = []): array
     {
         $pins = [];
         foreach ($c['ids'] as $index => $id) {
-            $pins[] = app(LinodeFailoverCostClient::class)->deletedPairAuthority($c['accounts'][$index], $c['bindings'][$index]);
+            $account = $c['accounts'][$index];
+            $pins[] = $account->provider === 'linode'
+                ? app(LinodeFailoverCostClient::class)->deletedPairAuthority($account, $c['bindings'][$index])
+                : app(MachineCloudDeletionProof::class)->event($account, $index === 0 ? $c['sourceTask'] : $c['task'],
+                    $prior[$index] ?? null);
             $this->requireInstanceMissing($c['accounts'][$index], $id);
         }
-        if ($c['accounts'][0]->id === $c['accounts'][1]->id && $pins[0] !== $pins[1]) $this->changed();
+        if ($c['accounts'][0]->provider === 'linode' && $c['accounts'][0]->id === $c['accounts'][1]->id && $pins[0] !== $pins[1]) $this->changed();
         $review = $this->dns->review($c['grant']->only(['service_id', 'service_revision', 'context_hash']), $c['member']->member_id);
         if (!MachineIntentJson::same($c['binding']->payload['pin'], $review['pin'])
             || ($c['grant']->stop_receipt['baseline_sha256'] ?? null) !== $review['baseline_sha256']) $this->changed();
@@ -102,17 +111,21 @@ final class MachineFailoverDeletedPair
         $receipt = self::absentReceipt($sourceTask, $pin)->closure_receipt;
         $client = app(LinodeFailoverCostClient::class);
         if ($receipt['origin'] === self::LEGACY_ORIGIN) {
-            if (!$client->authority($account)) throw new CloudException('provider_scope_unverified');
+            if ($account->provider !== 'linode' || !$client->authority($account)) throw new CloudException('provider_scope_unverified');
         } else {
             $binding = app(MachineCloudCredentialHealth::class)->deletedPairBinding($account);
-            if (($receipt['authority'][0] ?? null) !== $client->deletedPairAuthority($account, $binding)) $this->changed();
+            $prior = $receipt['authority'][0] ?? null;
+            if ($account->provider === 'linode') {
+                if ($prior !== $client->deletedPairAuthority($account, $binding)) $this->changed();
+            } elseif (!is_array($prior) || !MachineIntentJson::same($prior, app(MachineCloudDeletionProof::class)
+                ->event($account, $sourceTask, $prior))) $this->changed();
         }
         $this->requireInstanceMissing($account, $sourceTask->external_id);
     }
 
     private function requireInstanceMissing(Account $account, string $id): void
     {
-        try { $this->linode->instance($account, $id); }
+        try { $this->cloud->provider($account)->instance($account, $id); }
         catch (CloudRequestFailure $e) {
             if (($e->decision['http_status'] ?? null) === 404 && ($e->decision['kind'] ?? null) === 'resource_missing') return;
             throw $e;
@@ -156,7 +169,12 @@ final class MachineFailoverDeletedPair
         $sourceAccount = $q(Account::class)->findOrFail($sourceTask->account_id);
         $accounts = [$sourceAccount, $account];
         if ($owner->status !== 'active' || $sourceTask->external_id !== $source || $task->external_id !== $candidate
-            || $account->provider !== 'linode' || $sourceAccount->provider !== 'linode' || $sourceAccount->revision !== $sourceTask->account_revision
+            || !MachineProvisionProviders::validInstanceId($account->provider, $candidate)
+            || !MachineProvisionProviders::validInstanceId($sourceAccount->provider, $source)
+            || ($task->payload['plan']['provider'] ?? 'linode') !== $account->provider
+            || $oldResource->provider !== $sourceAccount->provider || $oldResource->external_id !== $source
+            || $oldResource->provider_created_at !== $sourceTask->provider_created_at
+            || $oldResource->account_id !== $sourceAccount->id || $sourceAccount->revision !== $sourceTask->account_revision
             || $task->account_revision !== $account->revision || !MachineFailoverAgentOnly::unbound($task->machine_id)
             || $task->admin_id !== $admin || !$task->dispatched_at || $task->status !== 'awaiting_acceptance'
             || $task->request_key !== hash('sha256', $admin . ':' . $attempt->request_id)
@@ -165,7 +183,7 @@ final class MachineFailoverDeletedPair
             || !$this->bridge->bindingCurrent($attempt, $task) || $next->policy_id !== $owner->policy_id
             || $next->policy_revision !== $owner->policy_revision || $next->active_policy_id !== null || $next->status !== 'ready'
             || $next->installation_id !== $task->installation_id || $resource->installation_id !== $task->installation_id
-            || $resource->external_id !== $candidate || $resource->account_id !== $account->id || $resource->provider !== 'linode'
+            || $resource->external_id !== $candidate || $resource->account_id !== $account->id || $resource->provider !== $account->provider
             || $resource->provider_created_at !== $task->provider_created_at || $resource->machine_id !== $task->machine_id
             || $resource->active_task_id || $resource->armed || $resource->auto_boot
             || $resource->machine_authority !== $task->machine_authority || $oldResource->id === $resource->id) $this->changed();
@@ -173,7 +191,8 @@ final class MachineFailoverDeletedPair
         $health = app(MachineCloudCredentialHealth::class);
         $bindings = array_map(fn ($a) => $health->deletedPairBinding($a, $lock), $accounts);
         $hash = MachineFailoverHandoverEvidence::hash([$ids, $pin, $grant->id, $grant->context_hash, $binding->proof_hash,
-            $rt->generation, $attempt->id, $member->id, $task->id, $next->id, $resource->id, $account->revision, $task->installation_id, $bindings]);
+            $rt->generation, $attempt->id, $member->id, $task->id, $next->id, $resource->id, $account->revision, $task->installation_id,
+            $sourceAccount->id, $sourceAccount->revision, $sourceTask->provider_created_at, $task->provider_created_at, $bindings]);
         return compact('ids', 'hash', 'pin', 'member', 'attempt', 'grant', 'binding', 'task', 'owner', 'sourceTask',
             'oldResource', 'next', 'resource', 'accounts', 'bindings');
     }
