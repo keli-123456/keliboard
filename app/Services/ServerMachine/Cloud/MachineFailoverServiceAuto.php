@@ -15,15 +15,53 @@ use Illuminate\Support\Facades\Schema;
 final class MachineFailoverServiceAuto
 {
     public const TABLE = 'v2_machine_failover_service_auto';
+    public const NEW_INTERVAL = 60;
+    public const LEGACY_INTERVAL = 5;
 
     public function __construct(private MachineFailoverServiceRegistry $registry) {}
 
     public function available(): bool { return Schema::hasTable(self::TABLE); }
 
-    public static function present(?object $row): array
+    public function timingAvailable(): bool { return Schema::hasColumn(self::TABLE, 'last_checked_at'); }
+
+    public static function present(?object $row, bool $timing = false): array
     {
         return ['enabled' => (bool) ($row->enabled ?? false), 'generation' => (int) ($row->generation ?? 0),
-            'blocker' => $row->blocker ?? null];
+            'blocker' => $row->blocker ?? null] + (!$timing ? [] : [
+                'interval_seconds' => (int) ($row->check_interval_seconds ?? self::LEGACY_INTERVAL),
+                'last_checked_at' => isset($row->last_checked_at) ? (int) $row->last_checked_at : null,
+                'next_check_at' => empty($row->enabled) ? null : (int) ($row->scan_due_at ?? $row->next_check_at),
+            ]);
+    }
+
+    public function initialize(int $id, int $revision, int $admin, int $interval = self::NEW_INTERVAL): void
+    {
+        DB::table(self::TABLE)->insert(['service_id' => $id, 'enabled' => false, 'generation' => 0,
+            'service_revision' => $revision, 'admin_id' => $admin, 'changed_at' => now()->timestamp, 'check_interval_seconds' => $interval]);
+    }
+
+    public function interval(int $service, int $revision, int $generation, int $expected, int $seconds, int $admin): array
+    {
+        $this->registry->actor($admin);
+        if (!$this->timingAvailable()) throw new CloudException('migration_required');
+        if ($seconds < self::NEW_INTERVAL || $seconds > 86400) throw new CloudException('invalid_check_interval');
+        return $this->registry->locked(fn () => DB::transaction(function () use ($service, $revision, $generation, $expected, $seconds, $admin) {
+            $this->registry->actor($admin);
+            $current = MachineFailoverService::query()->lockForUpdate()->findOrFail($service);
+            $query = DB::table(self::TABLE)->where('service_id', $service);
+            $row = (clone $query)->lockForUpdate()->first();
+            if ($current->revision !== $revision || (int) ($row->generation ?? 0) !== $generation ||
+                (int) ($row->check_interval_seconds ?? self::LEGACY_INTERVAL) !== $expected) throw new CloudException('config_changed');
+            if (!$row) $this->initialize($service, $revision, $admin, $seconds);
+            else {
+                $update = ['check_interval_seconds' => $seconds];
+                // A claimed ticket owns next_check_at until it finishes or its lease expires.
+                if ($row->enabled && $row->last_checked_at && $row->scan_due_at === null && $row->scan_ticket === null)
+                    $update['next_check_at'] = $row->last_checked_at + $seconds;
+                $query->update($update);
+            }
+            return self::present($query->first(), true);
+        }));
     }
 
     public function configure(int $service, int $revision, int $generation, bool $enabled, int $admin): array
@@ -37,7 +75,8 @@ final class MachineFailoverServiceAuto
             $row = $query->lockForUpdate()->first();
             if ($current->revision !== $revision || (int) ($row->generation ?? 0) !== $generation)
                 throw new CloudException('config_changed');
-            if ((bool) ($row->enabled ?? false) === $enabled) return self::present($row);
+            $timing = $this->timingAvailable();
+            if ((bool) ($row->enabled ?? false) === $enabled) return self::present($row, $timing);
             $hash = $binding = null;
             if ($enabled) {
                 MachineFailoverOperatorPermit::requireEnabled();
@@ -51,8 +90,9 @@ final class MachineFailoverServiceAuto
             }
             DB::table(self::TABLE)->updateOrInsert(['service_id' => $service], ['enabled' => $enabled, 'admin_id' => $admin,
                 'service_revision' => $revision, 'generation' => $generation + 1, 'context_hash' => $hash, 'binding_id' => $binding?->id,
-                'changed_at' => now()->timestamp, 'next_check_at' => 0, 'scan_ticket' => null, 'blocker' => null]);
-            return self::present($query->first());
+                'changed_at' => now()->timestamp, 'next_check_at' => 0, 'scan_ticket' => null, 'blocker' => null]
+                + ($timing ? ['scan_due_at' => null] + ($enabled ? ['last_checked_at' => null] : []) : []));
+            return self::present($query->first(), $timing);
         }));
     }
 
@@ -66,7 +106,8 @@ final class MachineFailoverServiceAuto
             $ticket = bin2hex(random_bytes(16));
             if (!DB::table(self::TABLE)->where('service_id', $row->service_id)->where('generation', $row->generation)
                 ->where('enabled', true)->where('next_check_at', $row->next_check_at)
-                ->update(['next_check_at' => $now + 180, 'scan_ticket' => $ticket])) continue;
+                ->where('next_check_at', '<=', $now)->update(['next_check_at' => $now + 180, 'scan_ticket' => $ticket]
+                    + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => $row->scan_due_at ?? $row->next_check_at] : []))) continue;
             MachineFailoverServiceAutoCheckJob::dispatch((int) $row->service_id, (int) $row->generation, $ticket);
         }
     }
@@ -110,8 +151,11 @@ final class MachineFailoverServiceAuto
         } catch (CloudException $error) {
             $reason = preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
         }
+        $completed = now()->timestamp;
         $scope->where('next_check_at', $row->next_check_at)->whereNull('scan_ticket')
-            ->update(['blocker' => $reason, 'next_check_at' => now()->timestamp + 5]);
+            ->update(['blocker' => $reason] + (property_exists($row, 'check_interval_seconds')
+                ? ['last_checked_at' => $completed, 'scan_due_at' => null, 'next_check_at' => DB::raw($completed . ' + check_interval_seconds')]
+                : ['next_check_at' => $completed + self::LEGACY_INTERVAL]));
     }
 
     public function freshEpisode(MachineFailoverPlan $plan, object $row, int $threshold): bool

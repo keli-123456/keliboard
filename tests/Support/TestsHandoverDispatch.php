@@ -692,6 +692,7 @@ trait TestsHandoverDispatch
         $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
             'evidence' => ['initial_source_verified' => true]])->save();
         (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+        (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
         config(['machine_failover.observe_enabled' => false]);
         $auto = app(MachineFailoverServiceAuto::class);
         $prefs = DB::table(MachineFailoverServiceAuto::TABLE);
@@ -707,7 +708,21 @@ trait TestsHandoverDispatch
         $tick(); self::assertFalse($prefs->exists());
         $this->code('permission_revoked', fn () => $auto->configure($service['id'], $service['revision'], 0, true, 99999));
         Carbon::setTestNow(Carbon::createFromTimestampUTC($base));
-        self::assertTrue($set(0, true)['enabled']);
+        $enabled = $set(0, true);
+        self::assertTrue($enabled['enabled']); self::assertNull($enabled['last_checked_at']);
+        $auto->schedule();
+        $queued = MachineFailoverServiceAuto::present((clone $prefs)->first(), true);
+        self::assertNull($queued['last_checked_at']); self::assertSame(0, $queued['next_check_at']);
+        Bus::dispatched(\App\Jobs\MachineFailoverServiceAutoCheckJob::class)->last()->handle($auto);
+        $checked = MachineFailoverServiceAuto::present((clone $prefs)->first(), true);
+        self::assertSame($base, $checked['last_checked_at']); self::assertSame($base + 5, $checked['next_check_at']);
+        $changed = $auto->interval($service['id'], $service['revision'], 1, 5, 120, $this->admin->id);
+        self::assertSame($base + 120, $changed['next_check_at']);
+        Carbon::setTestNow(Carbon::createFromTimestampUTC($base + 5));
+        $auto->schedule();
+        Bus::assertDispatchedTimes(\App\Jobs\MachineFailoverServiceAutoCheckJob::class, 1);
+        Bus::dispatched(\App\Jobs\MachineFailoverServiceAutoCheckJob::class)->last()->handle($auto);
+        self::assertSame($base, (clone $prefs)->value('last_checked_at'));
         $this->code('config_changed', fn () => $set(0, false));
         $sample = function (int $offset, bool $healthy) use ($base, $source, $tick) {
             $at = $base + $offset;
@@ -716,6 +731,17 @@ trait TestsHandoverDispatch
             $tick();
         };
         $sample(6, true); $sample(12, false);
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $serviceModel = \App\Models\MachineFailoverService::findOrFail($service['id']);
+        self::assertArrayNotHasKey('check_evidence', $registry->present($serviceModel)['members'][0]);
+        $detail = $registry->present($serviceModel, true);
+        self::assertSame($base + 132, (clone $prefs)->value('next_check_at'));
+        self::assertSame($base + 12, $detail['members'][0]['check_evidence']['probe_at']);
+        self::assertSame(1, $detail['members'][0]['check_evidence']['failures']);
+        Carbon::setTestNow(Carbon::createFromTimestampUTC($base + 86400));
+        $stale = $registry->present($serviceModel, true)['members'][0]['check_evidence'];
+        self::assertSame($base + 12, $stale['probe_at']); self::assertNull($stale['failures']);
+        Carbon::setTestNow(Carbon::createFromTimestampUTC($base + 12));
         self::assertSame(0, Execution::query()->count());
         $this->operatorConsumer(false);
         self::assertFalse($set(1, false)['enabled']);

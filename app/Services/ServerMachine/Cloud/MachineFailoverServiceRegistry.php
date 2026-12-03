@@ -4,6 +4,7 @@ namespace App\Services\ServerMachine\Cloud;
 use App\Models\MachineCloudAccount;
 use App\Models\MachineDnsCredential;
 use App\Models\MachineFailoverMember as Member;
+use App\Models\MachineFailoverObservation;
 use App\Models\MachineFailoverPolicy as Policy;
 use App\Models\MachineFailoverRun as Run;
 use App\Models\MachineFailoverService as Service;
@@ -28,7 +29,7 @@ class MachineFailoverServiceRegistry
         if (!$row || !$row->is_admin || $row->banned) throw new CloudException('permission_revoked');
     }
     public function locked(callable $work): mixed { return Cache::lock('machine-failover:write', 120)->block(2, $work); }
-    public function overview(): array
+    public function overview(?int $monitorService = null): array
     {
         $result = ['available' => $this->available(), 'simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'services' => [], 'policies' => [], 'scenarios' => MachineFailoverSimulationDriver::SCENARIOS, 'service_first_available' => true];
@@ -45,32 +46,48 @@ class MachineFailoverServiceRegistry
         $services = Service::query()->orderBy('id')->limit(50)->get();
         $activity = app(MachineFailoverServiceActivity::class)->overview($services->modelKeys());
         $result['service_auto_available'] = app(MachineFailoverServiceAuto::class)->available();
+        $timing = $result['service_auto_available'] && app(MachineFailoverServiceAuto::class)->timingAvailable();
         $auto = $result['service_auto_available'] ? DB::table(MachineFailoverServiceAuto::TABLE)
             ->whereIn('service_id', $services->modelKeys())->get()->keyBy('service_id') : collect();
-        $result['services'] = $services->map(fn ($service) => $this->present($service) + ['activity' => $activity[$service->id] ?? null,
-            'automatic' => MachineFailoverServiceAuto::present($auto->get($service->id))])->all();
+        $result['services'] = $services->map(fn ($service) => $this->present($service, $timing && $service->id === $monitorService) + ['activity' => $activity[$service->id] ?? null,
+            'automatic' => MachineFailoverServiceAuto::present($auto->get($service->id), $timing)])->all();
+        $result['server_time'] = now()->timestamp;
         return $result;
     }
-    public function present(Service $service): array
+    public function present(Service $service, bool $monitor = false): array
     {
         $members = Member::query()->where('service_id', $service->id)->orderBy('priority')->orderBy('id')->get();
         $policies = Policy::query()->whereIn('id', $members->pluck('policy_id'))->get()->keyBy('id');
         $managed = $policies->filter(fn ($policy) => MachineFailoverSourceAdmission::managed($policy));
-        $registered = $managed->isNotEmpty() && Schema::hasTable('v2_machine_owned_instance')
-            ? MachineOwnedInstance::query()->whereIn('active_policy_id', $managed->keys())->where('status', 'active')
-                ->get(['active_policy_id', 'policy_revision'])->groupBy('active_policy_id') : collect();
+        $lookup = $monitor ? $policies : $managed;
+        $registered = $lookup->isNotEmpty() && Schema::hasTable('v2_machine_owned_instance')
+            ? MachineOwnedInstance::query()->whereIn('active_policy_id', $lookup->keys())->where('status', 'active')
+                ->get(['active_policy_id', 'policy_revision', 'installation_id'])->groupBy('active_policy_id') : collect();
         $run = Run::query()->where('service_id', $service->id)->latest('created_at')->latest('id')->first();
         return $service->toArray() + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => Schema::hasTable('v2_machine_failover_dns_set') ? \App\Models\MachineFailoverDnsSet::query()->where('service_id', $service->id)->count() : 0,
-            'members' => $members->map(function ($member) use ($policies, $managed, $registered) {
+            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor) {
                 $policy = $policies->get($member->policy_id);
                 $current = $policy?->revision === $member->policy_revision;
                 $sources = $registered->get($member->policy_id, collect());
                 $monitoring = $policy && MachineFailoverExistingSource::isDraft($policy) ? 'pending' : null;
                 if ($managed->has($member->policy_id)) $monitoring = $current && $sources->count() === 1
                     && $sources->first()->policy_revision === $member->policy_revision ? 'registered' : 'unverified';
+                $info = null;
+                if ($monitor && $current && $member->enabled) {
+                    $summary = $this->withSourceEvidence(fn () => app(MachineFailoverObserver::class)->summary($policy, now()->timestamp));
+                    $probeAt = $summary['probe']['checked_at'] ?? null;
+                    // History can describe the last probe, but cannot supply a current failure count.
+                    if ($probeAt === null && $summary['available'] && $sources->count() === 1 && $sources->first()->policy_revision === $policy->revision) {
+                        $probeAt = MachineFailoverObservation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)
+                            ->where('installation_id', $sources->first()->installation_id)->whereIn('state', ['healthy', 'failed'])
+                            ->where('checked_at', '<=', now()->timestamp)->max('checked_at');
+                    }
+                    $info = ['probe_at' => $probeAt === null ? null : (int) $probeAt, 'valid_until' => $summary['probe']['valid_until'] ?? null,
+                        'failures' => $summary['evidence_current'] ? $summary['observed_failures'] : null, 'threshold' => $policy->failure_threshold];
+                }
                 return $member->toArray() + ['policy_name' => $policy?->name, 'policy_current' => $current,
-                    'source_monitoring' => $monitoring];
+                    'source_monitoring' => $monitoring] + ($monitor ? ['check_evidence' => $info] : []);
             })->all(),
             'latest_run' => $run?->only(['id', 'status', 'reason', 'service_revision', 'created_at', 'finished_at'])];
     }
@@ -127,6 +144,8 @@ class MachineFailoverServiceRegistry
                 'monthly_cap_usd' => array_key_exists('monthly_cap_usd', $input) ? (float) $cap : ($service->monthly_cap_usd ?? 0),
                 'revision' => $service->exists ? $service->revision + 1 : 1, 'updated_by' => $admin])->save();
             $newlyEnabled = [];
+            $auto = app(MachineFailoverServiceAuto::class);
+            if ($service->wasRecentlyCreated && $auto->timingAvailable()) $auto->initialize($service->id, $service->revision, $admin);
             foreach ($values as $row) {
                 $member = Member::query()->updateOrCreate(['service_id' => $service->id, 'policy_id' => $row['policy_id']], $row);
                 if ($monitor && $member->enabled && !$previous->get($member->policy_id)?->enabled) $newlyEnabled[] = $member->id;

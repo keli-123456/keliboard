@@ -16,6 +16,7 @@ use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\MachineFailoverAttention;
 use App\Services\ServerMachine\Cloud\MachineFailoverPolicyService;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
+use App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto;
 use App\Services\ServerMachine\Cloud\MachineFailoverSimulation;
 use App\Services\ServerMachine\Cloud\MachineFailoverSimulationDriver;
 use App\Services\ServerMachine\Cloud\MachineFailoverStateMachine;
@@ -75,6 +76,37 @@ class MachineFailoverServicesTest extends TestCase
             'members' => array_map(fn ($row) => ['policy_id' => $row['id'], 'policy_revision' => $row['revision'], 'name' => $row['name'],
                 'priority' => $row['id'], 'enabled' => true], $this->policies)];
     }
+    public function test_check_timing_preserves_old_services_and_switches_and_defaults_only_new_services_to_sixty(): void
+    {
+        (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+        $auto = app(MachineFailoverServiceAuto::class);
+        $q = DB::table($auto::TABLE)->where('service_id', $this->service['id']);
+        $other = $this->registry->save(['name' => 'Legacy off'], $this->admin->id);
+        $q->insert(['service_id' => $this->service['id'], 'enabled' => true, 'admin_id' => $this->admin->id,
+            'service_revision' => 1, 'generation' => 4, 'context_hash' => str_repeat('c', 64), 'changed_at' => 123, 'next_check_at' => 456]);
+        $before = (array) (clone $q)->first();
+        (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
+        self::assertSame($before, array_intersect_key((array) (clone $q)->first(), $before));
+        $new = $this->registry->save(['name' => 'New service'], $this->admin->id);
+        $rows = collect($this->registry->overview()['services'])->keyBy('id');
+        self::assertSame(5, $rows[$this->service['id']]['automatic']['interval_seconds']);
+        self::assertSame(5, $rows[$other['id']]['automatic']['interval_seconds']);
+        self::assertSame(60, $rows[$new['id']]['automatic']['interval_seconds']);
+        self::assertFalse($rows[$new['id']]['automatic']['enabled']);
+        $set = fn ($expected, $seconds) => $auto->interval($this->service['id'], 1, 4, $expected, $seconds, $this->admin->id);
+        $this->code('invalid_check_interval', fn () => $set(5, 59));
+        $this->code('invalid_check_interval', fn () => $set(5, 86401));
+        $this->code('config_changed', fn () => $set(60, 90));
+        $q->update(['last_checked_at' => 100, 'next_check_at' => 105]);
+        self::assertSame(220, $set(5, 120)['next_check_at']);
+        $q->update(['scan_due_at' => 220, 'scan_ticket' => str_repeat('a',32), 'next_check_at' => 400]);
+        self::assertSame(220, $set(120, 90)['next_check_at']);
+        $row = $q->first();
+        self::assertSame([400, 4, 123, $before['context_hash'], $before['enabled'], str_repeat('a',32)],
+            [$row->next_check_at, $row->generation, $row->changed_at, $row->context_hash, $row->enabled, $row->scan_ticket]);
+        $this->untouched();
+    }
+
     public function test_service_money_is_optional_and_old_values_are_not_erased_on_edit(): void
     {
         $this->registry->drop($this->service['id'], 1, $this->admin->id);

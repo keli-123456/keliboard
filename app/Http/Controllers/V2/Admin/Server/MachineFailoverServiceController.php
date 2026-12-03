@@ -26,7 +26,11 @@ class MachineFailoverServiceController extends Controller
     }
     public function fetch(Request $request, MachineFailoverServiceRegistry $service)
     {
-        return $this->run($request, function ($admin) use ($service) { $service->actor($admin); return $service->overview(); });
+        return $this->run($request, function ($admin) use ($service, $request) {
+            $service->actor($admin);
+            $input = $request->validate(['monitor_service_id' => 'sometimes|required|integer|min:1']);
+            return $service->overview(isset($input['monitor_service_id']) ? (int) $input['monitor_service_id'] : null);
+        });
     }
     public function save(Request $request, MachineFailoverServiceRegistry $service)
     {

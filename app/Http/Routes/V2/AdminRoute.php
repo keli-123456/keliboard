@@ -185,6 +185,7 @@ class AdminRoute
                 $router->get('/cloud/failover/services/native/operator', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverOperatorController::class, 'preview'])->middleware('throttle:10,1,failover-operator-preview');
                 $router->post('/cloud/failover/services/native/operator', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverOperatorController::class, 'start'])->middleware('throttle:6,1,failover-operator-start');
                 $router->post('/cloud/failover/services/automatic', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverOperatorController::class, 'automatic'])->middleware('throttle:20,1,failover-service-auto');
+                $router->post('/cloud/failover/services/automatic/interval', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverOperatorController::class, 'interval'])->middleware('throttle:20,1,failover-service-auto');
                 $router->get('/cloud/failover/services/native/operator/receipt', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverOperatorController::class, 'receipt'])->middleware('throttle:30,1,failover-operator-receipt');
                 $router->post('/cloud/failover/services/native/operator/enroll', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverOperatorController::class, 'enroll'])->middleware('throttle:6,1,failover-operator-enroll');
                 $router->get('/cloud/failover/services/native/run', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverBudgetController::class, 'report']);

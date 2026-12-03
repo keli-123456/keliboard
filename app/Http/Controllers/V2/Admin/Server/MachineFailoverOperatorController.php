@@ -32,6 +32,14 @@ final class MachineFailoverOperatorController extends Controller
                 (int) $input['generation'], (bool) $input['enabled'], $admin));
     }
 
+    public function interval(Request $request, \App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto $auto)
+    {
+        return $this->run($request, ['service_id' => 'required|integer|min:1', 'service_revision' => 'required|integer|min:1',
+            'generation' => 'required|integer|min:0', 'expected_interval' => 'required|integer|min:1', 'seconds' => 'required|integer|between:60,86400'],
+            fn ($input, $admin) => $auto->interval((int) $input['service_id'], (int) $input['service_revision'],
+                (int) $input['generation'], (int) $input['expected_interval'], (int) $input['seconds'], $admin));
+    }
+
     public function receipt(Request $request, MachineFailoverOperator $operator)
     {
         return $this->run($request, ['service_id' => 'required|integer|min:1', 'request_id' => 'required|regex:/^[a-f0-9]{32}$/D'],
