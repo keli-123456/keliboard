@@ -97,7 +97,7 @@ final class MachineFailoverOperator
     private function inspect(int $service, int $revision, int $admin, ?int $plannedMember = null): array
     {
         $this->registry->actor($admin);
-        $report = $plannedMember === null ? $this->shadow->report($service, $revision, $admin) : null;
+        $report = $plannedMember === null ? $this->shadow->report($service, $revision, $admin, manualPreview: true) : null;
         $snapshot = $this->registry->snapshot($service, $revision);
         $view = ['service_id' => $service, 'service_revision' => $revision, 'valid_until' => $report['valid_until'] ?? now()->getTimestamp() + 30,
             'members' => [], 'blocker' => null] + ($plannedMember !== null ? ['planned_member_id' => $plannedMember] : []);

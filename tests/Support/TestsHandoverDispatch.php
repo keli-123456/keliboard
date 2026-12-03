@@ -514,6 +514,81 @@ trait TestsHandoverDispatch
         return [[false, false], [true, false], [false, true], [false, false, true], [false, false, true, true]];
     }
 
+    public static function manualMemberQuotaCases(): array
+    {
+        return ['selected member' => [true], 'fault-qualified member' => [false]];
+    }
+
+    #[DataProvider('manualMemberQuotaCases')]
+    public function test_manual_replacement_at_member_daily_limit_keeps_history_and_dispatches_once(bool $planned): void
+    {
+        $fixture = $this->fixtures[0];
+        $policy = $fixture['policy'];
+        $policy->fill(['daily_limit' => 1])->save();
+        $history = $fixture['source'];
+        $history->fill(['created_at' => time() - 3600])->save();
+        if ($planned) {
+            [$service, , $operator, $member] = $this->plannedOperator();
+            $this->issueHandover($service['id'], $service['revision'], operator: true);
+        } else {
+            $service = $this->operatorService();
+            $member = null;
+            $operator = app(MachineFailoverOperator::class);
+        }
+        $original = $history->fresh()->getRawOriginal();
+        $admin = $this->admin->id;
+        $credentials = app(\App\Services\ServerMachine\Cloud\MachineFailoverCredentials::class);
+        $this->code('credential_group_daily_budget', fn () => $credentials->selection($policy));
+        $view = $operator->preview($service['id'], $service['revision'], $admin, $member);
+        self::assertNull($view['blocker'], json_encode($view));
+        self::assertCount(0, $this->posts);
+        $ordinary = app(\App\Services\ServerMachine\Cloud\MachineFailoverShadow::class)
+            ->report($service['id'], $service['revision'], $admin);
+        self::assertContains('credential_group_daily_budget', $ordinary['members'][0]['blockers']);
+        $accepted = $operator->start($service['id'], $view['confirmation'], $admin);
+        self::assertSame($accepted, $operator->start($service['id'], $view['confirmation'], $admin));
+        $job = Bus::dispatched(MachineFailoverOperatorRunJob::class)->sole();
+        $job->handle($this->runner());
+        $job->handle($this->runner());
+        self::assertCount(1, $this->posts);
+        self::assertSame(1, Attempt::query()->count());
+        self::assertSame(2, Task::query()->creationAttempts()->count());
+        self::assertSame($original, $history->fresh()->getRawOriginal());
+        self::assertSame(1, $policy->fresh()->daily_limit);
+        $this->code('credential_group_daily_budget', fn () => $credentials->selection($policy));
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public static function accountGuardsForManualReplacement(): array
+    {
+        return ['account daily limit' => [1, 3600], 'cooldown' => [0, 30]];
+    }
+
+    #[DataProvider('accountGuardsForManualReplacement')]
+    public function test_manual_member_quota_exemption_does_not_bypass_account_limits(int $accountLimit, int $age): void
+    {
+        $fixture = $this->fixtures[0];
+        $fixture['policy']->fill(['daily_limit' => 1])->save();
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->issueHandover($service['id'], $service['revision'], operator: true);
+        $source = $fixture['source']->fresh();
+        $source->fill(['created_at' => time() - $age])->save();
+        foreach ($fixture['accounts'] as $account) {
+            if ($account->id === $source->account_id) continue;
+            $id = (string) \Illuminate\Support\Str::uuid();
+            $source->replicate()->fill(['id' => $id, 'request_key' => hash('sha256', $id), 'marker' => 'history-' . $id,
+                'installation_id' => str_replace('-', '', $id), 'account_id' => $account->id,
+                'status' => 'failed', 'external_id' => null, 'created_at' => time() - $age])->save();
+        }
+        config(['machine_provision.daily_limit_per_account' => $accountLimit]);
+        $view = $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
+        self::assertSame('credential_group_exhausted', $view['blocker'], json_encode($view));
+        self::assertNull($view['confirmation']);
+        self::assertSame(0, Execution::query()->count());
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
     #[DataProvider('plannedDnsCases')]
     public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns, bool $manage = false, bool $manual = false): void
     {
@@ -664,6 +739,8 @@ trait TestsHandoverDispatch
     #[DataProvider('managedEnrollmentCases')]
     public function test_managed_planned_operator_holds_unknown_create_and_blocks_new_work(bool $manual): void
     {
+        $this->fixtures[0]['policy']->fill(['daily_limit' => 1])->save();
+        $this->fixtures[0]['source']->fill(['created_at' => time() - 3600])->save();
         [$service, , $operator, $member] = $this->plannedOperator();
         $this->handoverSchema();
         if ($manual) $this->enrollManualRecord($service, $operator, $member);
@@ -680,6 +757,7 @@ trait TestsHandoverDispatch
         $this->runner()->stop($run['execution_id'], $view['revision'], str_repeat('8', 32), $this->admin->id);
         self::assertSame(1, Grant::query()->sole()->writer_slot);
         self::assertNull($preview()['confirmation']);
+        self::assertCount(1, $this->posts);
         self::assertSame(0, $this->dnsWrites);
         self::assertSame(0, $this->candidateDeletes);
         $grant = Grant::query()->sole();

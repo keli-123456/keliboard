@@ -38,12 +38,12 @@ class MachineFailoverCredentials
         return $this->grouped($policy) ? $this->pool($policy->credential_group_id, $policy->provider)['accounts']->pluck('id')->all() : [$policy->account_id];
     }
 
-    public function selection(Policy $policy): array
+    public function selection(Policy $policy, bool $manualPreview = false): array
     {
         if (!$this->grouped($policy)) return ['account_id' => $policy->account_id];
         if (!Schema::hasTable('v2_machine_provision_task') || !Schema::hasTable('v2_machine_cloud_task')) throw new CloudException('budget_history_unavailable');
         $limits = app(MachineProvisionLimits::class);
-        if ($limits->policyReached($policy)) throw new CloudException('credential_group_daily_budget');
+        if ($limits->memberDailyLimitBlocksReplacement($policy, manualPreview: $manualPreview)) throw new CloudException('credential_group_daily_budget');
         $pool = $this->pool($policy->credential_group_id, $policy->provider);
         $candidates = [];
         $health = app(MachineCloudCredentialHealth::class);
@@ -68,9 +68,9 @@ class MachineFailoverCredentials
             'provider' => $policy->provider, 'fingerprint' => $pool['fingerprint'], 'account_revision' => $chosen->revision]];
     }
 
-    public function context(Policy $policy, ?Task $task = null): array
+    public function context(Policy $policy, ?Task $task = null, bool $manualPreview = false): array
     {
-        if ($task === null) return $this->selection($policy);
+        if ($task === null) return $this->selection($policy, $manualPreview);
         if (!$this->owns($policy, $task)) throw new CloudException('ownership_mismatch');
         $plan = $task->payload['plan'];
         if (!$this->grouped($policy)) return ['account_id' => $policy->account_id];

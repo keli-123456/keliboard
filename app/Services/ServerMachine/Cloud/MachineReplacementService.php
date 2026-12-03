@@ -71,13 +71,14 @@ class MachineReplacementService
         if ($policy->revision !== $member['policy_revision']) throw new CloudException('config_changed');
         $mode = MachineFailoverWorkflow::configured();
         $workflow = MachineFailoverAgentOnly::eligible($policy, $snapshot, $mode) ? $mode : MachineFailoverWorkflow::PROTOCOL;
-        return $this->policyBlockers($policy, $snapshot, $workflow, readOnly: true);
+        return $this->policyBlockers($policy, $snapshot, $workflow, manualPreview: true);
     }
 
     private function policyBlockers(Policy $policy, ?array $dnsScope, ?string $workflow,
-        ?Task $task = null, ?Attempt $attempt = null, bool $readOnly = false): array
+        ?Task $task = null, ?Attempt $attempt = null, bool $manualPreview = false): array
     {
-        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, $task, $attempt, $readOnly);
+        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, $task, $attempt,
+            readOnlyCatalog: $manualPreview, manualPreview: $manualPreview);
         $checks = app(MachineNativeDnsAdmission::class)->policyChecks($policy, $checks, $dnsScope, $workflow);
         $blocked = array_filter($checks, fn ($check) => $check['status'] !== 'passed'
             && !in_array($check['code'], ['execution_disabled', 'provider_not_checked',
@@ -129,7 +130,7 @@ class MachineReplacementService
         if (Replacement::query()->where('episode_key', $episode)->when($current, fn ($query) => $query->where('task_id', '!=', $current->id))->exists()) {
             throw new CloudException('replacement_episode_used');
         }
-        if (app(MachineProvisionLimits::class)->policyReached($policy, $current?->id))
+        if (app(MachineProvisionLimits::class)->memberDailyLimitBlocksReplacement($policy, $current?->id))
             throw new CloudException($policy->credential_group_id ? 'credential_group_daily_budget' : 'daily_budget');
         $accountId = $input['account_id'];
         $quotaIds = app(MachineCloudCredentialHealth::class)->sameAccountIds(\App\Models\MachineCloudAccount::query()->findOrFail($accountId));

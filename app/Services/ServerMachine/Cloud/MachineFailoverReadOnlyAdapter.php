@@ -15,7 +15,7 @@ class MachineFailoverReadOnlyAdapter
 
     public function execute(): never { throw new CloudException('shadow_execution_disabled'); }
 
-    public function read(Policy $policy, int $now, ?array $dnsScope = null): array
+    public function read(Policy $policy, int $now, ?array $dnsScope = null, bool $manualPreview = false): array
     {
         $current = $this->observer->summary($policy, $now); $probe = $current['probe'] ?? [];
         $signal = $probe['state'] ?? 'unknown';
@@ -46,7 +46,8 @@ class MachineFailoverReadOnlyAdapter
         if (!$author || !$author->is_admin || $author->banned) $blockers[] = 'permission_revoked';
         $dns = \App\Models\MachineDnsCredential::query()->find($policy->dns_credential_id, ['id', 'provider']);
         if ($dns && $dns->provider !== 'cloudflare' && empty($dnsScope['dns_sets'])) $blockers[] = 'dns_provider_unsupported';
-        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy);
+        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy,
+            readOnlyCatalog: $manualPreview, manualPreview: $manualPreview);
         try { $checks = app(MachineNativeDnsAdmission::class)->policyChecks($policy, $checks, $dnsScope); }
         catch (CloudException $error) { $blockers[] = $error->getMessage(); }
         foreach ($checks as $check) {
@@ -66,7 +67,7 @@ class MachineFailoverReadOnlyAdapter
 
         $account = null; $ids = []; $attempts = null; $cooldown = null; $health = null; $slots = 0;
         try {
-            $choice = $this->credentials->selection($policy); $account = Account::query()->find($choice['account_id']);
+            $choice = $this->credentials->selection($policy, $manualPreview); $account = Account::query()->find($choice['account_id']);
             if (!$account || $account->provider !== $this->credentials->provider($policy)
                 || (!$this->credentials->grouped($policy) && $account->revision !== $policy->account_revision)) throw new CloudException('account_changed');
             $health = $this->health->status($account, $policy->only(['region', 'size', 'image']));
@@ -74,7 +75,7 @@ class MachineFailoverReadOnlyAdapter
             $ids = $this->health->sameAccountIds($account); $history = Task::query()->creationAttempts()->whereIn('account_id', $ids);
             $attempts = (clone $history)->where('created_at', '>=', $now - 86400)->count();
             $limits = app(MachineProvisionLimits::class);
-            if ($limits->policyReached($policy)) $blockers[] = 'daily_budget';
+            if ($limits->memberDailyLimitBlocksReplacement($policy, manualPreview: $manualPreview)) $blockers[] = 'daily_budget';
             try {
                 $capacity = $limits->assertAvailable($account);
                 $slots = min($capacity['max_parallel'] - $capacity['active'],

@@ -57,6 +57,13 @@ class MachineProvisionLimits
             ->where('created_at', '>=', time() - 86400)->count(), (int) $policy->daily_limit);
     }
 
+    public function memberDailyLimitBlocksReplacement(Policy $policy, ?string $except = null, bool $manualPreview = false): bool
+    {
+        // A preview cannot authorize dispatch. Start and worker paths must recover their policy-scoped permit.
+        return !$manualPreview && MachineFailoverOperatorPermit::current()?->allowsPolicy($policy->id) !== true
+            && $this->policyReached($policy, $except);
+    }
+
     public function usage(Account $account, ?string $exceptTask = null, ?string $exceptAttempt = null): array
     {
         $ids = app(MachineCloudCredentialHealth::class)->sameAccountIds($account);
