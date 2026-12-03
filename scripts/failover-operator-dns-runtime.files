@@ -1,0 +1,5 @@
+app/Console/Commands/WorkMachineFailoverOperator.php
+app/Services/ServerMachine/Cloud/MachineFailoverOperator.php
+app/Services/ServerMachine/Cloud/MachineFailoverOperatorPermit.php
+app/Services/ServerMachine/Cloud/MachineUsdo1HandoverScope.php
+app/Services/ServerMachine/Cloud/MachineUsdo1SingleAExecution.php

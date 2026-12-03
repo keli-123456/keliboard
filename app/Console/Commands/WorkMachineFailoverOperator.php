@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
+use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorFailureJournal;
 use App\Services\ServerMachine\Cloud\MachineFailoverQueue as Queue;
 use App\Services\ServerMachine\Cloud\ProvisionBootstrap;
@@ -27,11 +28,21 @@ use Throwable;
 
 class WorkMachineFailoverOperator extends Command
 {
-    protected $signature = 'machines:work-operator-failover';
+    protected $signature = 'machines:work-operator-failover {--check-dns-runtime : Check DNS handover dependencies and exit without starting a worker}';
     protected $description = 'Run the standalone manual failover queue worker';
 
     public function handle(): int
     {
+        try {
+            MachineFailoverOperatorPermit::requireDnsRuntime();
+        } catch (CloudException $error) {
+            $this->error($error->getMessage());
+            return self::FAILURE;
+        }
+        if ($this->option('check-dns-runtime')) {
+            $this->info('operator_dns_runtime_ready');
+            return self::SUCCESS;
+        }
         MachineFailoverOperatorPermit::requireEnabled();
         try {
             foreach (['pcntl_async_signals', 'pcntl_alarm', 'pcntl_signal', 'posix_kill'] as $function)

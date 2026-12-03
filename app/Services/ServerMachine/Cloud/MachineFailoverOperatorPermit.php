@@ -55,6 +55,19 @@ final class MachineFailoverOperatorPermit
         foreach (self::LEGACY_SWITCHES as $key) if (config($key) !== false) throw new CloudException('operator_scope_changed');
     }
 
+    // Code readiness only: do not acquire a permit, inspect a grant or call a provider.
+    public static function requireDnsRuntime(): void
+    {
+        try {
+            $guard = app(MachineUsdo1SingleAExecution::class);
+            if ($guard instanceof MachineUsdo1SingleAExecution && is_callable([$guard, 'guard'])
+                && is_callable([MachineUsdo1HandoverScope::class, 'validate'])) return;
+        } catch (\Throwable) {
+            // Container and autoloader errors may include full deployment paths.
+        }
+        throw new CloudException('operator_dns_runtime_incomplete');
+    }
+
     public static function requireConsumer(): void
     {
         try { $ready = Cache::get(MachineFailoverQueue::OPERATOR_HEARTBEAT); }

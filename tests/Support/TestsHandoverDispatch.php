@@ -865,6 +865,29 @@ trait TestsHandoverDispatch
         self::assertSame(0, $this->dnsWrites);
     }
 
+    public function test_incomplete_dns_runtime_blocks_preview_and_an_existing_confirmation_before_dispatch(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $this->enrollManualRecord($service, $operator, $member);
+        $admin = $this->admin->id;
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $admin, $member);
+        $token = $preview()['confirmation'];
+        self::assertIsString($token);
+        app()->bind(\App\Services\ServerMachine\Cloud\MachineUsdo1SingleAExecution::class,
+            static fn () => throw new \RuntimeException('private-deployment-details'));
+        $view = $preview();
+        self::assertSame('operator_dns_runtime_incomplete', $view['blocker']);
+        self::assertNull($view['confirmation']);
+        self::assertStringNotContainsString('private-deployment-details', json_encode($view));
+        $this->code('operator_dns_runtime_incomplete', fn () => $operator->start($service['id'], $token, $admin));
+        self::assertSame(0, Grant::query()->count());
+        self::assertSame(0, Execution::query()->count());
+        Bus::assertNotDispatched(MachineFailoverOperatorRunJob::class);
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
     public function test_managed_operator_releases_provably_unused_reservation_after_bootstrap_failure(): void
     {
         [$service, $source, $operator, $member] = $this->plannedOperator();

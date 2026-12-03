@@ -125,6 +125,7 @@ final class MachineFailoverOperator
 
         try {
             MachineFailoverOperatorPermit::requireEnabled();
+            if (!empty($snapshot['dns_sets'])) MachineFailoverOperatorPermit::requireDnsRuntime();
             if (!$this->runner->available() || !$this->native->available() || !Schema::hasTable(Grant::TABLE))
                 throw new CloudException('runtime_migration_required');
             if (Execution::query()->useWritePdo()->where('service_id', $service)->where('status', 'running')->exists())
