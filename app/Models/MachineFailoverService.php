@@ -9,5 +9,5 @@ class MachineFailoverService extends Model
     protected $dateFormat = 'U';
     protected $hidden = ['updated_by'];
     protected $casts = ['revision' => 'integer', 'max_parallel' => 'integer', 'attempt_limit' => 'integer', 'monthly_cap_usd' => 'float',
-        'created_at' => 'timestamp', 'updated_at' => 'timestamp'];
+        'created_at' => 'timestamp', 'updated_at' => 'timestamp', 'pending_members' => 'array'];
 }

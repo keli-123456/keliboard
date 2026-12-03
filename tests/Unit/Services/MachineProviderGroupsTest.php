@@ -175,12 +175,51 @@ class MachineProviderGroupsTest extends TestCase
         $this->assertSame(2, $saved->fresh()->revision);
         $overview = $policies->overview();
         $this->assertSame(['linode' => $overview['options'],
-            'digitalocean' => ['regions' => ['sgp1'], 'sizes' => ['s-1vcpu-1gb'], 'images' => ['debian-12-x64']],
+            'digitalocean' => ['regions' => ['sgp1'], 'sizes' => ['s-1vcpu-1gb'], 'images' => ['debian-12-x64', 'debian-13-x64']],
             'vultr' => ['regions' => ['sgp'], 'sizes' => ['vc2-1c-1gb'], 'images' => ['2136']]], $overview['replacement_templates']);
         $this->assertFalse($result['execution_enabled']); $this->assertFalse($result['dns_cutover']);
         $this->assertSame(0, Task::query()->count());
         Http::assertNotSent(fn ($request) => $request->method() !== 'GET'); Bus::assertNothingDispatched();
     }
+    public function test_shared_machine_can_keep_an_independent_pending_template_without_execution_rights(): void
+    {
+        foreach (['2026_11_07_140000_create_machine_failover_services', '2026_12_03_230000_scope_failover_members_to_independent_policies',
+            '2026_12_03_230001_add_failover_pending_member_templates'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $resource = $this->enrolledSource();
+        $source = array_replace($this->input($this->catalog()), ['name' => 'A', 'isolation_confirmed' => false]);
+        $service = $registry->save(['name' => 'shared'], $this->admin->id);
+        $a = $registry->addSourceMember(['service_id' => $service['id'], 'expected_revision' => 1, 'policy' => $source], $this->admin->id, true);
+        $a = $registry->overview()['services'][0];
+        $request = ['service_id' => $service['id'], 'expected_revision' => $a['revision'], 'mode' => 'template',
+            'policy' => array_replace($this->input($this->catalog('digitalocean')), ['isolation_confirmed' => false, 'name' => 'B'])];
+        $before = $resource->fresh()->getRawOriginal(); $requests = count(Http::recorded());
+        $saved = $registry->addSourceMember($request, $this->admin->id, true);
+        [$b] = $saved['pending_members'];
+        self::assertSame($request['policy']['size'], $b['policy']['size']);
+        self::assertArrayNotHasKey('catalog_fingerprint', $b['policy']);
+        self::assertSame($a['revision'], $saved['revision']);
+        self::assertSame($a['members'], $saved['members']);
+        self::assertSame([$b], $registry->addSourceMember($request, $this->admin->id, true)['pending_members']);
+        $edit = $request + ['pending_id' => $b['id'], 'pending_revision' => 1];
+        $forged = $edit; $forged['policy']['id'] = $a['members'][0]['policy_id'];
+        $this->code('invalid_policy', fn () => $registry->addSourceMember($forged, $this->admin->id, true));
+        $invalid = $request; $invalid['policy']['image'] = 'unknown';
+        $this->code('template_unsupported', fn () => $registry->addSourceMember($invalid, $this->admin->id, true));
+        $other = $registry->save(['name' => 'another service'], $this->admin->id);
+        $this->code('member_in_use', fn () => $registry->addSourceMember(array_replace($request,
+            ['service_id' => $other['id'], 'expected_revision' => 1]), $this->admin->id, true));
+        $edit['policy']['name'] = 'B2';
+        self::assertSame(2, $registry->addSourceMember($edit, $this->admin->id, true)['pending_members'][0]['revision']);
+        $this->code('config_changed', fn () => $registry->addSourceMember($edit, $this->admin->id, true));
+        $this->code('config_changed', fn () => $registry->addSourceMember(array_replace($edit, ['mode' => 'discard']), $this->admin->id, true));
+        self::assertSame(1, Policy::query()->count()); self::assertSame(0, Task::query()->count());
+        self::assertSame($before, $resource->fresh()->getRawOriginal()); self::assertSame($requests, count(Http::recorded()));
+        $after = $registry->addSourceMember(array_replace($edit, ['mode' => 'discard', 'pending_revision' => 2]), $this->admin->id, true);
+        self::assertNull($after['pending_members']); self::assertSame($a['members'], $after['members']); Bus::assertNothingDispatched();
+    }
+
     private function input(array $catalog): array
     {
         return ['name' => 'Independent group', 'provider' => $catalog['provider'], 'credential_group_id' => $this->group->id,
@@ -215,6 +254,7 @@ class MachineProviderGroupsTest extends TestCase
     public function test_native_catalog_and_group_policy_do_not_select_or_create_a_cloud_instance(string $provider, string $region, string $size, string $image): void
     {
         $catalog = $this->catalog($provider);
+        $this->assertTrue($catalog['creation_provider_supported']);
         $this->assertSame($region, $catalog['regions'][0]['id']); $this->assertSame($size, $catalog['sizes'][0]['id']); $this->assertSame($image, $catalog['images'][0]['id']);
         $this->assertSame([$region], $catalog['sizes'][0]['regions']); $this->assertFalse($catalog['inventory_guaranteed']);
         $input = $this->input($catalog); $saved = app(MachineFailoverPolicyService::class)->save($input, $this->admin->id);

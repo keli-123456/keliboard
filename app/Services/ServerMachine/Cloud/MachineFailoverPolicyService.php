@@ -261,6 +261,21 @@ class MachineFailoverPolicyService
         return $checks;
     }
 
+    public function pendingTemplate(array $input): array
+    {
+        if (array_intersect(['id', 'expected_revision'], array_keys($input)) || !isset($input['credential_group_id']))
+            throw new CloudException('invalid_policy');
+        $values = $this->normalize($input);
+        if ($values['isolation_confirmed'] || $values['dns_hostname'] !== '' || $values['dns_credential_id'] !== null)
+            throw new CloudException('invalid_policy');
+        if (!MachineProvisionProviders::templateSupported($values['provider'], $values['region'], $values['size'], $values['image']))
+            throw new CloudException('template_unsupported');
+        app(MachineFailoverCredentials::class)->pool($values['credential_group_id'], $values['provider']);
+        app(MachineCloudCatalog::class)->validate($values);
+        unset($values['catalog_fingerprint'], $values['account_id']);
+        return $values;
+    }
+
     private function normalize(array $input): array
     {
         $allowed = ['id', 'expected_revision', 'name', 'machine_id', 'account_id', 'region', 'size', 'image',

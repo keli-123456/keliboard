@@ -9,7 +9,7 @@ return [
     'supported_images' => ['linode/debian12'],
     // Narrow defaults; the credential's live catalog and regional availability still have to match.
     'providers' => [
-        'digitalocean' => ['regions' => ['sgp1'], 'sizes' => ['s-1vcpu-1gb', 's-1vcpu-2gb', 's-2vcpu-2gb', 's-2vcpu-4gb', 's-4vcpu-8gb'], 'images' => ['debian-12-x64']],
+        'digitalocean' => ['regions' => ['sgp1'], 'sizes' => ['s-1vcpu-1gb', 's-1vcpu-2gb', 's-2vcpu-2gb', 's-2vcpu-4gb', 's-4vcpu-8gb'], 'images' => ['debian-12-x64', 'debian-13-x64']],
         'vultr' => ['regions' => ['sgp'], 'sizes' => ['vc2-1c-1gb', 'vc2-1c-2gb', 'vc2-2c-4gb', 'vc2-4c-8gb'], 'images' => ['2136']],
     ],
     'timeout_seconds' => 1200,

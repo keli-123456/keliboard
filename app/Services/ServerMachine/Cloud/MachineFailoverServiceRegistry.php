@@ -40,6 +40,7 @@ class MachineFailoverServiceRegistry
         $result['source_monitoring_available'] = $this->monitoringAvailable();
         if (!$result['available']) return $result;
         $result['shared_machine_members_available'] = Schema::hasIndex('v2_machine_failover_member', 'failover_member_machine_policy');
+        $result['pending_members_available'] = $result['shared_machine_members_available'] && Schema::hasColumn('v2_machine_failover_service', 'pending_members');
         $members = Member::query()->get()->keyBy('policy_id');
         $result['policies'] = Policy::query()->orderBy('id')->limit(100)->get()->map(fn ($policy) => $policy->only(['id', 'name', 'revision', 'machine_id',
             'region', 'size', 'image', 'dns_hostname', 'monthly_limit_usd', 'isolation_confirmed']) + ['provider' => app(MachineFailoverCredentials::class)->provider($policy),
@@ -109,6 +110,7 @@ class MachineFailoverServiceRegistry
         [$view, $newlyEnabled] = $this->locked(fn () => DB::transaction(function () use ($input, $admin, $name, $cap, $monitor) {
             $this->actor($admin); $service = isset($input['id']) ? Service::query()->findOrFail($input['id']) : new Service();
             if ($service->exists && $service->revision !== $input['expected_revision']) throw new CloudException('config_changed');
+            if (count($input['members']) + count($service->pending_members ?? []) > 10) throw new CloudException('invalid_members');
             if (!$service->exists && Service::query()->count() >= 50) throw new CloudException('limit_reached');
             if ($service->exists && Run::query()->where('service_id', $service->id)->where('status', 'running')->exists()) throw new CloudException('run_active');
             if ($service->exists && $this->nativeHistory($service->id, true)) throw new CloudException('run_active');
@@ -138,6 +140,9 @@ class MachineFailoverServiceRegistry
                 $values[] = $row + ['machine_id' => $policy->machine_id];
                 $values[array_key_last($values)]['name'] = $this->name($row['name'] ?? null);
             }
+            foreach ($service->pending_members ?? [] as $pending) {
+                if (!isset($machines[$pending['policy']['machine_id']])) throw new CloudException('member_in_use');
+            }
             $removed = $service->exists ? Member::query()->where('service_id', $service->id)->whereNotIn('policy_id', array_keys($seen)) : null;
             if ($removed && Schema::hasTable('v2_machine_failover_dns_slot') && \App\Models\MachineFailoverDnsSlot::query()
                 ->whereIn('member_id', (clone $removed)->select('id'))->exists()) throw new CloudException('dns_member_in_use');
@@ -162,11 +167,24 @@ class MachineFailoverServiceRegistry
     {
         $this->actor($admin);
         if (!$this->available()) throw new CloudException('migration_required');
-        if (array_diff(array_keys($input), ['service_id', 'expected_revision', 'policy'])
+        $mode = $input['mode'] ?? 'admit';
+        $pendingId = $input['pending_id'] ?? null;
+        if (!in_array($mode, ['template', 'discard', 'admit'], true)
+            || (($pendingId !== null || isset($input['pending_revision'])) && (!is_string($pendingId) || !\Illuminate\Support\Str::isUuid($pendingId)
+                || !is_int($input['pending_revision'] ?? null) || $input['pending_revision'] < 1))
+            || ($mode === 'discard' && !$pendingId)
+            || array_diff(array_keys($input), ['service_id', 'expected_revision', 'policy', 'mode', 'pending_id', 'pending_revision'])
             || !is_int($input['service_id'] ?? null) || $input['service_id'] < 1
             || !is_int($input['expected_revision'] ?? null) || $input['expected_revision'] < 1
-            || !is_array($input['policy'] ?? null)
-            || (!$monitor && !is_string($input['policy']['existing_source_proof'] ?? null))) throw new CloudException('invalid_members');
+            || ($mode !== 'discard' && !is_array($input['policy'] ?? null))
+            || ($mode === 'admit' && !$monitor && !is_string($input['policy']['existing_source_proof'] ?? null))) throw new CloudException('invalid_members');
+        if ($mode !== 'admit' || $pendingId !== null) {
+            if (!Schema::hasColumn('v2_machine_failover_service', 'pending_members')
+                || !Schema::hasIndex('v2_machine_failover_member', 'failover_member_machine_policy')) throw new CloudException('migration_required');
+            if ($mode !== 'admit') return $this->editPending($input, $admin, $mode === 'discard');
+            if (isset($input['policy']['id']) || isset($input['policy']['expected_revision'])) throw new CloudException('invalid_members');
+            if (!is_string($input['policy']['existing_source_proof'] ?? null)) throw new CloudException('source_identity_unverified');
+        }
         $draft = $input['policy'];
         if (array_key_exists('id', $draft) || array_key_exists('expected_revision', $draft)) {
             if (!is_int($draft['id'] ?? null) || $draft['id'] < 1 || !is_int($draft['expected_revision'] ?? null)
@@ -174,11 +192,28 @@ class MachineFailoverServiceRegistry
         }
         $id = $input['service_id']; $revision = $input['expected_revision'];
         $policyId = $monitor ? ($draft['id'] ?? null) : null;
-        $this->memberTarget($id, $revision, $policyId);
+        $target = $this->memberTarget($id, $revision, $policyId, $pendingId);
+        if ($pendingId !== null) {
+            $pos = $this->pendingPosition($target->pending_members ?? [], $input);
+            if ($target->pending_members[$pos]['policy']['machine_id'] !== ($draft['machine_id'] ?? null)) throw new CloudException('config_changed');
+            $this->assertPendingPeersOwned($id, $draft['machine_id']);
+        }
         // Policy saving already holds the writer lock and rechecks source identity in its transaction.
         [$view, $memberId] = $this->withSourceEvidence(fn () => app(MachineFailoverPolicyService::class)->save($draft, $admin,
-            function (Policy $policy) use ($id, $revision, $admin, $policyId) {
-            $service = $this->memberTarget($id, $revision, $policyId);
+            function (Policy $policy) use ($id, $revision, $admin, $policyId, $pendingId, $input) {
+            $service = $this->memberTarget($id, $revision, $policyId, $pendingId);
+            if ($pendingId !== null) {
+                $this->assertPendingPeersOwned($id, $policy->machine_id);
+                $rows = $service->pending_members ?? [];
+                $pos = $this->pendingPosition($rows, $input);
+                $draft = $input['policy'];
+                unset($draft['existing_source_proof']);
+                if ($rows[$pos]['policy'] != app(MachineFailoverPolicyService::class)->pendingTemplate($draft))
+                    throw new CloudException('config_changed');
+                array_splice($rows, $pos, 1);
+                $service->pending_members = $rows ?: null;
+            } elseif (collect($service->pending_members ?? [])->contains(fn ($row) => $row['policy']['machine_id'] === $policy->machine_id
+                && $row['policy']['name'] === $policy->name)) throw new CloudException('duplicate_member');
             if (!MachineFailoverExistingSource::isDraft($policy)) throw new CloudException('existing_source_draft_only');
             if (Member::query()->where('machine_id', $policy->machine_id)->where('service_id', '!=', $id)->exists()) throw new CloudException('member_in_use');
             $linked = Member::query()->where('policy_id', $policy->id)->first();
@@ -301,7 +336,62 @@ class MachineFailoverServiceRegistry
         return class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::withEvidence($work) : $work();
     }
 
-    private function memberTarget(int $id, int $revision, ?int $policyId = null): Service
+    private function assertPendingPeersOwned(int $service, int $machine): void
+    {
+        $peers = Member::query()->where('service_id', $service)->where('machine_id', $machine)->get();
+        if ($peers->isEmpty() || !Schema::hasTable('v2_machine_owned_instance')) throw new CloudException('source_identity_unverified');
+        foreach ($peers as $peer) {
+            if (!MachineOwnedInstance::query()->where('policy_id', $peer->policy_id)->where('active_policy_id', $peer->policy_id)
+                ->where('policy_revision', $peer->policy_revision)->where('status', 'active')->whereNotNull('resource_id')->exists())
+                throw new CloudException('source_identity_unverified');
+        }
+    }
+
+    private function pendingPosition(array $rows, array $input): int
+    {
+        foreach ($rows as $i => $row) if ($row['id'] === $input['pending_id'] && $row['revision'] === $input['pending_revision']) return $i;
+        throw new CloudException('config_changed');
+    }
+
+    private function editPending(array $input, int $admin, bool $discard): array
+    {
+        $group = $input['policy']['credential_group_id'] ?? null;
+        if (!$discard && !is_int($group)) throw new CloudException('group_missing');
+        $write = fn () => DB::transaction(function () use ($input, $admin, $discard) {
+            $this->actor($admin);
+            $service = Service::query()->lockForUpdate()->findOrFail($input['service_id']);
+            if ($service->revision !== $input['expected_revision']) throw new CloudException('config_changed');
+            $rows = $service->pending_members ?? [];
+            $pos = isset($input['pending_id']) ? $this->pendingPosition($rows, $input) : null;
+            if ($discard) array_splice($rows, $pos, 1);
+            else {
+                $template = app(MachineFailoverPolicyService::class)->pendingTemplate($input['policy']);
+                $members = Member::query()->where('service_id', $service->id);
+                $machine = $template['machine_id'];
+                if ($pos !== null && $rows[$pos]['policy']['machine_id'] !== $machine) throw new CloudException('config_changed');
+                if (!ServerMachine::query()->whereKey($machine)->where('is_active', true)->exists()) throw new CloudException('machine_inactive');
+                if (!(clone $members)->where('machine_id', $machine)->exists()
+                    || Member::query()->where('machine_id', $machine)->where('service_id', '!=', $service->id)->exists()) throw new CloudException('member_in_use');
+                if ((clone $members)->where('machine_id', $machine)->where('name', $template['name'])->exists()) throw new CloudException('duplicate_member');
+                foreach ($rows as $i => $row) {
+                    if ($i === $pos || $row['policy']['machine_id'] !== $machine || $row['policy']['name'] !== $template['name']) continue;
+                    if ($pos === null && $row['policy'] == $template) return $this->present($service);
+                    throw new CloudException('duplicate_member');
+                }
+                if ($pos === null && count($rows) + $members->count() >= 10) throw new CloudException('invalid_members');
+                $rows[$pos ?? count($rows)] = ['id' => $input['pending_id'] ?? (string) \Illuminate\Support\Str::uuid(),
+                    'revision' => ($input['pending_revision'] ?? 0) + 1, 'policy' => $template];
+            }
+            // Templates have no cloud identity or execution rights; leave the active service revision intact.
+            $service->pending_members = $rows ?: null;
+            $service->updated_by = $admin;
+            $service->save();
+            return $this->present($service);
+        });
+        return $this->locked(fn () => $discard ? $write() : app(MachineCloudGroupService::class)->withGroup($group, $write));
+    }
+
+    private function memberTarget(int $id, int $revision, ?int $policyId = null, ?string $pendingId = null): Service
     {
         $service = Service::query()->find($id);
         if (!$service || $service->revision !== $revision) throw new CloudException('config_changed');
@@ -309,7 +399,8 @@ class MachineFailoverServiceRegistry
             throw new CloudException('run_active');
         }
         $members = Member::query()->where('service_id', $id);
-        if ($members->count() >= 10 && (!$policyId || !$members->where('policy_id', $policyId)->exists()))
+        if ($members->count() + count($service->pending_members ?? []) >= 10 && (!$policyId || !$members->where('policy_id', $policyId)->exists())
+            && (!$pendingId || !collect($service->pending_members ?? [])->contains('id', $pendingId)))
             throw new CloudException('invalid_members');
         return $service;
     }

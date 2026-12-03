@@ -101,7 +101,9 @@ final class MachineFailoverExistingSource
         $peers = app(MachineInstanceOwnership::class)->siblings($machine, $policyId, $service);
         $resourceQuery->whereNotIn('id', $peers->pluck('resource_id')->filter());
         $resources = ($lock ? $resourceQuery->lockForUpdate() : $resourceQuery)->get();
-        if (!$machine?->is_active || $resources->count() !== 1) throw new CloudException('source_identity_unverified');
+        if ($service !== null && $policyId === null && $resources->isEmpty() && $peers->pluck('resource_id')->filter()->isNotEmpty())
+            throw new CloudException('source_no_unclaimed_instance');
+        if ($resources->count() !== 1) throw new CloudException('source_identity_unverified');
         $resource = $resources->first();
         $installation = NodeReportSource::installation($resource->installation_id);
         if (!$installation || !$resource->provider_created_at || !$machine->token

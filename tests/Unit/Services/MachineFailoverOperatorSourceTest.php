@@ -38,11 +38,12 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             '17 policy newer than saved member' => [17, false, 'edit-stale'],
             '17 member revision must not be downgraded' => [17, false, 'edit-future'],
             '41 new member' => [41, false, 'add'],
-            'two independent installations on the same panel machine' => [41, false, 'add', true]];
+            'two independent installations on the same panel machine' => [41, false, 'add', true],
+            'pending template admits only its own installation' => [17, false, 'add', true, true]];
     }
 
     #[DataProvider('sourceKinds')]
-    public function test_operator_adopts_and_observes_only_a_verified_existing_source_without_enabling_writes(int $machineId, bool $private, string $flow = 'cli', bool $shared = false): void
+    public function test_operator_adopts_and_observes_only_a_verified_existing_source_without_enabling_writes(int $machineId, bool $private, string $flow = 'cli', bool $shared = false, bool $pending = false): void
     {
         foreach (['2026_11_07_180000_create_machine_failover_native_journal.php', '2026_11_18_000000_create_machine_failover_handover_grants.php',
             '2026_06_12_000002_create_v2_server_machine_release_table.php', '2026_07_14_000001_add_binary_sha256_to_server_machine_release.php'] as $file)
@@ -214,7 +215,28 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             try {
                 $registry->addSourceMember($add, $this->admin->id, true);
                 self::fail('B must not adopt A when there is no independent instance.');
-            } catch (CloudException $error) { self::assertSame('source_identity_unverified', $error->getMessage()); }
+            } catch (CloudException $error) { self::assertSame('source_no_unclaimed_instance', $error->getMessage()); }
+            if ($pending) {
+                (require base_path('database/migrations/2026_12_03_230001_add_failover_pending_member_templates.php'))->up();
+                if (!\Illuminate\Support\Facades\Schema::hasTable('v2_machine_cloud_group'))
+                    (require base_path('database/migrations/2026_11_06_020000_create_machine_cloud_groups.php'))->up();
+                if (!\Illuminate\Support\Facades\Schema::hasColumn('v2_machine_failover_policy', 'credential_group_id'))
+                    (require base_path('database/migrations/2026_11_07_120000_add_provider_groups_to_machine_failover.php'))->up();
+                $pool = app(\App\Services\ServerMachine\Cloud\MachineCloudGroupService::class)->save(['name' => 'Fixture group']);
+                $this->account->update(['group_id' => $pool->id]);
+                $catalog = $this->createStub(\App\Services\ServerMachine\Cloud\MachineCloudCatalog::class);
+                $catalog->method('validate')->willReturn(['checked_at' => $this->clock]);
+                app()->instance(\App\Services\ServerMachine\Cloud\MachineCloudCatalog::class, $catalog);
+                unset($add['policy']['account_id']);
+                $add['policy'] += ['provider' => 'linode', 'credential_group_id' => $pool->id, 'catalog_fingerprint' => str_repeat('f', 64)];
+                $template = $registry->addSourceMember($add + ['mode' => 'template'], $this->admin->id, true);
+                self::assertSame($revision, $template['revision']);
+                self::assertCount(1, $registry->snapshot($service['id'], $revision)['members']);
+                $add += ['pending_id' => $template['pending_members'][0]['id'], 'pending_revision' => 1];
+                $add['policy']['existing_source_proof'] = $proof;
+                try { $registry->addSourceMember($add, $this->admin->id, true); self::fail('Cannot promote using A.'); }
+                catch (CloudException $error) { self::assertSame('source_no_unclaimed_instance', $error->getMessage()); }
+            }
             $second = $resource->replicate()->fill(['external_id' => '8282', 'installation_id' => str_repeat('e', 32),
                 'public_ips' => ['9.9.9.9'], 'label' => 'fixture-second']);
             $second->save();
@@ -222,6 +244,19 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             Http::fake(['https://api.linode.com/v4/linode/instances/8282*' => Http::response(['id' => 8282, 'label' => $second->label,
                 'status' => 'running', 'created' => $second->provider_created_at, 'region' => $second->region,
                 'type' => $second->size, 'ipv4' => $second->public_ips])]);
+            if ($pending) {
+                $add['policy']['existing_source_proof'] = app(MachineFailoverExistingSource::class)->inspect($machineId, service: $service['id'])['proof'];
+                $wrong = $add; $wrong['policy']['name'] = 'another template';
+                try { $registry->addSourceMember($wrong, $this->admin->id, true); self::fail('Promotion must match the saved template.'); }
+                catch (CloudException $error) { self::assertSame('config_changed', $error->getMessage()); }
+                $both = $registry->addSourceMember($add, $this->admin->id, true);
+                self::assertNull($both['pending_members']); self::assertCount(2, $both['members']);
+                self::assertSame(['registered', 'registered'], array_column($both['members'], 'source_monitoring'), $both['members'][1]['source_monitoring_error'] ?? '');
+                self::assertSame($second->installation_id, MachineOwnedInstance::query()->where('active_policy_id', $both['members'][1]['policy_id'])->sole()->installation_id);
+                self::assertSame($resource->installation_id, $instance->fresh()->installation_id);
+                Bus::assertNothingDispatched();
+                return;
+            }
             $other = $registry->save(['name' => 'Separate service'], $this->admin->id);
             try {
                 $registry->addSourceMember(array_replace($add, ['service_id' => $other['id'], 'expected_revision' => $other['revision']]), $this->admin->id, true);

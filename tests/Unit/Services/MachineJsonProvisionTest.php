@@ -156,6 +156,22 @@ class MachineJsonProvisionTest extends TestCase
         $this->assertSame(1, $this->posts);
     }
 
+    public function test_digitalocean_public_debian_13_can_be_selected_without_substituting_a_saved_image(): void
+    {
+        $allowed = config('machine_provision.providers.digitalocean.images');
+        [$account, $saved, $client] = $this->fixture('digitalocean');
+        config(['machine_provision.providers.digitalocean.images' => $allowed]);
+        $this->catalog['images'][0]['slug'] = 'debian-13-x64';
+        $this->catalog['images'][0]['min_disk_size'] = 7;
+        $this->code('bootstrap_unsupported', fn () => $client->preflight($account, $saved));
+        $selected = array_replace($saved, ['image' => 'debian-13-x64']);
+        $client->preflight($account, $selected);
+        $this->catalog['images'][0]['regions'] = ['nyc3'];
+        $this->code('bootstrap_unsupported', fn () => $client->preflight($account, $selected));
+        self::assertSame('debian-12-x64', $saved['image']);
+        self::assertSame(0, $this->posts);
+    }
+
     #[DataProvider('providers')]
     public function test_create_receipt_can_precede_startup_and_public_ip_allocation(string $provider): void
     {

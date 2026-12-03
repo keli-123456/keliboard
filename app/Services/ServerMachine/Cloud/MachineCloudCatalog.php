@@ -24,7 +24,7 @@ class MachineCloudCatalog
         if (app(MachineFailoverCredentials::class)->pool($group, $provider)['fingerprint'] !== $pool['fingerprint']) throw new CloudException('credential_group_changed');
         $result = ['provider' => $provider, 'credential_group_id' => $group, 'pool_fingerprint' => $pool['fingerprint'],
             'source_account_id' => $account->id, 'checked_at' => time(), 'expires_at' => time() + 600,
-            'creation_provider_supported' => $provider === 'linode', 'inventory_guaranteed' => false] + $options;
+            'creation_provider_supported' => !in_array([], MachineProvisionProviders::templateOptions($provider), true), 'inventory_guaranteed' => false] + $options;
         $result['fingerprint'] = hash('sha256', json_encode($result, JSON_THROW_ON_ERROR));
         if (!$readOnly) Cache::put($key, $result, 600);
         return $result;
