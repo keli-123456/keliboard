@@ -1199,6 +1199,28 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $payload = Attempt::query()->first()->payload; $this->assertArrayHasKey('forwarding_receipt', $payload); $this->assertArrayHasKey('dns_receipt', $payload);
         $json = json_encode($run); foreach (['synthetic-token', 'synthetic-machine', 'root_pass', 'callback_hash', 'coordinated_attempt'] as $secret) $this->assertStringNotContainsString($secret, $json);
     }
+    public function test_retirement_requires_the_sealed_prior_source_and_fresh_unbound_successor(): void
+    {
+        $run = $this->finishSets($this->ready($this->advance($this->startSets(legacyDns: false))));
+        $this->assertSame('completed', $run['status']);
+        $this->assertSame($this->fixtures[0]['source']->external_id, Attempt::query()->firstOrFail()->payload['native_completion']['retired_source']['task']['external_id']);
+        $old = MachineOwnedInstance::query()->where('status','retained')->firstOrFail();
+        $new = MachineOwnedInstance::query()->where('status','active')->firstOrFail();
+        $r = \App\Models\MachineCloudResource::query()->findOrFail($old->resource_id);
+        $a = \App\Models\MachineCloudAccount::query()->findOrFail($r->account_id);
+        $retirement = app(\App\Services\ServerMachine\Cloud\MachineCloudRetirement::class);
+        $this->assertNull($retirement->switchedSource($r, $a));
+        DB::table('v2_server')->where('machine_id', $r->machine_id)->delete();
+        $observer = \Mockery::mock(\App\Services\ServerMachine\Cloud\MachineFailoverObserver::class);
+        $health = ['evidence_current'=>true, 'probe'=>['state'=>'healthy','installation_id'=>$new->installation_id,'valid_until'=>now()->timestamp+90]];
+        $observer->shouldReceive('summary')->andReturn(array_replace($health, ['evidence_current'=>false]), $health);
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineFailoverObserver::class, $observer);
+        $this->assertNull($retirement->switchedSource($r, $a));
+        $this->assertNotNull($retirement->switchedSource($r, $a));
+        $attempt = Attempt::query()->firstOrFail(); $p = $attempt->payload;
+        unset($p['native_completion']['retired_source']); $attempt->update(['payload'=>$p]);
+        $this->assertNull($retirement->switchedSource($r, $a));
+    }
     public function test_initially_unreachable_source_completes_only_after_candidate_forwarding_and_owned_dns(): void
     {
         $this->fixtures = [$this->fixture(2, 'linode', true)];

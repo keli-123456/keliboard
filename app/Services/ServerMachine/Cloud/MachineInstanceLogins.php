@@ -45,7 +45,7 @@ final class MachineInstanceLogins
 
     public function inventory(Account $account, int $page): array
     {
-        $rows = Resource::query()->where('account_id', $account->id)->where('provider', $account->provider)->orderBy('id')->paginate(25, ['*'], 'page', $page);
+        $rows = Resource::inventoryQuery()->where('account_id', $account->id)->where('provider', $account->provider)->orderBy('id')->paginate(25, ['*'], 'page', $page);
         $items = $rows->getCollection();
         $ids = $items->mapWithKeys(fn ($r) => [$r->id => $this->identity($account, $r->external_id, $r->provider_created_at)]);
         $available = array_key_exists('retain_instance_login', $account->getAttributes()) && Schema::hasTable(self::TABLE);
@@ -59,7 +59,7 @@ final class MachineInstanceLogins
         return ['page' => $rows->currentPage(), 'pages' => $rows->lastPage(), 'total' => $rows->total(),
             'retention' => $available && in_array($account->provider, ['linode','vultr'], true) ? (bool) $account->retain_instance_login : null,
             'items' => $items->map(fn ($r) => $r->only(['id','label','external_id','region','size','public_ips','status','machine_id','installation_id'])
-                + ['agent' => app(MachineCloudHealth::class)->snapshot($r)['agent'], 'ownership' => $owners->get($r->id),
+                + ['cleanup_state' => $r->cleanup_state, 'agent' => app(MachineCloudHealth::class)->snapshot($r)['agent'], 'ownership' => $owners->get($r->id),
                     'password_saved' => $saved->has($ids[$r->id])])->all()];
     }
 

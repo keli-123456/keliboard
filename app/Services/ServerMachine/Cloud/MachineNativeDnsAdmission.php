@@ -303,6 +303,8 @@ class MachineNativeDnsAdmission
             $policy = Policy::query()->findOrFail($context['policy_id']); $member = Member::query()->findOrFail($context['execution_member_id']);
             $source = Instance::query()->where('active_policy_id', $policy->id)->lockForUpdate()->firstOrFail();
             if ($source->id !== $context['source']['instance']['id']) throw new CloudException('native_source_identity_changed');
+            $oldResource = MachineCloudResource::query()->lockForUpdate()->findOrFail($source->resource_id);
+            $retired = $source->status === 'active' && !$oldResource->dns_hold ? $context['source'] : null;
             $source->fill(['active_policy_id' => null, 'status' => $source->status === 'absent' ? 'absent' : 'retained'])->save();
             MachineCloudResource::query()->whereKey($source->resource_id)->update(['dns_hold' => true]);
             $candidate->fill(['active_policy_id' => $policy->id, 'status' => 'active', 'revision' => $candidate->revision + 1])->save();
@@ -310,6 +312,7 @@ class MachineNativeDnsAdmission
             $task = Task::query()->findOrFail($current->task_id); $task->status = 'accepted'; $task->save();
             $receipt = ['attempt_id' => $current->id, 'execution_id' => $member->execution_id,
                 'published_pin' => $this->sourcePin($policy, $candidate), 'runs' => $receipts, 'completed_at' => time()];
+            if ($retired !== null) $receipt['retired_source'] = $retired;
             $receipt['seal'] = $this->seal($receipt); $p = $current->payload; $p['native_completion'] = $receipt;
             $current->fill(['payload' => $p, 'status' => 'completed'])->save();
             $basic = MachineFailoverWorkflow::forTask($task) === MachineFailoverWorkflow::READINESS;

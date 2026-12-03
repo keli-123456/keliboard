@@ -69,7 +69,7 @@ class MachineProvisionLimits
     {
         $ids = app(MachineCloudCredentialHealth::class)->sameAccountIds($account);
         $history = Task::query()->whereIn('account_id', $ids)->when($exceptTask, fn ($q) => $q->where('id', '!=', $exceptTask));
-        $resources = Resource::query()->whereIn('account_id', $ids)->pluck('external_id')->map(fn ($id) => (string) $id)->all();
+        $resources = Resource::inventoryQuery()->whereIn('account_id', $ids)->pluck('external_id')->map(fn ($id) => (string) $id)->all();
         $active = 0; $reserved = 0; $tasks = (clone $history)->get();
         $attempts = Schema::hasTable('v2_machine_failover_attempt')
             ? Attempt::query()->whereIn('task_id', $tasks->pluck('id'))->get()->keyBy('task_id') : collect();

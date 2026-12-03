@@ -4,6 +4,7 @@ namespace App\Http\Controllers\V2\Admin\Server;
 use App\Http\Controllers\Controller;
 use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\MachineCloudService;
+use App\Services\ServerMachine\Cloud\MachineCloudCleanup;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Request;
 
@@ -19,6 +20,24 @@ class MachineCloudController extends Controller
         catch (CloudException $error) { return response()->json(['message' => $error->getMessage()], 422); }
     }
     public function fetch(Request $request, MachineCloudService $service) { return $this->run($request, $service, fn () => $service->overview(), false); }
+    public function cleanupPolicy(Request $request, MachineCloudService $service, MachineCloudCleanup $cleanup)
+    {
+        $v = $request->validate(['expected_revision' => 'required|integer|min:1', 'enabled' => 'required|boolean',
+            'wait_hours' => 'required|integer|between:1,720', 'confirmed' => 'required|accepted']);
+        return $this->run($request, $service, function () use ($v, $cleanup, $request) {
+            $cleanup->settings((bool) $v['enabled'], (int) $v['wait_hours'], (int) $v['expected_revision'], (int) $request->user()->id);
+            return true;
+        });
+    }
+    public function cleanupMark(Request $request, MachineCloudService $service, MachineCloudCleanup $cleanup)
+    {
+        $v = $request->validate(['id' => 'required|integer|min:1', 'expected_revision' => 'required|integer|min:1',
+            'retire' => 'required|boolean', 'confirmed' => 'required|accepted']);
+        return $this->run($request, $service, function () use ($v, $cleanup, $request) {
+            $cleanup->mark((int) $v['id'], (int) $v['expected_revision'], (bool) $v['retire'], (int) $request->user()->id);
+            return true;
+        });
+    }
     public function account(Request $request, MachineCloudService $service)
     {
         $input = $request->validate(['id' => 'sometimes|integer|min:1', 'expected_revision' => 'required_with:id|integer|min:1',

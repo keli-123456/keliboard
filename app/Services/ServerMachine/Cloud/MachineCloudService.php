@@ -15,7 +15,7 @@ class MachineCloudService
 {
     private const PROVIDERS = ['linode', 'digitalocean', 'vultr'];
     public function __construct(private LinodeClient $linode, private MachineCloudHealth $health) {}
-    private function provider(Account $account): CloudClient
+    public function provider(Account $account): CloudClient
     {
         return match ($account->provider) { 'linode' => $this->linode, 'digitalocean' => app(DigitalOceanClient::class),
             'vultr' => app(VultrClient::class), default => throw new CloudException('unsupported_provider') };
@@ -26,7 +26,7 @@ class MachineCloudService
             && Schema::hasColumn('v2_machine_cloud_resource', 'provider') && Schema::hasColumn('v2_machine_cloud_task', 'provider');
     }
     private function lock(string $key, callable $work): mixed { return Cache::lock('machine-cloud:' . $key, 120)->block(2, $work); }
-    private function withResource(int $id, callable $work): mixed
+    public function withResource(int $id, callable $work): mixed
     {
         $initial = Resource::query()->findOrFail($id);
         return $this->lock('account:' . $initial->account_id, fn () => Cache::lock(
@@ -44,14 +44,15 @@ class MachineCloudService
     public function overview(): array
     {
         if (!$this->available()) return ['available' => false, 'providers' => [], 'accounts' => [], 'resources' => [], 'tasks' => []];
-        $resources = Resource::query()->orderBy('account_id')->orderBy('id')->limit(500)->get();
+        $resources = Resource::inventoryQuery()->orderBy('account_id')->orderBy('id')->limit(500)->get();
         $latest = Task::query()->whereIn('id', $resources->pluck('last_task_id')->filter())->get()->keyBy('id');
         $groups = app(MachineCloudGroupService::class);
         $credentialHealth = app(MachineCloudCredentialHealth::class);
-        $counts = Resource::query()->selectRaw('account_id, COUNT(*) AS n')->groupBy('account_id')->pluck('n', 'account_id');
+        $counts = Resource::inventoryQuery()->selectRaw('account_id, COUNT(*) AS n')->groupBy('account_id')->pluck('n', 'account_id');
         return ['available' => true, 'providers' => self::PROVIDERS, 'accounts' => Account::query()->orderBy('id')->get()->map(fn ($account) => $account->toArray()
                 + ['instance_count' => (int) ($counts[$account->id] ?? 0)]
                 + ($credentialHealth->available() ? ['credential_health' => $credentialHealth->status($account)] : [])),
+            'cleanup_policy' => MachineCloudCleanup::policy(),
             'credential_health_available' => $credentialHealth->available(),
             'provision_limits_available' => Schema::hasColumn('v2_machine_cloud_account', 'provision_limits'),
             'groups_available' => $groups->available(), 'groups' => $groups->overview(),
@@ -132,6 +133,8 @@ class MachineCloudService
         $this->lock('account:' . $id, function () use ($id, $revision) {
             $account = Account::query()->findOrFail($id);
             if ($account->revision !== $revision) throw new CloudException('config_changed');
+            if (Schema::hasColumn('v2_machine_cloud_resource', 'cleanup_state') && Resource::query()->where('account_id', $id)
+                ->whereNotNull('cleanup_meta->sent_at')->whereNull('cleanup_archived_at')->exists()) throw new CloudException('account_in_use');
             if ($this->provisioningUsesAccount($id, true)) throw new CloudException('account_in_use');
             if (Schema::hasTable('v2_machine_failover_policy') && \App\Models\MachineFailoverPolicy::query()->where('account_id', $id)->exists()) throw new CloudException('account_in_use');
             if (Resource::query()->where('account_id', $id)->where(fn ($q) => $q->whereNotNull('machine_id')->orWhereNotNull('active_task_id'))->exists()) throw new CloudException('account_in_use');
@@ -158,9 +161,11 @@ class MachineCloudService
                         foreach ($data['resources'] as $snapshot) {
                             $row = Resource::query()->where('provider', $account->provider)->where('external_id', $snapshot['external_id'])->first();
                             if ($row && (int) $row->account_id !== $account->id) throw new CloudException('resource_in_use');
-                            if (!$row && Resource::query()->count() >= 500) throw new CloudException('limit_reached');
+                            if (!$row && Resource::inventoryQuery()->count() >= 500) throw new CloudException('limit_reached');
                             $row ??= new Resource(['account_id' => $account->id, 'provider' => $account->provider]);
-                            $this->applySnapshot($row, $snapshot); $row->save();
+                            $this->applySnapshot($row, $snapshot);
+                            MachineCloudCleanup::seen($row);
+                            $row->save();
                         }
                         $account->fill(['last_sync_at' => time(), 'last_page' => $page, 'pages' => $data['pages'], 'last_error' => null])->save();
                     });
@@ -212,6 +217,7 @@ class MachineCloudService
 
     private function editable(Resource $resource, int $revision): void
     {
+        if (isset($resource->cleanup_meta['sent_at']) || $resource->cleanup_archived_at) throw new CloudException('resource_in_use');
         if ($resource->revision !== $revision) throw new CloudException('config_changed');
         if ($resource->active_task_id !== null) throw new CloudException('task_active');
     }
