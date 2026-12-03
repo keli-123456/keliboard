@@ -14,7 +14,9 @@ class RequestLog
     {
         $response = $next($request);
 
-        if (!in_array(strtoupper($request->method()), self::AUDIT_METHODS, true)) {
+        // Password reveal writes its own fail-closed, allowlisted audit before returning the value.
+        if (!in_array(strtoupper($request->method()), self::AUDIT_METHODS, true)
+            || str_ends_with($request->path(), '/server/machine/cloud/account/machines/reveal')) {
             return $response;
         }
 

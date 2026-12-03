@@ -208,7 +208,8 @@ class MachineProvisionTest extends TestCase
         $this->assertSame($task->id, $again['id']); $this->assertSame(1, Task::query()->count());
         $stored = DB::table('v2_machine_provision_task')->value('payload');
         $json = json_encode($this->service->overview());
-        foreach (['synthetic-machine-secret', 'synthetic-provider-secret', $task->payload['request']['root_pass'], $task->payload['request']['metadata']['user_data']] as $secret) {
+        $this->assertArrayNotHasKey('root_pass', $task->payload['request']);
+        foreach (['synthetic-machine-secret', 'synthetic-provider-secret', $task->payload['request']['metadata']['user_data']] as $secret) {
             $this->assertStringNotContainsString($secret, $stored); $this->assertStringNotContainsString($secret, $json);
         }
         $this->assertStringNotContainsString('callback_hash', $json); $this->assertStringNotContainsString($task->installation_id, $json);
@@ -322,7 +323,70 @@ class MachineProvisionTest extends TestCase
         $this->assertStringContainsString('trap report_result EXIT', $bootstrap);
         $this->assertSame([['bash', $data['write_files'][1]['path']]], $data['runcmd']);
         $this->assertFalse($request['backups_enabled']); $this->assertTrue($request['booted']);
-        $this->assertGreaterThanOrEqual(40, strlen($request['root_pass'])); Http::assertNothingSent();
+        $this->assertFalse($data['ssh_pwauth']); $this->assertArrayNotHasKey('root_pass', $request); Http::assertNothingSent();
+    }
+
+    public function test_new_instance_login_is_opt_in_identity_scoped_and_audited_before_reveal(): void
+    {
+        (require base_path('database/migrations/2026_12_03_000002_create_machine_instance_logins.php'))->up();
+        (require base_path('database/migrations/2026_03_12_000002_create_v2_admin_audit_log_table.php'))->up();
+        Schema::table('v2_user', fn (Blueprint $t) => $t->string('password')->nullable());
+        $this->admin->forceFill(['password' => password_hash('test-admin-pass', PASSWORD_BCRYPT)])->save();
+        $vault = app(\App\Services\ServerMachine\Cloud\MachineInstanceLogins::class);
+        $vault->preference($this->account->fresh(), 1, true);
+        $task = $this->task(); $this->poll($task);
+        $sent = Http::recorded(fn ($r) => $r->method() === 'POST')->first()[0]['root_pass'];
+        $resource = Resource::query()->create(['account_id' => $this->account->id, 'provider' => 'linode', 'external_id' => $task->external_id, 'label' => 'unbound',
+            'region' => 'sg-sin-2', 'size' => 'g6-standard-4', 'provider_created_at' => $task->provider_created_at, 'status' => 'running',
+            'public_ips' => ['192.0.2.1'], 'observed_at' => time()]);
+        $other = Account::query()->create(['name' => 'other', 'provider' => 'linode', 'credentials' => [], 'revision' => 1]);
+        $list = $vault->inventory($this->account->fresh(), 1);
+        $this->assertSame(1, $list['total']); $this->assertTrue($list['items'][0]['password_saved']);
+        $this->assertSame('unbound', $list['items'][0]['agent']); $this->assertNull($list['items'][0]['ownership']);
+        $this->assertSame(0, $vault->inventory($other, 1)['total']);
+        $this->assertStringNotContainsString($sent, json_encode($list));
+        $this->assertStringNotContainsString($sent, DB::table('v2_machine_instance_login')->value('ciphertext'));
+        $check = function (int $a, string $pw, int $code) use ($vault, $resource) {
+            try { $vault->reveal($this->admin->id, $a, $resource->id, $pw, '127.0.0.1'); $this->fail('Reveal should fail'); }
+            catch (HttpException $e) { $this->assertSame($code, $e->getStatusCode()); }
+        };
+        $check($this->account->id, 'wrong-password', 403);
+        $check($other->id, 'test-admin-pass', 404);
+        $post = Request::create('/server/machine/cloud/account/machines/reveal', 'POST', [], [], [],
+            ['CONTENT_TYPE' => 'application/json'], json_encode(['account_id' => $this->account->id, 'resource_id' => $resource->id, 'password' => 'test-admin-pass']));
+        $post->setUserResolver(fn () => $this->admin);
+        $reply = (new \App\Http\Controllers\V2\Admin\Server\MachineAccountInventoryController())->reveal($post, $vault);
+        $this->assertSame($sent, $reply->getData(true)['data']['password']);
+        $this->assertTrue($reply->headers->hasCacheControlDirective('no-store'));
+        $resource->forceFill(['provider_created_at' => '2000-01-01T00:00:00'])->save();
+        $this->assertFalse($vault->inventory($this->account->fresh(), 1)['items'][0]['password_saved']);
+        $check($this->account->id, 'test-admin-pass', 404);
+        $log = DB::table('v2_admin_audit_log')->orderBy('id')->get(); $this->assertCount(4, $log);
+        foreach ([$sent,'wrong-password','test-admin-pass'] as $value) $this->assertStringNotContainsString($value, $log->toJson());
+        $this->assertSame('cloud.instance_password.viewed', $log[2]->action);
+        $this->assertSame(1, $this->postCalls);
+        $resource->forceFill(['provider_created_at' => $task->provider_created_at])->save();
+        $this->admin->forceFill(['banned' => true])->save();
+        $check($this->account->id, 'test-admin-pass', 403);
+        $this->admin->forceFill(['banned' => false])->save();
+        Schema::drop('v2_admin_audit_log');
+        $this->expectException(\Illuminate\Database\QueryException::class);
+        $vault->reveal($this->admin->id, $this->account->id, $resource->id, 'test-admin-pass', '127.0.0.1');
+    }
+
+    public function test_closed_custody_and_legacy_requests_do_not_backfill(): void
+    {
+        (require base_path('database/migrations/2026_12_03_000002_create_machine_instance_logins.php'))->up();
+        $task = $this->task(); $this->poll($task);
+        $table = DB::table('v2_machine_instance_login'); $this->assertSame(0, $table->count());
+        $vault = app(\App\Services\ServerMachine\Cloud\MachineInstanceLogins::class);
+        $vault->preference($this->account->fresh(), 1, true);
+        $account = $this->account->fresh();
+        $this->provider->reconcile($account, $task->payload['request'], time());
+        $this->provider->create($account, $task->payload['request'] + ['root_pass' => 'legacy-fixture'], time());
+        $this->assertSame(0, $table->count());
+        Schema::drop('v2_machine_instance_login');
+        $this->assertSame('987', $this->provider->create($account, $task->payload['request'], time())['external_id']);
     }
 
     public function test_create_sends_only_one_post_and_requires_an_initialization_receipt(): void
@@ -682,7 +746,9 @@ class MachineProvisionTest extends TestCase
         $this->assertSame(strlen(base64_decode($task->payload['request']['metadata']['user_data'])), $diagnostic['request_shape']['metadata_decoded_bytes']);
         $this->assertFalse($task->evidence['credential_failure']['rotation_candidate']);
         $this->assertFalse($task->evidence['credential_rotation']['dispatch_allowed']);
-        foreach (['synthetic-private-payload', 'synthetic-machine-secret', 'synthetic-provider-secret', $task->payload['request']['root_pass']] as $secret)
+        $password = Http::recorded(fn ($r) => $r->method() === 'POST')->first()[0]['root_pass'];
+        $this->assertGreaterThanOrEqual(40, strlen($password));
+        foreach (['synthetic-private-payload', 'synthetic-machine-secret', 'synthetic-provider-secret', $password] as $secret)
             $this->assertStringNotContainsString($secret, json_encode($task->toArray()));
         $this->poll($task); $this->assertSame(1, $this->postCalls); $this->assertSame(1, Task::query()->count());
     }

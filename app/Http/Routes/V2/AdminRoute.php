@@ -220,6 +220,9 @@ class AdminRoute
                 $router->post('/cloud/provision/queue', [\App\Http\Controllers\V2\Admin\Server\MachineProvisionController::class, 'queue']);
                 $router->post('/cloud/provision/cancel', [\App\Http\Controllers\V2\Admin\Server\MachineProvisionController::class, 'cancel']);
                 $router->post('/cloud/account', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'account']);
+                $router->get('/cloud/account/machines', [\App\Http\Controllers\V2\Admin\Server\MachineAccountInventoryController::class, 'index']);
+                $router->post('/cloud/account/machines/retention', [\App\Http\Controllers\V2\Admin\Server\MachineAccountInventoryController::class, 'retention']);
+                $router->post('/cloud/account/machines/reveal', [\App\Http\Controllers\V2\Admin\Server\MachineAccountInventoryController::class, 'reveal'])->middleware('throttle:5,1,cloud-instance-password');
                 $router->post('/cloud/groups', [\App\Http\Controllers\V2\Admin\Server\MachineCloudGroupController::class, 'save']);
                 $router->post('/cloud/groups/drop', [\App\Http\Controllers\V2\Admin\Server\MachineCloudGroupController::class, 'drop']);
                 $router->post('/cloud/account/group', [\App\Http\Controllers\V2\Admin\Server\MachineCloudGroupController::class, 'assign']);

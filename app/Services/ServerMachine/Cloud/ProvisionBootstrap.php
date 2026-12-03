@@ -167,7 +167,7 @@ SH;
         foreach ($inputs as $name => $body) {
             $files[] = ['path' => $directory . '/' . $name, 'owner' => 'root:root', 'permissions' => '0600', 'content' => $body];
         }
-        $data = self::compactFiles("#cloud-config\n" . Yaml::dump(['write_files' => $files, 'runcmd' => [['bash', $directory . '/bootstrap.sh']]], 8, 2, Yaml::DUMP_MULTI_LINE_LITERAL_BLOCK));
+        $data = self::compactFiles("#cloud-config\n" . Yaml::dump(['ssh_pwauth' => false, 'write_files' => $files, 'runcmd' => [['bash', $directory . '/bootstrap.sh']]], 8, 2, Yaml::DUMP_MULTI_LINE_LITERAL_BLOCK));
         if (strlen(base64_encode($data)) > 65535) throw new CloudException('bootstrap_too_large');
         return $data;
     }

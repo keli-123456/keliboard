@@ -46,11 +46,13 @@ trait JsonProvisioning
         try {
             $raw = $data[$account->provider === 'digitalocean' ? 'droplet' : 'instance'] ?? null;
             if (!$this->creationMatches($raw, $request, $since)) throw new CloudException('identity_changed');
-            return $this->provisionSnapshot($raw);
+            $snapshot = $this->provisionSnapshot($raw);
         } catch (\Throwable) {
             // A malformed 2xx response may already have created a paid resource.
             throw new CloudRequestFailure(app(CloudFailurePolicy::class)->response($account->provider, 'POST', 200));
         }
+        if ($account->provider === 'vultr') app(MachineInstanceLogins::class)->retain($account, $snapshot, $raw['default_password'] ?? null);
+        return $snapshot;
     }
     public function reconcile(MachineCloudAccount $account, array $request, int $since): ?array
     {

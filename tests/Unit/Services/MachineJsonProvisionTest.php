@@ -15,6 +15,7 @@ use Tests\TestCase;
 
 class MachineJsonProvisionTest extends TestCase
 {
+    use \Tests\Support\InteractsWithInMemoryDatabase;
     private array $rows = [];
     private array $catalog = [];
     private array $blocks = [];
@@ -29,6 +30,28 @@ class MachineJsonProvisionTest extends TestCase
         Http::swap(new \Illuminate\Http\Client\Factory()); Http::preventStrayRequests();
     }
     public static function providers(): array { return [['digitalocean'], ['vultr']]; }
+
+    #[DataProvider('providers')]
+    public function test_only_supported_creation_receipts_can_retain_a_login(string $provider): void
+    {
+        $this->setUpInMemoryDatabase();
+        (require base_path('database/migrations/2026_11_05_170000_create_machine_cloud_tables.php'))->up();
+        (require base_path('database/migrations/2026_12_03_000002_create_machine_instance_logins.php'))->up();
+        [$account, , $client, $request] = $this->fixture($provider);
+        $account->forceFill(['name' => 'sandbox', 'revision' => 1])->save();
+        $vault = app(\App\Services\ServerMachine\Cloud\MachineInstanceLogins::class);
+        if ($provider === 'vultr') $vault->preference($account->fresh(), 1, true);
+        else $this->code('retention_unavailable', fn () => $vault->preference($account->fresh(), 1, true));
+        $account->refresh(); $now = time();
+        $client->reconcile($account, $request, $now);
+        $table = \Illuminate\Support\Facades\DB::table('v2_machine_instance_login');
+        $this->assertSame(0, $table->count());
+        config(['machine_provision.allow_live' => true]);
+        $receipt = $client->create($account, $request, $now);
+        $this->assertSame(1, $this->posts); $this->assertArrayNotHasKey('default_password', $receipt);
+        $this->assertSame($provider === 'vultr' ? 1 : 0, $table->count());
+        $this->assertStringNotContainsString('never-export-this', (string) $table->value('ciphertext'));
+    }
 
     private function fixture(string $provider): array
     {

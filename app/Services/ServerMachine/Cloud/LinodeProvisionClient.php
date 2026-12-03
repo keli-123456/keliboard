@@ -25,7 +25,7 @@ class LinodeProvisionClient extends LinodeClient implements ProvisionClient
         self::assertMetadataSize($encoded);
         return ['label' => 'keli-' . str_replace('-', '', $id), 'region' => $plan['region'], 'type' => $plan['size'],
             'image' => $plan['image'], 'tags' => [$marker], 'booted' => true, 'backups_enabled' => false,
-            'authorized_keys' => $plan['authorized_keys'], 'root_pass' => bin2hex(random_bytes(20)) . 'aA9!',
+            'authorized_keys' => $plan['authorized_keys'],
             'metadata' => ['user_data' => $encoded]];
     }
     public function preflight(MachineCloudAccount $account, array $plan): void
@@ -51,6 +51,9 @@ class LinodeProvisionClient extends LinodeClient implements ProvisionClient
         if (config('machine_provision.allow_live') !== true && !MachineFailoverOperatorPermit::allowsCreate($account, $request, $since))
             throw new CloudException('provisioning_disabled');
         self::assertMetadataSize($request['metadata']['user_data'] ?? null);
+        // Generate only at dispatch. Never promote a password from a legacy persisted request into custody.
+        $newRequest = !array_key_exists('root_pass', $request);
+        if ($newRequest) $request['root_pass'] = bin2hex(random_bytes(20)) . 'aA9!';
         try {
             $response = Http::withToken($account->credentials['api_token'])->acceptJson()->withoutRedirecting()
                 ->connectTimeout(3)->timeout(15)->post('https://api.linode.com/v4/linode/instances', $request);
@@ -71,8 +74,10 @@ class LinodeProvisionClient extends LinodeClient implements ProvisionClient
         try {
             $row = $response->json();
             if (!$this->matches($row, $request, $since)) throw new CloudException('identity_changed');
-            return $this->normalize($row);
+            $snapshot = $this->normalize($row);
         } catch (\Throwable) { throw $failure(); }
+        if ($newRequest) app(MachineInstanceLogins::class)->retain($account, $snapshot, $request['root_pass']);
+        return $snapshot;
     }
 
     public function reconcile(MachineCloudAccount $account, array $request, int $since): ?array

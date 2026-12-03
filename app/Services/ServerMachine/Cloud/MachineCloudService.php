@@ -48,7 +48,9 @@ class MachineCloudService
         $latest = Task::query()->whereIn('id', $resources->pluck('last_task_id')->filter())->get()->keyBy('id');
         $groups = app(MachineCloudGroupService::class);
         $credentialHealth = app(MachineCloudCredentialHealth::class);
+        $counts = Resource::query()->selectRaw('account_id, COUNT(*) AS n')->groupBy('account_id')->pluck('n', 'account_id');
         return ['available' => true, 'providers' => self::PROVIDERS, 'accounts' => Account::query()->orderBy('id')->get()->map(fn ($account) => $account->toArray()
+                + ['instance_count' => (int) ($counts[$account->id] ?? 0)]
                 + ($credentialHealth->available() ? ['credential_health' => $credentialHealth->status($account)] : [])),
             'credential_health_available' => $credentialHealth->available(),
             'provision_limits_available' => Schema::hasColumn('v2_machine_cloud_account', 'provision_limits'),
