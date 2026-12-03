@@ -46,6 +46,11 @@ class MachineInstanceOwnership
         $peers = $this->siblings($machine, $policy->id);
         $known = $owned->concat($peers);
         $allowed = $known->pluck('installation_id')->all(); if ($candidate !== null) $allowed[] = $candidate;
+        if (Schema::hasColumn('v2_machine_failover_service', 'pending_members')) {
+            $staged = MachineFailoverPendingSource::siblingInstallations($policy, $machine);
+            if ($candidate !== null && in_array($candidate, $staged, true)) throw new CloudException('ownership_mismatch');
+            $allowed = array_merge($allowed, $staged);
+        }
         if ($candidate !== null && $peers->contains('installation_id', $candidate)) throw new CloudException('ownership_mismatch');
         if (MachineCloudResource::query()->where('machine_id', $policy->machine_id)->whereNotIn('id', $known->pluck('resource_id')->filter())->exists()) throw new CloudException('machine_in_use');
         if (Schema::hasTable('v2_machine_dns_binding') && DB::table('v2_machine_dns_binding')->where('machine_id', $policy->machine_id)->exists()) throw new CloudException('machine_in_use');

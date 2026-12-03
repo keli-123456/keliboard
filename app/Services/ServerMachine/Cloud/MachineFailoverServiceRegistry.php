@@ -66,7 +66,18 @@ class MachineFailoverServiceRegistry
             ? MachineOwnedInstance::query()->whereIn('active_policy_id', $lookup->keys())->where('status', 'active')
                 ->get(['active_policy_id', 'policy_revision', 'installation_id'])->groupBy('active_policy_id') : collect();
         $run = Run::query()->where('service_id', $service->id)->latest('created_at')->latest('id')->first();
-        return $service->toArray() + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
+        $view = $service->toArray();
+        $firstIds = array_column($service->pending_members ?? [], 'first_task_id');
+        if ($firstIds) {
+            $tasks = \App\Models\MachineProvisionTask::query()->whereIn('id', $firstIds)->get(['id','status','dispatched_at'])->keyBy('id');
+            foreach ($view['pending_members'] as &$entry) {
+                if (!isset($entry['first_task_id'])) continue;
+                $task = $tasks->get($entry['first_task_id']);
+                $entry['first_status'] = $task?->status ?? 'needs_review';
+                $entry['first_locked'] = !$task || $task->dispatched_at || !in_array($task->status, ['failed','cancelled'], true);
+            }
+        }
+        return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => Schema::hasTable('v2_machine_failover_dns_set') ? \App\Models\MachineFailoverDnsSet::query()->where('service_id', $service->id)->count() : 0,
             'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor) {
                 $policy = $policies->get($member->policy_id);
@@ -108,7 +119,7 @@ class MachineFailoverServiceRegistry
         if (!is_array($input['members'] ?? null) || !array_is_list($input['members']) || count($input['members']) > 10) throw new CloudException('invalid_members');
         if (isset($input['id']) && (!is_int($input['id']) || $input['id'] < 1 || !is_int($input['expected_revision'] ?? null))) throw new CloudException('config_changed');
         [$view, $newlyEnabled] = $this->locked(fn () => DB::transaction(function () use ($input, $admin, $name, $cap, $monitor) {
-            $this->actor($admin); $service = isset($input['id']) ? Service::query()->findOrFail($input['id']) : new Service();
+            $this->actor($admin); $service = isset($input['id']) ? Service::query()->lockForUpdate()->findOrFail($input['id']) : new Service();
             if ($service->exists && $service->revision !== $input['expected_revision']) throw new CloudException('config_changed');
             if (count($input['members']) + count($service->pending_members ?? []) > 10) throw new CloudException('invalid_members');
             if (!$service->exists && Service::query()->count() >= 50) throw new CloudException('limit_reached');
@@ -144,6 +155,8 @@ class MachineFailoverServiceRegistry
                 if (!isset($machines[$pending['policy']['machine_id']])) throw new CloudException('member_in_use');
             }
             $removed = $service->exists ? Member::query()->where('service_id', $service->id)->whereNotIn('policy_id', array_keys($seen)) : null;
+            if ($removed && (clone $removed)->whereIn('policy_id', Policy::query()->select('id')
+                ->where('slot', 'like', MachineFailoverPendingSource::SLOT_PREFIX . '%'))->exists()) throw new CloudException('member_audit_retained');
             if ($removed && Schema::hasTable('v2_machine_failover_dns_slot') && \App\Models\MachineFailoverDnsSlot::query()
                 ->whereIn('member_id', (clone $removed)->select('id'))->exists()) throw new CloudException('dns_member_in_use');
             if ($removed && (clone $removed)->exists() && (Run::query()->where('service_id', $service->id)->exists() || $this->nativeHistory($service->id))) throw new CloudException('member_audit_retained');
@@ -195,6 +208,7 @@ class MachineFailoverServiceRegistry
         $target = $this->memberTarget($id, $revision, $policyId, $pendingId);
         if ($pendingId !== null) {
             $pos = $this->pendingPosition($target->pending_members ?? [], $input);
+            if (isset($target->pending_members[$pos]['first_task_id'])) throw new CloudException('task_active');
             if ($target->pending_members[$pos]['policy']['machine_id'] !== ($draft['machine_id'] ?? null)) throw new CloudException('config_changed');
             $this->assertPendingPeersOwned($id, $draft['machine_id']);
         }
@@ -206,6 +220,7 @@ class MachineFailoverServiceRegistry
                 $this->assertPendingPeersOwned($id, $policy->machine_id);
                 $rows = $service->pending_members ?? [];
                 $pos = $this->pendingPosition($rows, $input);
+                if (isset($rows[$pos]['first_task_id'])) throw new CloudException('task_active');
                 $draft = $input['policy'];
                 unset($draft['existing_source_proof']);
                 if ($rows[$pos]['policy'] != app(MachineFailoverPolicyService::class)->pendingTemplate($draft))
@@ -363,6 +378,9 @@ class MachineFailoverServiceRegistry
             if ($service->revision !== $input['expected_revision']) throw new CloudException('config_changed');
             $rows = $service->pending_members ?? [];
             $pos = isset($input['pending_id']) ? $this->pendingPosition($rows, $input) : null;
+            if ($pos !== null && isset($rows[$pos]['first_task_id']) && !\App\Models\MachineProvisionTask::query()
+                ->whereKey($rows[$pos]['first_task_id'])->whereNull('dispatched_at')->whereIn('status', ['failed','cancelled'])->exists())
+                throw new CloudException('task_active');
             if ($discard) array_splice($rows, $pos, 1);
             else {
                 $template = app(MachineFailoverPolicyService::class)->pendingTemplate($input['policy']);
@@ -408,8 +426,11 @@ class MachineFailoverServiceRegistry
     {
         $this->actor($admin); if (!$this->available()) throw new CloudException('migration_required');
         $this->locked(fn () => DB::transaction(function () use ($id, $revision, $admin) {
-            $this->actor($admin); $service = Service::query()->findOrFail($id);
+            $this->actor($admin); $service = Service::query()->lockForUpdate()->findOrFail($id);
             if ($service->revision !== $revision) throw new CloudException('config_changed');
+            if (array_column($service->pending_members ?? [], 'first_task_id')) throw new CloudException('service_in_use');
+            if (Member::query()->where('service_id', $id)->whereIn('policy_id', Policy::query()->select('id')
+                ->where('slot', 'like', MachineFailoverPendingSource::SLOT_PREFIX . '%'))->exists()) throw new CloudException('service_in_use');
             if (Schema::hasTable('v2_machine_failover_dns_set') && \App\Models\MachineFailoverDnsSet::query()->where('service_id', $id)->exists()) throw new CloudException('dns_set_in_use');
             if (Run::query()->where('service_id', $id)->exists() || $this->nativeHistory($id)) throw new CloudException('service_in_use');
             Member::query()->where('service_id', $id)->delete(); $service->delete();

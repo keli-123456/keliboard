@@ -87,6 +87,7 @@ class MachineFailoverRunner
     }
     public function workerOwns(Task $task): bool
     {
+        if (isset($task->payload['pending_source'])) return MachineFailoverOperatorPermit::current()?->allowsTask($task) === true;
         [$execution, $failure] = $this->provisionRoute($task);
         if ($failure !== null) { $this->recordBlockedProvision($task, $failure); return false; }
         if ($execution === null) return true;

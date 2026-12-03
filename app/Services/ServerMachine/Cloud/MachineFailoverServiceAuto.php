@@ -118,12 +118,13 @@ final class MachineFailoverServiceAuto
         if (!$row || !$row->enabled || (int) $row->generation !== $generation || $row->next_check_at <= now()->timestamp) return;
         $scope = DB::table(self::TABLE)->where('service_id', $row->service_id)->where('enabled', true)->where('generation', $row->generation);
         if (!(clone $scope)->where('scan_ticket', $ticket)->update(['scan_ticket' => null])) return;
-        $reason = null;
+        $reason = null; $scopeVerified = false;
         try {
             MachineFailoverOperatorPermit::requireEnabled();
             $this->registry->actor((int) $row->admin_id);
             $snapshot = $this->registry->snapshot((int) $row->service_id, (int) $row->service_revision);
             if (!hash_equals($row->context_hash, $this->registry->fingerprint($snapshot))) throw new CloudException('config_changed');
+            $scopeVerified = true;
             $observer = app(MachineFailoverObserver::class);
             $qualified = [];
             foreach ($snapshot['members'] as $member) {
@@ -150,6 +151,11 @@ final class MachineFailoverServiceAuto
             }
         } catch (CloudException $error) {
             $reason = preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
+        }
+        // A missing/failing probe belongs to that source, not to an unprovisioned sibling.
+        if ($scopeVerified && Schema::hasColumn('v2_machine_failover_service', 'pending_members')) {
+            $firstIssue = app(MachineFailoverPendingSource::class)->advance($row);
+            $reason ??= $firstIssue;
         }
         $completed = now()->timestamp;
         $scope->where('next_check_at', $row->next_check_at)->whereNull('scan_ticket')

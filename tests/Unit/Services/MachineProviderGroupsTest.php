@@ -16,6 +16,11 @@ use App\Services\ServerMachine\Cloud\MachineFailoverExistingSource;
 use App\Services\ServerMachine\Cloud\MachineFailoverPolicyService;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
 use App\Services\ServerMachine\Cloud\MachineProvisionService;
+use App\Services\ServerMachine\Cloud\DigitalOceanProvisionClient;
+use App\Services\ServerMachine\Cloud\MachineFailoverObserver;
+use App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto;
+use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
+use App\Services\ServerMachine\Cloud\MachineProvisionLimits;
 use App\Services\ServerMachine\Cloud\ProvisionPlan;
 use App\Services\ServerMachine\MachineAddressInventory;
 use Illuminate\Database\Schema\Blueprint;
@@ -105,7 +110,9 @@ class MachineProviderGroupsTest extends TestCase
                     ['id' => $this->fault === 'invalid_image_id' ? 'linode/ubuntu..24' : 'linode/ubuntu24.04', 'label' => 'Ubuntu 24.04 LTS',
                         'is_public' => true, 'deprecated' => false, 'status' => 'available', 'capabilities' => ['cloud-init']]]],
             'digitalocean' => ['regions' => [['slug' => 'sgp1', 'name' => 'Singapore', 'available' => true], ['slug' => 'ams3', 'name' => 'Amsterdam', 'available' => true]],
-                'sizes' => [['slug' => 's-1vcpu-1gb', 'available' => true, 'vcpus' => 1, 'memory' => 1024, 'disk' => 25, 'price_monthly' => 6, 'regions' => ['sgp1']]],
+                'sizes' => [['slug' => $this->fault === 'first_instance_catalog' ? 's-1vcpu-2gb' : 's-1vcpu-1gb',
+                    'available' => true, 'vcpus' => 1, 'memory' => $this->fault === 'first_instance_catalog' ? 2048 : 1024,
+                    'disk' => 25, 'price_monthly' => 6, 'regions' => ['sgp1']]],
                 'images' => [['slug' => 'debian-12-x64', 'name' => 'Debian 12', 'public' => true, 'status' => 'available', 'type' => 'base', 'regions' => ['sgp1'], 'min_disk_size' => 10],
                     ['slug' => null, 'name' => 'Private snapshot', 'public' => false]]],
             'vultr' => ['regions' => [['id' => 'sgp', 'city' => 'Singapore']],
@@ -218,6 +225,139 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame($before, $resource->fresh()->getRawOriginal()); self::assertSame($requests, count(Http::recorded()));
         $after = $registry->addSourceMember(array_replace($edit, ['mode' => 'discard', 'pending_revision' => 2]), $this->admin->id, true);
         self::assertNull($after['pending_members']); self::assertSame($a['members'], $after['members']); Bus::assertNothingDispatched();
+    }
+
+    public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready']]; }
+
+    #[DataProvider('firstScans')]
+    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario): void
+    {
+        foreach (['2026_11_07_140000_create_machine_failover_services', '2026_12_03_230000_scope_failover_members_to_independent_policies',
+            '2026_12_03_230001_add_failover_pending_member_templates', '2026_12_03_000001_create_machine_failover_service_auto',
+            '2026_12_03_000003_add_machine_failover_check_timing', '2026_11_07_160000_create_machine_credential_health'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        config(['machine_failover.operator_enabled' => true,
+            'queue.connections.redis_failover' => ['driver' => 'redis', 'retry_after' => 90, 'block_for' => null]]);
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $resource = $this->enrolledSource();
+        $service = $registry->save(['name' => '123'], $this->admin->id);
+        $sid = $service['id'];
+        $a = $registry->addSourceMember(['service_id' => $sid, 'expected_revision' => 1,
+            'policy' => array_replace($this->input($this->catalog()), ['name' => 'original', 'isolation_confirmed' => false])], $this->admin->id, true);
+        (require base_path('database/migrations/2026_11_09_180000_create_machine_failover_dns_sets.php'))->up();
+        $time = ['created_at' => time(), 'updated_at' => time()];
+        $set = DB::table('v2_machine_failover_dns_set')->insertGetId($time + ['service_id' => $sid, 'credential_id' => 99,
+            'credential_revision' => 1, 'provider' => 'aliyun', 'zone' => 'example.test', 'zone_name' => 'example.test',
+            'hostname' => 'original.example.test', 'scope' => str_repeat('f',64), 'ttl' => 600, 'updated_by' => $this->admin->id]);
+        DB::table('v2_machine_failover_dns_slot')->insert($time + ['set_id' => $set,'member_id' => $a['members'][0]['id'],
+            'type' => 'A', 'line' => 'default', 'marker' => 'original-record']);
+        $original = $resource->fresh()->getRawOriginal(); $scope = $registry->snapshot($sid, $a['revision']);
+        self::assertCount(1, $scope['dns_sets'][0]['slots']);
+        $this->fault = 'first_instance_catalog';
+        $request = ['service_id' => $sid, 'expected_revision' => $a['revision'], 'mode' => 'template',
+            'policy' => array_replace($this->input($this->catalog('digitalocean')), ['isolation_confirmed' => false, 'name' => '1231'])];
+        $child = $registry->addSourceMember($request, $this->admin->id, true)['pending_members'][0];
+        foreach (['2026_11_06_050000_create_machine_acceptance_tables', '2026_06_12_000002_create_v2_server_machine_release_table',
+            '2026_07_14_000001_add_binary_sha256_to_server_machine_release'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $binary = str_repeat('b', 64);
+        $release = \App\Models\ServerMachineRelease::query()->create(['version' => 'v1', 'binary_sha256' => $binary, 'sha256' => $binary,
+            'component' => 'kelinode-rs', 'platform' => 'linux-x86_64', 'manifest_path' => 'synthetic', 'archive_path' => 'synthetic']);
+        $auto = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $sid);
+        $tick = function (int $generation = 1) use ($auto, $sid) {
+            $ticket = bin2hex(random_bytes(16));
+            $auto->update(['next_check_at' => time() + 180, 'scan_ticket' => $ticket]);
+            app(MachineFailoverServiceAuto::class)->check($sid, $generation, $ticket);
+        };
+        $tick(); self::assertSame(0, Task::query()->count());
+        $auto->update(['enabled' => true, 'generation' => 1, 'service_revision' => $a['revision'], 'context_hash' => $registry->fingerprint($scope)]);
+        $observer = $this->createMock(MachineFailoverObserver::class);
+        $observer->method('observeRegistered')->with($a['members'][0]['policy_id'])->willReturn(['state' => 'healthy', 'threshold_reached' => false]);
+        app()->instance(MachineFailoverObserver::class, $observer);
+        $limits = $this->getMockBuilder(MachineProvisionLimits::class)->onlyMethods(['assertDispatch'])->getMock();
+        $limits->method('assertDispatch')->willReturnCallback(fn ($acct, $task) => $limits->assertAvailable($acct, $task->id));
+        app()->instance(MachineProvisionLimits::class, $limits);
+        $provider = $this->getMockBuilder(DigitalOceanProvisionClient::class)->onlyMethods(['preflight','create','instance','reconcile'])->getMock();
+        app()->instance(DigitalOceanProvisionClient::class, $provider);
+        $seen = 0; $remote = ['external_id' => '789', 'provider_created_at' => '2026-01-02T00:00:00Z', 'public_ips' => ['8.8.8.8'], 'status' => 'running'];
+        $provider->method('preflight')->willReturnCallback(function () use ($auto, $scenario) {
+            if ($scenario === 'disabled_during_preflight' && (int) (clone $auto)->value('generation') === 1)
+                $auto->update(['enabled' => false, 'generation' => 2]);
+            if ($scenario === 'lost_lock') {
+                // A competing worker committed dispatch after this worker had already read the queued task.
+                Task::query()->whereNull('dispatched_at')->update(['dispatched_at' => time(), 'status' => 'dispatching']);
+            }
+        });
+        $provider->method('create')->willReturnCallback(function ($account, $request, $since) use (&$seen, $scenario, $remote) {
+            self::assertTrue(MachineFailoverOperatorPermit::allowsCreate($account, $request, $since));
+            self::assertFalse(MachineFailoverOperatorPermit::allowsCreate($account, $request, $since));
+            self::assertSame(['sgp1','s-1vcpu-2gb','debian-12-x64'], [$request['region'],$request['size'],$request['image']]);
+            $seen++; if ($scenario === 'lost_receipt') throw new CloudException('outcome_uncertain');
+            return $remote;
+        });
+        $provider->method('reconcile')->willReturn($remote); $provider->method('instance')->willReturn($remote);
+        $tick();
+        self::assertSame(1, Task::query()->count(), (string) (clone $auto)->value('blocker'));
+        $task = Task::query()->sole();
+        self::assertSame($child['id'], $task->payload['pending_source']['id']);
+        if ($scenario === 'disabled_during_preflight') {
+            self::assertNull($task->dispatched_at); self::assertSame(0, $seen);
+            $tick(2); self::assertSame(0, $seen);
+            $auto->update(['enabled' => true, 'generation' => 3]);
+            $tick(3); self::assertSame('789', $task->fresh()->external_id, json_encode([$task->fresh()->status, $task->fresh()->reason, (clone $auto)->first()])); self::assertSame(1, $seen);
+        } elseif ($scenario === 'lost_lock') {
+            self::assertNotNull($task->dispatched_at); $tick(); $tick();
+            self::assertSame(0, $seen); self::assertSame('789', $task->fresh()->external_id);
+        } else {
+            self::assertSame(1, $seen, json_encode([$task->status,$task->reason,$task->evidence]));
+            self::assertSame($scenario === 'lost_receipt' ? null : '789', $task->external_id);
+            Bus::assertDispatched(\App\Jobs\MachineFailoverFirstInstanceJob::class, fn ($job) =>
+                $job->taskId === $task->id && $job->connection === 'redis_failover' && $job->queue === 'machine_failover_operator');
+            $this->code('task_active', fn () => $registry->addSourceMember($request + ['pending_id' => $child['id'], 'pending_revision' => 1], $this->admin->id));
+            $task->fill(['next_check_at' => 0])->save();
+            $job = new \App\Jobs\MachineFailoverFirstInstanceJob($task->id);
+            self::assertSame(['redis_failover','machine_failover_operator'], [$job->connection, $job->queue]);
+            $job->handle(app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class));
+            $tick(); $tick();
+            self::assertSame('789', $task->fresh()->external_id); self::assertSame(1, $seen);
+        }
+        self::assertSame(1, Task::query()->count()); self::assertSame($scope, $registry->snapshot($sid, $a['revision']));
+        self::assertSame($original, $resource->fresh()->getRawOriginal()); Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
+        self::assertFalse(config('machine_provision.allow_live')); self::assertFalse(config('machine_acceptance.allow_dns'));
+        if ($scenario !== 'ready') return;
+        // The existing source and the new child use one panel machine but independent installation IDs and credentials.
+        $policy = Policy::query()->findOrFail($a['members'][0]['policy_id']);
+        $source = $this->history($policy, $this->linode, 'accepted');
+        $source->fill(['external_id' => $resource->external_id, 'installation_id' => $resource->installation_id, 'provider_created_at' => $resource->provider_created_at,
+            'payload' => ['plan' => ['provider' => 'linode', 'account_id' => $this->linode->id,
+                'credential_pool' => ['provider' => 'linode', 'group_id' => $this->group->id]]]])->save();
+        $owned = \App\Models\MachineOwnedInstance::query()->create(['policy_id' => $policy->id, 'policy_revision' => $policy->revision,
+            'active_policy_id' => $policy->id, 'installation_id' => $source->installation_id, 'resource_id' => $resource->id, 'ip' => '8.8.4.4',
+            'task_id' => $source->id, 'status' => 'active', 'version' => 'v1', 'binary_sha256' => $binary, 'release_id' => $release->id]);
+        $oldOwned = $owned->fresh()->getRawOriginal();
+        DB::table('v2_server')->delete();
+        $now = time(); $secret = bin2hex(random_bytes(32)); $ip = '8.8.8.8';
+        $task->refresh()->fill(['callback_hash' => hash('sha256', $secret), 'dispatched_at' => $now - 20])->save();
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $secret, 'succeeded'));
+        $report = ['installation_id' => $task->installation_id, 'at' => $now, 'ips' => [['ip' => $ip, 'observed' => false]],
+            'runtime' => ['binary_sha256' => $binary, 'version' => 'v1', 'observation_session' => str_repeat('1',32),
+                'configured_nodes' => [], 'observation_uptime' => 100],
+            'report_streak' => ['at' => [$now-10,$now-5,$now], 'uptime'=>100, 'ipv4' => $ip]];
+        $inventory = $this->createMock(MachineAddressInventory::class);
+        app()->instance(MachineAddressInventory::class, $inventory);
+        $inventory->method('snapshots')->willReturn([$this->machine->id => [$task->installation_id => $report]]);
+        $inventory->method('probes')->willReturn([$task->installation_id => ['status' => 'reachable', 'checked_at' => $now,
+            'address_installation_id' => $task->installation_id,'addresses' => [$ip => ['status' => 'reachable']]]]);
+        app(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class)->assertExclusive($policy);
+        $tick();
+        self::assertSame('accepted', $task->fresh()->status, json_encode([$task->fresh()->reason, $auto->value('blocker'), $task->fresh()->evidence]));
+        $tick(); self::assertSame(1, $seen); self::assertSame(2, Task::query()->count()); self::assertSame(2, Resource::query()->count());
+        self::assertSame($scope, $registry->snapshot($sid, $a['revision']));
+        self::assertSame($oldOwned, $owned->fresh()->getRawOriginal()); self::assertSame($original, $resource->fresh()->getRawOriginal());
+        app(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class)->assertExclusive($policy);
+        self::assertNull(\App\Models\MachineFailoverService::query()->findOrFail($sid)->pending_members);
+        self::assertSame('1231', \App\Models\MachineFailoverMember::query()->where('machine_id', $this->machine->id)->where('enabled', false)->sole()->name);
+        self::assertSame(0, DB::table('v2_machine_owned_dns')->count()); Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
     }
 
     private function input(array $catalog): array

@@ -32,6 +32,7 @@ final class MachineFailoverAgentOnly
 
     public static function forTask(MachineProvisionTask $task): bool
     {
+        if (isset($task->payload['pending_source'])) return self::unbound($task->machine_id);
         if (isset($task->payload['initial_source'])) {
             if (!self::unbound($task->machine_id)) throw new CloudException('initial_source_scope_changed');
             return true;

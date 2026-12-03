@@ -95,27 +95,37 @@ class MachineProvisionService
         return $this->enqueue($input, $requestId, $admin, initial: $pin);
     }
 
-    private function enqueue(array $input, string $requestId, int $admin, ?int $replacementPlan = null, ?array $isolated = null,
-        ?string $attemptId = null, ?array $initial = null): array
+    public function queuePendingSource(array $input, array $pin): array
     {
-        if ($attemptId === null) $this->gate();
+        return $this->enqueue($input, substr(hash('sha256', 'first:' . $pin['id'] . ':' . $pin['revision']), 0, 32), $pin['admin'], pending: $pin);
+    }
+
+    private function enqueue(array $input, string $requestId, int $admin, ?int $replacementPlan = null, ?array $isolated = null,
+        ?string $attemptId = null, ?array $initial = null, ?array $pending = null): array
+    {
+        if ($pending !== null && MachineFailoverOperatorPermit::current()?->allowsPending($pending) !== true) throw new CloudException('initial_source_not_authorized');
+        if ($attemptId === null && $pending === null) $this->gate();
         if (!$this->available()) throw new CloudException('migration_required');
         if (!preg_match('/^[a-f0-9]{32}$/D', $requestId)) throw new CloudException('invalid_request_id');
         $plan = ProvisionPlan::normalize($input);
         $this->origin($plan);
         if ($plan['source_ref']) throw new CloudException('source_review_required');
-        if (isset($plan['credential_pool']) && $replacementPlan === null && $isolated === null && $attemptId === null && $initial === null) throw new CloudException('invalid_plan');
+        if ($pending === null && $attemptId === null && str_starts_with($plan['slot'], MachineFailoverPendingSource::SLOT_PREFIX))
+            throw new CloudException('initial_source_not_authorized');
+        if (isset($plan['credential_pool']) && $replacementPlan === null && $isolated === null && $attemptId === null && $initial === null && $pending === null) throw new CloudException('invalid_plan');
         return Cache::lock('machine-provision:slot:' . hash('sha256', $plan['machine_id'] . ':' . $plan['slot']), 120)
-            ->block(2, fn () => $this->quotaLocked($plan['provider'] ?? 'linode', fn () => $this->locked($plan['account_id'], function () use ($plan, $requestId, $admin, $replacementPlan, $isolated, $attemptId, $initial) {
+            ->block(2, fn () => $this->quotaLocked($plan['provider'] ?? 'linode', fn () => $this->locked($plan['account_id'], function () use ($plan, $requestId, $admin, $replacementPlan, $isolated, $attemptId, $initial, $pending) {
             $this->actor($admin);
             $attempt = $attemptId === null ? null : \App\Models\MachineFailoverAttempt::query()->findOrFail($attemptId);
-            $operator = MachineFailoverOperatorPermit::current()?->allowsAttempt($attempt) === true;
+            $permit = MachineFailoverOperatorPermit::current();
+            $operator = $permit?->allowsAttempt($attempt) === true || ($pending !== null && $permit?->allowsPending($pending) === true);
             $this->gate($operator);
             if (!$operator) $this->testMachine($plan['machine_id']);
             $key = hash('sha256', $admin . ':' . $requestId);
             $hash = hash('sha256', json_encode($plan, JSON_THROW_ON_ERROR));
             if ($isolated !== null) $hash = hash('sha256', $hash . ':' . json_encode($isolated, JSON_THROW_ON_ERROR));
             if ($initial !== null) $hash = hash('sha256', MachineIntentJson::encode([$hash, 'initial_source', $initial]));
+            if ($pending !== null) $hash = hash('sha256', MachineIntentJson::encode([$hash, 'pending_source', $pending]));
             $usdo1 = app()->bound(MachineUsdo1LaunchScope::class) ? app(MachineUsdo1LaunchScope::class) : null;
             if ($usdo1 && (!$attempt || $attempt->ordinal !== 1 || $plan['machine_id'] !== MachineUsdo1HandoverScope::MACHINE
                 || ($plan['provider'] ?? 'linode') !== 'linode'))
@@ -160,7 +170,7 @@ class MachineProvisionService
             $marker = 'keli-create-' . bin2hex(random_bytes(12));
             $data = $this->bootstrap->build($machine, $plan['panel_origin'], $id, $installation, $secret, $usdo1);
             $request = $provider->buildRequest($plan, $id, $marker, $data);
-            $task = DB::transaction(function () use ($id, $key, $admin, $account, $machine, $plan, $hash, $installation, $secret, $marker, $request, $replacement, $isolated, $attempt, $usdo1, $initial) {
+            $task = DB::transaction(function () use ($id, $key, $admin, $account, $machine, $plan, $hash, $installation, $secret, $marker, $request, $replacement, $isolated, $attempt, $usdo1, $initial, $pending) {
                 $replacementId = $replacement === null ? null : MachineReplacementTask::query()->create($replacement + [
                     'task_id' => $id, 'status' => 'queued', 'notice_event' => (string) Str::uuid(),
                     'steps' => [['state' => 'queued', 'reason' => null, 'created_at' => time()]],
@@ -171,6 +181,7 @@ class MachineProvisionService
                     'installation_id' => $installation, 'callback_hash' => hash('sha256', $secret), 'marker' => $marker,
                     'payload' => ['plan' => $plan, 'request' => $request] + ($isolated === null ? [] : ['isolated_acceptance' => $isolated])
                         + ($initial === null ? [] : ['initial_source' => $initial])
+                        + ($pending === null ? [] : ['pending_source' => $pending])
                         + ($usdo1 === null ? [] : ['usdo1_callback_origin' => $usdo1->origin,
                             'usdo1_callback_transport_sha256' => $usdo1->privateCallback->fingerprint()])
                         + ($attempt === null ? [] : ['coordinated_attempt' => $attempt->id]), 'status' => 'queued',
@@ -178,6 +189,11 @@ class MachineProvisionService
                 if ($replacementId !== null) $attributes['replacement_id'] = $replacementId;
                 $task = Task::query()->create($attributes);
                 if (!$task->exists) throw new CloudException('internal_failure');
+                if ($pending !== null) {
+                    app(MachineFailoverPendingSource::class)->assertTask($task, $pending, bind: true);
+                    DB::table('v2_machine_provision_step')->insert(['task_id' => $id,
+                        'state' => MachineFailoverPendingSource::STEP, 'reason' => '', 'created_at' => time()]);
+                }
                 if ($isolated !== null) app(MachineIsolatedAcceptance::class)->assertTask($task);
                 if ($initial !== null) {
                     app(MachineFailoverInitialSource::class)->assertTask($task);
@@ -259,11 +275,19 @@ class MachineProvisionService
                     if ($task->deadline_at <= $dispatchAt) throw new CloudException('deadline');
                     // Persist the boundary before POST; retries can only perform reconciliation.
                     $phase = 'dispatch';
-                    DB::transaction(function () use ($task, $dispatchAt) {
+                    $claimed = DB::transaction(function () use ($task, $dispatchAt, $permit) {
+                        if (isset($task->payload['pending_source'])) {
+                            $permit->fencePendingDispatch($task);
+                            // Even an expired Redis lock must not let two stale workers send the same POST.
+                            if (!Task::query()->whereKey($task->id)->whereNull('dispatched_at')->where('status', 'queued')
+                                ->update(['dispatched_at' => $dispatchAt])) return false;
+                        }
                         if (isset($task->payload['coordinated_attempt'])) app(MachineFailoverNativeBridge::class)->assertTask($task);
                         if (isset($task->payload['initial_source'])) app(MachineFailoverInitialSource::class)->assertTask($task);
                         $task->dispatched_at = $dispatchAt; $this->move($task, 'dispatching');
+                        return true;
                     });
+                    if (!$claimed) return;
                     try {
                         $phase = 'create';
                         $send = fn () => $provider->create($account, $payload['request'], $task->dispatched_at);
@@ -306,7 +330,7 @@ class MachineProvisionService
                 }
                 $phase = 'ipv4_probe';
                 $rows = $this->addresses->snapshots([$machine])[$machine->id] ?? [];
-                if (($agentOnly || MachineFailoverAgentOnly::plannedForTask($task))
+                if (($agentOnly || isset($task->payload['pending_source']) || MachineFailoverAgentOnly::plannedForTask($task))
                     && !MachineFailoverAgentOnly::consecutive($rows[$task->installation_id] ?? [], $task->dispatched_at, time(), $task->public_ips ?? [], $agentOnly)) {
                     $this->move($task, 'waiting_agent', null, ['reports' => $health]); $this->wait($task); return;
                 }
@@ -367,6 +391,7 @@ class MachineProvisionService
             if (in_array($task->status, Task::TERMINAL, true)) return false;
             if (isset($task->payload['coordinated_attempt'])) app(MachineFailoverNativeBridge::class)->assertTask($task, false);
             if (isset($task->payload['initial_source'])) app(MachineFailoverInitialSource::class)->assertTask($task);
+            if (isset($task->payload['pending_source'])) app(MachineFailoverPendingSource::class)->assertCallback($task);
             if ($usdo1) {
                 $grant = MachineFailoverHandoverGrant::query()->useWritePdo()->lockForUpdate()->find($usdo1->grant);
                 if (!$grant || $grant->service_id !== MachineUsdo1LaunchScope::SERVICE || $grant->admin_id !== $usdo1->admin
@@ -404,7 +429,7 @@ class MachineProvisionService
         $rows = Task::query()->whereNotIn('status', Task::TERMINAL)->where('next_check_at', '<=', time())
             ->whereNotExists(fn ($steps) => $steps->from('v2_machine_provision_step')
                 ->whereColumn('task_id', 'v2_machine_provision_task.id')->whereIn('state', [
-                    MachineFailoverRunner::PROVISION_ROUTE_BLOCKED, MachineFailoverInitialSource::STEP]))
+                    MachineFailoverRunner::PROVISION_ROUTE_BLOCKED, MachineFailoverInitialSource::STEP, MachineFailoverPendingSource::STEP]))
             ->orderBy('created_at')->limit(10)->get();
         foreach ($rows as $task) $this->dispatch($task);
         return ['queued' => $rows->count()];
@@ -516,6 +541,12 @@ class MachineProvisionService
     {
         // Initial sources are advanced by their scoped failover command, never the shared admin queue.
         if (isset($task->payload['initial_source'])) return;
+        if (isset($task->payload['pending_source'])) {
+            // Poll an already bound task on the dedicated worker, even for daily service checks.
+            if ($task->dispatched_at) \App\Jobs\MachineFailoverFirstInstanceJob::dispatch($task->id)
+                ->delay(now()->addSeconds($delay))->afterCommit();
+            return;
+        }
         if (app(MachineFailoverRunner::class)->wakeTask($task)) return;
         try { MachineProvisionJob::dispatch($task->id)->delay(now()->addSeconds($delay))->afterCommit(); }
         catch (\Throwable) {

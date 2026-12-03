@@ -29,7 +29,25 @@ final class MachineFailoverOperatorPermit
 
     private function __construct(private readonly string $phase, private readonly string $grant, private readonly ?string $execution,
         private readonly array $policies, private readonly array $plans, private readonly ?string $callback = null,
-        private readonly ?int $plannedMember = null, public readonly ?int $automaticGeneration = null) {}
+        private readonly ?int $plannedMember = null, public readonly ?int $automaticGeneration = null,
+        private readonly ?array $firstInstance = null) {}
+
+    public static function pending(array $pin, callable $work): mixed
+    {
+        self::requireEnabled();
+        return (new self('pending', '', null, [], [], automaticGeneration: $pin['generation'], firstInstance: $pin))->within($work);
+    }
+
+    public function allowsPending(array $pin): bool
+    {
+        return $this->phase === 'pending' && self::enabled() && $this->firstInstance === $pin;
+    }
+
+    public function fencePendingDispatch(Task $task): void
+    {
+        if ($this->phase !== 'pending') throw new CloudException('initial_source_not_authorized');
+        app(MachineFailoverPendingSource::class)->assertTask($task, $this->firstInstance, lock: true);
+    }
 
     public static function current(): ?self
     {
@@ -135,6 +153,10 @@ final class MachineFailoverOperatorPermit
 
     public static function forCallback(Task $task): ?self
     {
+        if ($pin = $task->payload['pending_source'] ?? null) {
+            app(MachineFailoverPendingSource::class)->assertCallback($task);
+            return new self('callback', '', null, [], [], callback: $task->id);
+        }
         $id = $task->payload['coordinated_attempt'] ?? null;
         if (!self::enabled() || !is_string($id) || !Schema::hasTable('v2_machine_failover_attempt')) return null;
         $attempt = Attempt::query()->useWritePdo()->find($id);
@@ -223,6 +245,10 @@ final class MachineFailoverOperatorPermit
     public function allowsTask(Task $task): bool
     {
         if ($this->phase === 'callback') return self::enabled() && $this->callback === $task->id;
+        if ($this->phase === 'pending' && isset($task->payload['pending_source'])) {
+            app(MachineFailoverPendingSource::class)->assertTask($task, $this->firstInstance);
+            return true;
+        }
         $id = $task->payload['coordinated_attempt'] ?? null;
         if (!$this->allows('queue') || !is_string($id)) return false;
         $attempt = Attempt::query()->useWritePdo()->find($id);
@@ -244,7 +270,7 @@ final class MachineFailoverOperatorPermit
         $scope = self::current(); $task = $scope?->creating;
         if (!$task || !$scope->allowsTask($task) || $account->id !== $task->account_id || $account->revision !== $task->account_revision
             || $since !== $task->dispatched_at || !MachineIntentJson::same($request, $task->payload['request'])) return false;
-        app(MachineFailoverNativeBridge::class)->assertTask($task);
+        if ($scope->phase !== 'pending') app(MachineFailoverNativeBridge::class)->assertTask($task);
         $scope->creating = null;
         return true;
     }
