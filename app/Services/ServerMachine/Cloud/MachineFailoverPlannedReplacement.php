@@ -124,7 +124,7 @@ final class MachineFailoverPlannedReplacement
         if ($source->status === 'absent') {
             $pin = app(MachineNativeDnsAdmission::class)->sourceForMember($member);
             $account = MachineCloudAccount::query()->useWritePdo()->findOrFail($pin['task']['account_id']);
-            app(MachineFailoverDeletedPair::class)->requireAbsent($account, $pin['task']['external_id']);
+            app(MachineFailoverDeletedPair::class)->recheckSource($account, Task::query()->useWritePdo()->findOrFail($source->task_id), $pin);
         }
         $managed = app(MachineFailoverManagedDns::class)->forRun($run->id);
         if (!MachineIntentJson::same($expected, $this->dnsBaseline($run->payload['snapshot'], $member->member_id, $managed)))

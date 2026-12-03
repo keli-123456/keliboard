@@ -52,6 +52,29 @@ class MachineCloudCredentialHealth
         if ($expected === null || $observed === null) throw new CloudException('account_identity_required');
         if (!hash_equals($expected, $observed)) throw new CloudException('credential_identity_changed');
     }
+    /** Read the original credential binding without registering or refreshing a shared identity. */
+    public function deletedPairBinding(Account $account, bool $lock = false): array
+    {
+        $token = $account->credentials['api_token'] ?? null;
+        if ($account->provider !== 'linode' || !is_string($token) || trim($token) === '' || !$this->available())
+            throw new CloudException('account_identity_required');
+        $row = DB::table('v2_machine_cloud_identity')->useWritePdo()->where('account_id', $account->id)
+            ->when($lock, fn ($q) => $q->lockForUpdate())->first(['provider', 'credential_key', 'identity_key', 'verified_at']);
+        if (!$row) throw new CloudException('account_identity_required');
+        $key = $this->credentialKey($account);
+        if ($row->provider !== 'linode' || !hash_equals($key, (string) $row->credential_key)
+            || ($row->identity_key === null && $row->verified_at !== null))
+            throw new CloudException('credential_identity_changed');
+        return ['credential' => $key, 'identity' => $row->identity_key];
+    }
+
+    public function deletedPairIdentity(Account $account, array $binding, array $live): string
+    {
+        $observed = $this->entity('linode', $live);
+        if ($binding['identity'] !== null && !hash_equals($binding['identity'], $observed))
+            throw new CloudException('credential_identity_changed');
+        return MachineFailoverHandoverEvidence::hash([$account->id, $account->revision, $binding['credential'], $observed]);
+    }
     private function contextKey(string $scope, Account $account, array $plan, string $intent): string
     {
         $value = match ($scope) {

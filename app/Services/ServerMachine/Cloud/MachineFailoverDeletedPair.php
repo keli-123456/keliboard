@@ -22,7 +22,8 @@ use Illuminate\Support\Str;
 /** Reconcile externally deleted instances. No provider write or queue dispatch belongs here. */
 final class MachineFailoverDeletedPair
 {
-    private const ORIGIN = 'managed_pair_absent_v1';
+    private const LEGACY_ORIGIN = 'managed_pair_absent_v1';
+    private const ORIGIN = 'managed_pair_absent_v2';
 
     public function __construct(private MachineFailoverServiceRegistry $registry, private MachineFailoverManagedDns $dns,
         private LinodeClient $linode, private MachineFailoverNativeBridge $bridge) {}
@@ -36,24 +37,24 @@ final class MachineFailoverDeletedPair
         $args = [$execution, $source, $candidate, $admin];
         $prior = Grant::query()->useWritePdo()->where('execution_id', $execution)->first();
         if ($prior && $prior->admin_id === $admin && $prior->released_at && $prior->writer_slot === null
-            && ($prior->closure_receipt['origin'] ?? null) === self::ORIGIN
+            && in_array($prior->closure_receipt['origin'] ?? null, [self::ORIGIN, self::LEGACY_ORIGIN], true)
             && ($prior->closure_receipt['ids'] ?? null) === [$source, $candidate]) return ['state' => 'closed', 'absence_reads' => 2];
         $first = $this->context(...$args);
-        $this->observe($first);
+        $authority = $this->observe($first);
         $at = now()->timestamp;
         Sleep::sleep(10);
         // Never hold a DB transaction open while waiting for the second provider observation.
-        $finish = function () use ($first, $args, $at, $admin, $apply) {
+        $finish = function () use ($first, $args, $at, $admin, $apply, $authority) {
             $current = $this->context(...$args);
             if ($current['hash'] !== $first['hash']) $this->changed();
-            $this->observe($current);
+            if ($this->observe($current) !== $authority) $this->changed();
             $end = now()->timestamp;
             if ($end - $at < 10 || $end - $at > 60) $this->changed();
             if (!$apply) return ['state' => 'verified', 'absence_reads' => 2];
-            DB::transaction(function () use ($args, $current, $at, $end, $admin) {
+            DB::transaction(function () use ($args, $current, $at, $end, $admin, $authority) {
                 $c = $this->context(...[...$args, true]);
                 if ($c['hash'] !== $current['hash'] || now()->timestamp - $end > 10) $this->changed();
-                $receipt = ['origin' => self::ORIGIN, 'ids' => $c['ids'], 'read_at' => [$at, $end],
+                $receipt = ['origin' => self::ORIGIN, 'ids' => $c['ids'], 'read_at' => [$at, $end], 'authority' => $authority,
                     'source_hash' => MachineFailoverHandoverEvidence::hash($c['pin']), 'member_id' => $c['member']->member_id,
                     'result' => 'source_and_candidate_confirmed_absent', 'dns_baseline' => $c['grant']->stop_receipt['baseline_sha256'],
                     'attempt_id' => $c['attempt']->id, 'previous_task_status' => $c['task']->status];
@@ -75,25 +76,42 @@ final class MachineFailoverDeletedPair
         $id = $task->evidence['absent_grant'] ?? null;
         $grant = is_string($id) ? Grant::query()->useWritePdo()->find($id) : null;
         if (!$grant?->released_at || $grant->writer_slot !== null || !is_string($grant->stop_receipt['managed_record_id'] ?? null)
-            || ($grant->closure_receipt['origin'] ?? null) !== self::ORIGIN
+            || !in_array($grant->closure_receipt['origin'] ?? null, [self::ORIGIN, self::LEGACY_ORIGIN], true)
             || ($grant->closure_receipt['ids'][0] ?? null) !== $task->external_id
             || ($grant->closure_receipt['source_hash'] ?? null) !== MachineFailoverHandoverEvidence::hash($pin))
             throw new CloudException('native_source_identity_changed');
         return $grant;
     }
 
-    private function observe(array $c): void
+    private function observe(array $c): array
     {
-        foreach ($c['ids'] as $index => $id) $this->requireAbsent($c['accounts'][$index], $id);
+        $pins = [];
+        foreach ($c['ids'] as $index => $id) {
+            $pins[] = app(LinodeFailoverCostClient::class)->deletedPairAuthority($c['accounts'][$index], $c['bindings'][$index]);
+            $this->requireInstanceMissing($c['accounts'][$index], $id);
+        }
+        if ($c['accounts'][0]->id === $c['accounts'][1]->id && $pins[0] !== $pins[1]) $this->changed();
         $review = $this->dns->review($c['grant']->only(['service_id', 'service_revision', 'context_hash']), $c['member']->member_id);
         if (!MachineIntentJson::same($c['binding']->payload['pin'], $review['pin'])
             || ($c['grant']->stop_receipt['baseline_sha256'] ?? null) !== $review['baseline_sha256']) $this->changed();
+        return $pins;
     }
 
-    public function requireAbsent(Account $account, string $id): void
+    public function recheckSource(Account $account, Task $sourceTask, array $pin): void
     {
-        // A restricted user's 404 can mean hidden rather than deleted.
-        if (!app(LinodeFailoverCostClient::class)->authority($account)) throw new CloudException('provider_scope_unverified');
+        $receipt = self::absentReceipt($sourceTask, $pin)->closure_receipt;
+        $client = app(LinodeFailoverCostClient::class);
+        if ($receipt['origin'] === self::LEGACY_ORIGIN) {
+            if (!$client->authority($account)) throw new CloudException('provider_scope_unverified');
+        } else {
+            $binding = app(MachineCloudCredentialHealth::class)->deletedPairBinding($account);
+            if (($receipt['authority'][0] ?? null) !== $client->deletedPairAuthority($account, $binding)) $this->changed();
+        }
+        $this->requireInstanceMissing($account, $sourceTask->external_id);
+    }
+
+    private function requireInstanceMissing(Account $account, string $id): void
+    {
         try { $this->linode->instance($account, $id); }
         catch (CloudRequestFailure $e) {
             if (($e->decision['http_status'] ?? null) === 404 && ($e->decision['kind'] ?? null) === 'resource_missing') return;
@@ -152,10 +170,12 @@ final class MachineFailoverDeletedPair
             || $resource->active_task_id || $resource->armed || $resource->auto_boot
             || $resource->machine_authority !== $task->machine_authority || $oldResource->id === $resource->id) $this->changed();
         $ids = [$source, $candidate];
+        $health = app(MachineCloudCredentialHealth::class);
+        $bindings = array_map(fn ($a) => $health->deletedPairBinding($a, $lock), $accounts);
         $hash = MachineFailoverHandoverEvidence::hash([$ids, $pin, $grant->id, $grant->context_hash, $binding->proof_hash,
-            $rt->generation, $attempt->id, $member->id, $task->id, $next->id, $resource->id, $account->revision, $task->installation_id]);
+            $rt->generation, $attempt->id, $member->id, $task->id, $next->id, $resource->id, $account->revision, $task->installation_id, $bindings]);
         return compact('ids', 'hash', 'pin', 'member', 'attempt', 'grant', 'binding', 'task', 'owner', 'sourceTask',
-            'oldResource', 'next', 'resource', 'accounts');
+            'oldResource', 'next', 'resource', 'accounts', 'bindings');
     }
 
     private function changed(): never { throw new CloudException('deleted_pair_scope_changed'); }

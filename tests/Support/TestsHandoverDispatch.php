@@ -667,10 +667,14 @@ trait TestsHandoverDispatch
 
     public static function managedEnrollmentCases(): array { return [[false], [true]]; }
 
-    public static function externalDeletionCases(): array { return ['absent' => [false], 'source reappears before create' => [true]]; }
+    public static function externalDeletionCases(): array
+    {
+        return ['absent' => [false], 'source reappears before create' => [true], 'original credential without identity history' => [false, true],
+            'live account changes before next create' => [false, true, true]];
+    }
 
     #[DataProvider('externalDeletionCases')]
-    public function test_external_deletion_of_both_instances_only_releases_a_finished_pre_dns_manual_run(bool $reappears): void
+    public function test_external_deletion_of_both_instances_only_releases_a_finished_pre_dns_manual_run(bool $reappears, bool $legacy = false, bool $changedAccount = false): void
     {
         [$service, $source, $operator, $member] = $this->plannedOperator();
         $this->handoverSchema();
@@ -695,10 +699,12 @@ trait TestsHandoverDispatch
         Carbon::setTestNow(Carbon::createFromTimestamp($grant->expires_at + 1));
         $ids = [$source['source']->fresh()->external_id, $task->external_id];
         $calls = []; $responses = [];
+        $changeOnSecondRead = false;
         $client = $this->createStub(LinodeClient::class);
-        $client->method('instance')->willReturnCallback(function ($account, $id) use (&$calls, &$responses, $task, $source, $ids) {
+        $client->method('instance')->willReturnCallback(function ($account, $id) use (&$calls, &$responses, &$changeOnSecondRead, $task, $source, $ids) {
             self::assertSame($id === $ids[0] ? $source['source']->account_id : $task->account_id, $account->id);
             $calls[] = $id;
+            if ($changeOnSecondRead && count($calls) === 2) $this->mode = 'changed_account';
             $response = array_shift($responses) ?? 404;
             if ($response === 200) return ['external_id' => $id];
             throw new CloudRequestFailure(['code' => 'fixture_cloud_error', 'http_status' => $response,
@@ -717,12 +723,35 @@ trait TestsHandoverDispatch
             $this->code('deleted_pair_scope_changed', fn () => $recovery->reconcile(...[...$args, true]));
             Runtime::query()->whereKey($run)->update(['lease_until' => null]);
             self::assertSame([], $calls);
-            $restricted = $this->createStub(\App\Services\ServerMachine\Cloud\LinodeFailoverCostClient::class);
-            $restricted->method('authority')->willReturn(false);
-            app()->instance(\App\Services\ServerMachine\Cloud\LinodeFailoverCostClient::class, $restricted);
+            $this->mode = 'restricted_account';
             $this->code('provider_scope_unverified', fn () => $recovery->reconcile(...[...$args, true]));
             self::assertSame([], $calls);
-            app()->forgetInstance(\App\Services\ServerMachine\Cloud\LinodeFailoverCostClient::class);
+            $this->mode = '';
+            $binding = DB::table('v2_machine_cloud_identity')->where('account_id', $source['source']->account_id);
+            $originalBinding = (array) $binding->first();
+            $binding->update(['identity_key' => str_repeat('a', 64), 'verified_at' => time() - 172800]);
+            $this->code('credential_identity_changed', fn () => $recovery->reconcile(...[...$args, true]));
+            $binding->update(['identity_key' => null, 'verified_at' => null, 'credential_key' => str_repeat('b', 64)]);
+            $this->code('credential_identity_changed', fn () => $recovery->reconcile(...[...$args, true]));
+            $binding->delete();
+            $this->code('account_identity_required', fn () => $recovery->reconcile(...[...$args, true]));
+            $binding->insert($originalBinding);
+            self::assertSame([], $calls);
+            if ($legacy) {
+                DB::table('v2_machine_cloud_identity')->whereIn('account_id', [$source['source']->account_id, $task->account_id])
+                    ->update(['identity_key' => null, 'verified_at' => null]);
+                $identityRows = fn () => DB::table('v2_machine_cloud_identity')->orderBy('account_id')->get()->map(fn ($row) => (array) $row)->all();
+                $beforeClosure = $identityRows();
+                $this->code('account_identity_required', fn () => app(\App\Services\ServerMachine\Cloud\LinodeFailoverCostClient::class)
+                    ->authority(\App\Models\MachineCloudAccount::findOrFail($source['source']->account_id)));
+                $changeOnSecondRead = true;
+                $responses = [];
+                $this->code('deleted_pair_scope_changed', fn () => $recovery->reconcile(...[...$args, true]));
+                self::assertSame(1, $grant->fresh()->writer_slot);
+                $changeOnSecondRead = false;
+                $this->mode = '';
+                $responses = [403];
+            }
             $this->code('fixture_cloud_error', fn () => $recovery->reconcile(...[...$args, true]));
             $responses = [404, 404, 404, 200];
             $this->code('instance_still_present', fn () => $recovery->reconcile(...[...$args, true]));
@@ -739,6 +768,23 @@ trait TestsHandoverDispatch
             self::assertSame('closed', $recovery->reconcile(...[...$args, true])['state']);
             self::assertSame([...$ids, ...$ids], $calls);
             self::assertNull($grant->fresh()->writer_slot);
+            if ($legacy) {
+                self::assertSame($beforeClosure, $identityRows());
+                $sourceTask = $source['source']->fresh();
+                $account = \App\Models\MachineCloudAccount::findOrFail($sourceTask->account_id);
+                $savedReceipt = $grant->refresh()->closure_receipt;
+                $sourcePin = app($admission)->sourceForMember(Member::query()->sole());
+                $recheck = fn () => $recovery->recheckSource($account, $sourceTask, $sourcePin);
+                $noAuthority = $savedReceipt;
+                unset($noAuthority['authority']);
+                $grant->fill(['closure_receipt' => $noAuthority])->save();
+                $this->code('deleted_pair_scope_changed', $recheck);
+                $noAuthority['origin'] = 'managed_pair_absent_v1';
+                $grant->fill(['closure_receipt' => $noAuthority])->save();
+                $this->code('account_identity_required', $recheck);
+                $grant->fill(['closure_receipt' => $savedReceipt])->save();
+                self::assertSame([...$ids, ...$ids], $calls);
+            }
             self::assertSame('released', Attempt::query()->sole()->status);
             self::assertSame('cancelled', $task->fresh()->status);
             self::assertSame(2, MachineOwnedInstance::query()->where('status', 'absent')->count());
@@ -748,6 +794,7 @@ trait TestsHandoverDispatch
             self::assertSame(0, $this->dnsWrites);
             Carbon::setTestNow();
             $this->operatorConsumer(true);
+            Task::query()->whereKey($task->id)->update(['created_at' => time() - 86400]);
             $view = $preview();
             self::assertNull($view['blocker'], json_encode($view));
             self::assertNotEmpty($view['confirmation']);
@@ -758,7 +805,6 @@ trait TestsHandoverDispatch
             $source['source']->fill(['evidence' => $evidence])->save();
             app()->forgetInstance(LinodeClient::class);
             foreach ($ids as $id) unset($this->remote[(int) $id]);
-            Task::query()->whereKey($task->id)->update(['created_at' => time() - 86400]);
             $view = $preview();
             $again = $operator->start($service['id'], $view['confirmation'], $admin);
             self::assertSame($again, $operator->start($service['id'], $view['confirmation'], $admin));
@@ -766,8 +812,9 @@ trait TestsHandoverDispatch
                 $this->remote[(int) $ids[0]] = ['id' => (int) $ids[0], 'status' => 'running', 'created' => '2020-01-01T00:00:00',
                     'ipv4' => [$source['sourceIp']], 'label' => 'external', 'backups' => ['enabled' => false]];
             }
+            if ($changedAccount) $this->mode = 'changed_account';
             Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
-            if ($reappears) {
+            if ($reappears || $changedAccount) {
                 self::assertCount(1, $this->posts);
                 self::assertSame(0, $this->dnsWrites);
                 self::assertSame(0, $this->candidateDeletes);

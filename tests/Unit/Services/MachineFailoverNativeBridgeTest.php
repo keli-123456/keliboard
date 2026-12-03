@@ -630,8 +630,8 @@ class MachineFailoverNativeBridgeTest extends TestCase
                     if (str_starts_with($this->mode, 'unknown')) return Http::response([], 503);
                     return Http::response($row);
                 }
-                if (str_ends_with($url, '/v4/account')) return Http::response(['euuid' => 'fixture-account-' . substr(hash('sha256', $request->header('Authorization')[0]), 0, 16)]);
-                if (str_ends_with($url, '/profile/grants')) return Http::response('', 204);
+                if (str_ends_with($url, '/v4/account')) return Http::response(['euuid' => $this->mode === 'changed_account' ? 'different-fixture-account' : 'fixture-account-' . substr(hash('sha256', $request->header('Authorization')[0]), 0, 16)]);
+                if (str_ends_with($url, '/profile/grants')) return $this->mode === 'restricted_account' ? Http::response(['linode' => []]) : Http::response('', 204);
                 $catalogPath = parse_url($url, PHP_URL_PATH);
                 $catalog = [
                     '/v4/regions' => [['id' => 'sg-sin-2', 'status' => 'ok', 'site_type' => 'core', 'capabilities' => ['Linodes', 'Metadata']]],

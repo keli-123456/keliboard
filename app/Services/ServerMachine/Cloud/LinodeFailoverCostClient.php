@@ -10,6 +10,18 @@ class LinodeFailoverCostClient extends LinodeClient implements FailoverCostClien
     public function authority(Account $account): bool
     {
         app(MachineCloudCredentialHealth::class)->assertAccountIdentity($account, $this->request($account, 'GET', '/account'));
+        return $this->unrestricted($account);
+    }
+
+    public function deletedPairAuthority(Account $account, array $binding): string
+    {
+        $pin = app(MachineCloudCredentialHealth::class)->deletedPairIdentity($account, $binding, $this->request($account, 'GET', '/account'));
+        if (!$this->unrestricted($account)) throw new CloudException('provider_scope_unverified');
+        return $pin;
+    }
+
+    private function unrestricted(Account $account): bool
+    {
         try {
             $response = Http::withToken($account->credentials['api_token'])->acceptJson()->withoutRedirecting()->connectTimeout(3)->timeout(5)
                 ->get('https://api.linode.com/v4/profile/grants');
