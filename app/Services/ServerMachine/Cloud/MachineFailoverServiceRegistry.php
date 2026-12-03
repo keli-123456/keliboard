@@ -44,7 +44,11 @@ class MachineFailoverServiceRegistry
                 'used_service_id' => $members->get($policy->id)?->service_id])->all();
         $services = Service::query()->orderBy('id')->limit(50)->get();
         $activity = app(MachineFailoverServiceActivity::class)->overview($services->modelKeys());
-        $result['services'] = $services->map(fn ($service) => $this->present($service) + ['activity' => $activity[$service->id] ?? null])->all();
+        $result['service_auto_available'] = app(MachineFailoverServiceAuto::class)->available();
+        $auto = $result['service_auto_available'] ? DB::table(MachineFailoverServiceAuto::TABLE)
+            ->whereIn('service_id', $services->modelKeys())->get()->keyBy('service_id') : collect();
+        $result['services'] = $services->map(fn ($service) => $this->present($service) + ['activity' => $activity[$service->id] ?? null,
+            'automatic' => MachineFailoverServiceAuto::present($auto->get($service->id))])->all();
         return $result;
     }
     public function present(Service $service): array

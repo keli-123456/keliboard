@@ -110,6 +110,8 @@ class WorkMachineFailoverOperator extends Command
             if (!Cache::put(Queue::OPERATOR_HEARTBEAT, $owner, Queue::OPERATOR_HEARTBEAT_SECONDS))
                 throw new RuntimeException('operator_heartbeat_unavailable');
             $lastHeartbeat = time();
+            try { app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto::class)->schedule(); }
+            catch (Throwable $error) { $journal->workerError($error); }
         });
         $app->instance('events', $events);
         if ($directBinding !== null) $app->instance(DispatcherContract::class, $events);

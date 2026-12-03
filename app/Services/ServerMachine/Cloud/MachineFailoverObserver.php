@@ -71,6 +71,12 @@ class MachineFailoverObserver
         return $result;
     }
 
+    public function observeRegistered(int $id): array
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        return $this->recordObservation($id, operator: true);
+    }
+
     private function recordObservation(int $id, bool $operator = false): array
     {
         if (!$this->available()) throw new CloudException('migration_required');

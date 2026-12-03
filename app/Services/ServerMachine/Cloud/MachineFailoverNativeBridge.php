@@ -69,6 +69,40 @@ class MachineFailoverNativeBridge
         return $this->enroll($result, true);
     }
 
+    public function startAutomatic(int $service, int $generation, int $planId): array
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $result = $this->registry->locked(fn () => DB::transaction(function () use ($service, $generation, $planId) {
+            $row = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $service)->lockForUpdate()->first();
+            if (!$row || !$row->enabled || (int) $row->generation !== $generation) throw new CloudException('automatic_disabled');
+            $admin = (int) $row->admin_id; $revision = (int) $row->service_revision;
+            $this->registry->actor($admin);
+            $snapshot = $this->registry->snapshot($service, $revision);
+            if (!hash_equals($row->context_hash, $this->registry->fingerprint($snapshot))) throw new CloudException('config_changed');
+            $plan = Plan::query()->findOrFail($planId);
+            $member = collect($snapshot['members'])->firstWhere('policy_id', $plan->policy_id);
+            if (!$member || $plan->status !== 'blocked' || $member['policy_revision'] !== $plan->policy_revision
+                || !app(MachineFailoverServiceAuto::class)->freshEpisode($plan, $row, $member['policy']['failure_threshold']))
+                throw new CloudException('replacement_evidence_changed');
+            $episode = $plan->evidence['episode_key'] ?? null;
+            if (!is_string($episode) || $this->claimsEpisode($episode)) throw new CloudException('replacement_episode_used');
+            $request = substr($this->hash(['service_auto', $service, $generation, $episode]), 0, 32);
+            $managed = app(MachineFailoverManagedDns::class)->find($service);
+            if ($managed?->id !== $row->binding_id) throw new CloudException('managed_dns_scope_changed');
+            if ($managed) {
+                $grant = app(MachineFailoverHandover::class)->openManaged($managed, $snapshot, $admin, $member['id'], $request, null, $generation);
+                $release = $grant->release['id'];
+            } else {
+                [$grant, $release] = app(MachineFailoverOperator::class)->grant($service, $revision, $admin, $row->context_hash);
+            }
+            $grant->fill(['stop_receipt' => $grant->stop_receipt + ['automatic_generation' => $generation]])->save();
+            return MachineFailoverOperatorPermit::start($grant->id, $service, $revision, $release, $admin, [$planId],
+                fn () => $this->persistStart($service, $revision, [$planId], $release, $request, $admin, null, $grant->id, null),
+                automaticGeneration: $generation);
+        }));
+        return $this->enroll($result, true);
+    }
+
     private function persistStart(int $service, int $revision, array $planIds, int $releaseId, string $request, int $admin,
         ?array $admission, ?string $handoverGrantId, ?array $planned): array
     {
@@ -160,6 +194,7 @@ class MachineFailoverNativeBridge
                     + ($workflow === MachineFailoverWorkflow::READINESS ? ['workflow' => $workflow] : []) + ($sources ? ['dns_sources' => $sources] : [])
                     + ($admission === null ? [] : ['admission' => $admission])
                     + ($operator ? ['launch_mode' => MachineFailoverOperatorPermit::MODE] : [])
+                    + ($operator?->automaticGeneration !== null ? ['automatic_generation' => $operator->automaticGeneration] : [])
                     + ($handoverGrantId === null ? [] : ['handover_grant_id' => $handoverGrantId]),
                 'deadline_at' => min(time() + 1200, $handoverExpiry ?? PHP_INT_MAX)]);
             foreach ($rows as $row) Member::query()->create($row + ['execution_id' => $run->id]);
@@ -184,6 +219,10 @@ class MachineFailoverNativeBridge
         if ($run->status !== 'running') return $this->report($id, $admin);
         $runner = app(MachineFailoverRunner::class); $runner->guard($id);
         $members = Member::query()->where('execution_id', $id)->get();
+        // Turning off admission must not strand an already committed run waiting for source evidence.
+        if (isset($run->payload['automatic_generation'])) {
+            foreach ($members as $member) app(MachineFailoverObserver::class)->observeRegistered($member->policy_id);
+        }
         $members = $singleMember ? $runner->order($id, $members) : $members->sortBy(fn ($row) => [$row->payload['priority'], $row->id]);
         foreach ($members as $row) {
             if (in_array($row->phase, self::FINISHED, true)) continue;

@@ -60,7 +60,8 @@ class MachineProvisionLimits
     public function memberDailyLimitBlocksReplacement(Policy $policy, ?string $except = null, bool $manualPreview = false): bool
     {
         // A preview cannot authorize dispatch. Start and worker paths must recover their policy-scoped permit.
-        return !$manualPreview && MachineFailoverOperatorPermit::current()?->allowsPolicy($policy->id) !== true
+        $permit = MachineFailoverOperatorPermit::current();
+        return !$manualPreview && ($permit?->automaticGeneration !== null || $permit?->allowsPolicy($policy->id) !== true)
             && $this->policyReached($policy, $except);
     }
 

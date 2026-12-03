@@ -31,6 +31,7 @@ use App\Services\ServerMachine\Cloud\MachineFailoverQueue;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportConflict;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportPair;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
+use App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto;
 use App\Services\ServerMachine\Cloud\MachineFailoverStoppedCandidateCleanup;
 use App\Services\ServerMachine\Cloud\MachineProvisionService;
 use App\Services\ServerMachine\Cloud\ProvisionBootstrap;
@@ -138,7 +139,9 @@ trait TestsHandoverDispatch
     {
         $policy = $this->operatorPolicy($this->operatorService(false));
         config(['machine_failover.operator_enabled' => false]);
-        $this->code('orchestration_disabled', fn () => app(\App\Console\Commands\WorkMachineFailoverOperator::class)->handle());
+        $command = app(\App\Console\Commands\WorkMachineFailoverOperator::class);
+        $command->setLaravel(app());
+        $this->code('orchestration_disabled', fn () => (new \Symfony\Component\Console\Tester\CommandTester($command))->execute([]));
         $input = $this->operatorScopeInput();
         $scope = $this->operatorControl($policy, 'scope', $input)['scope'];
         $this->code('operator_scope_changed', fn () => $this->operatorControl(['machine_id' => 17] + $policy, 'scope', $input));
@@ -433,14 +436,14 @@ trait TestsHandoverDispatch
         self::assertSame($original, $this->records);
     }
 
-    private function plannedOperator(bool $bound = false): array
+    private function plannedOperator(bool $bound = false, ?int $healthyAt = null): array
     {
         $this->nodeReadiness = true;
         $this->runtimeSchema();
         $source = $this->fixtures[0];
         if (!$bound) DB::table('v2_server')->where('machine_id', $source['machine']->id)->delete();
         $service = $this->startSets(['A'], 'aliyun', legacyDns: false, operator: true);
-        $this->sourceReport($source, true);
+        $this->sourceReport($source, true, $healthyAt);
         $this->enableOperatorWorker();
         config(['machine_failover.runner_enabled' => false]);
         return [$service, $source, app(MachineFailoverOperator::class), $service['members'][0]['id']];
@@ -666,6 +669,103 @@ trait TestsHandoverDispatch
     }
 
     public static function managedEnrollmentCases(): array { return [[false], [true]]; }
+
+    public static function automaticCases(): array
+    {
+        return ['follow successor' => [false, false], 'disable committed run' => [true, false],
+            'automatic member limit' => [false, true]];
+    }
+
+    #[DataProvider('automaticCases')]
+    public function test_service_auto_requires_fresh_failures_and_tracks_the_accepted_successor(bool $disableInFlight, bool $dailyLimit): void
+    {
+        $base = time() - 31;
+        $this->fixtures = [$this->fixture(2, sampleAge: 48)];
+        if ($dailyLimit) {
+            $this->fixtures[0]['policy']->fill(['daily_limit' => 1])->save();
+            $this->fixtures[0]['source']->fill(['created_at' => time() - 3600])->save();
+        }
+        [$service, $source, $operator, $member] = $this->plannedOperator(healthyAt: $base - 5);
+        $this->handoverSchema();
+        $this->enrollManualRecord($service, $operator, $member);
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => ['initial_source_verified' => true]])->save();
+        (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+        config(['machine_failover.observe_enabled' => false]);
+        $auto = app(MachineFailoverServiceAuto::class);
+        $prefs = DB::table(MachineFailoverServiceAuto::TABLE);
+        $set = fn ($g, $on) => $auto->configure($service['id'], $service['revision'], $g, $on, $this->admin->id);
+        $tick = function () use ($prefs, $auto) {
+            $prefs->update(['next_check_at' => 0]); $auto->schedule();
+            $job = Bus::dispatched(\App\Jobs\MachineFailoverServiceAutoCheckJob::class)->last();
+            if ($job) {
+                self::assertSame(MachineFailoverQueue::OPERATOR_NAME, $job->queue);
+                $job->handle($auto); $job->handle($auto);
+            }
+        };
+        $tick(); self::assertFalse($prefs->exists());
+        $this->code('permission_revoked', fn () => $auto->configure($service['id'], $service['revision'], 0, true, 99999));
+        Carbon::setTestNow(Carbon::createFromTimestampUTC($base));
+        self::assertTrue($set(0, true)['enabled']);
+        $this->code('config_changed', fn () => $set(0, false));
+        $sample = function (int $offset, bool $healthy) use ($base, $source, $tick) {
+            $at = $base + $offset;
+            Carbon::setTestNow($offset < 30 ? Carbon::createFromTimestampUTC($at) : null);
+            $this->report($source, $source['source'], $source['sourceIp'], $healthy, $at, true);
+            $tick();
+        };
+        $sample(6, true); $sample(12, false);
+        self::assertSame(0, Execution::query()->count());
+        $this->operatorConsumer(false);
+        self::assertFalse($set(1, false)['enabled']);
+        $sample(18, false);
+        $this->operatorConsumer(true);
+        self::assertTrue($set(2, true)['enabled']);
+        config(['machine_failover.manual_record_enrollment_scopes' => []]);
+        $sample(24, false);
+        self::assertSame(0, Execution::query()->count());
+        $sample(30, false);
+        if ($dailyLimit) {
+            self::assertSame(0, Execution::query()->count()); self::assertCount(0, $this->posts);
+            self::assertContains($prefs->value('blocker'), ['daily_budget', 'credential_group_daily_budget']);
+            return;
+        }
+        self::assertSame(1, Execution::query()->count(), json_encode($prefs->first()));
+        $run = Execution::query()->sole();
+        self::assertSame(3, $run->payload['automatic_generation']);
+        if ($disableInFlight) self::assertFalse($set(3, false)['enabled']);
+        $tick();
+        Bus::assertDispatchedTimes(MachineFailoverOperatorRunJob::class, 1);
+        Bus::assertNotDispatched(MachineFailoverRunJob::class);
+        $job = Bus::dispatched(MachineFailoverOperatorRunJob::class)->sole();
+        $job->handle($this->runner()); $job->handle($this->runner());
+        self::assertCount(1, $this->posts, json_encode(app(MachineFailoverNativeBridge::class)->report($run->id, $this->admin->id)));
+        self::assertSame(0, $this->dnsWrites);
+        $task = $this->task(); $ip = $task->public_ips[0]; $target = ['id' => $run->id];
+        Carbon::setTestNow(); $base = time();
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
+        $task->refresh()->fill(['dispatched_at' => $base - 15])->save();
+        foreach ([-8, -7, -6] as $i) $this->report($source, $task, $ip, $i !== -6, $base + $i, true, uptime: 110 + $i);
+        $this->operatorTick($target); self::assertSame(0, $this->dnsWrites);
+        $this->report($source, $task, $ip, true, $base - 5, true, uptime: 105);
+        for ($i = 0; $i < 14 && ($target['status'] ?? 'running') === 'running'; ++$i) $target = $this->operatorTick($target);
+        self::assertSame('completed', $target['status'], json_encode($target));
+        self::assertSame(1, $this->dnsWrites); self::assertCount(1, $this->posts);
+        if ($disableInFlight) {
+            $stored = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $service['id'])->first();
+            self::assertFalse((bool) $stored->enabled, json_encode($stored)); $tick();
+            self::assertSame(1, Execution::query()->count());
+            return;
+        }
+        $this->report($source, $task, $ip, true, $base, true, uptime: 110);
+        $tick();
+        $last = \App\Models\MachineFailoverObservation::where('policy_id', $source['policy']->id)->latest('id')->firstOrFail();
+        self::assertSame($task->installation_id, $last->installation_id); self::assertSame('healthy', $last->state);
+        $set(3, false);
+        $this->code('automatic_disabled', fn () => app(MachineFailoverNativeBridge::class)->startAutomatic($service['id'], 3, 1));
+        self::assertSame(1, Execution::query()->count()); self::assertFalse(config('machine_failover.allow_rotation'));
+    }
 
     public static function externalDeletionCases(): array
     {

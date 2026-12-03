@@ -205,7 +205,7 @@ final class MachineFailoverOperator
         }
     }
 
-    private function grant(int $service, int $revision, int $admin, string $context): array
+    public function grant(int $service, int $revision, int $admin, string $context): array
     {
         $grant = Grant::query()->useWritePdo()->where('service_id', $service)->where('service_revision', $revision)
             ->where('admin_id', $admin)->whereNotNull('writer_slot')->whereNull('execution_id')->first();

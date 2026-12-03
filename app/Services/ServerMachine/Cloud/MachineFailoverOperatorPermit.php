@@ -29,7 +29,7 @@ final class MachineFailoverOperatorPermit
 
     private function __construct(private readonly string $phase, private readonly string $grant, private readonly ?string $execution,
         private readonly array $policies, private readonly array $plans, private readonly ?string $callback = null,
-        private readonly ?int $plannedMember = null) {}
+        private readonly ?int $plannedMember = null, public readonly ?int $automaticGeneration = null) {}
 
     public static function current(): ?self
     {
@@ -97,13 +97,24 @@ final class MachineFailoverOperatorPermit
     }
 
     public static function start(string $grantId, int $service, int $revision, int $release, int $admin, array $planIds, callable $work,
-        ?int $plannedMember = null): array
+        ?int $plannedMember = null, ?int $automaticGeneration = null): array
     {
         self::requireEnabled();
         $grant = Grant::query()->useWritePdo()->find($grantId);
         if (!self::issuedForOperator($grant)) throw new CloudException('handover_not_authorized');
-        if (($managed = app(MachineFailoverManagedDns::class)->forGrant($grant)) && $managed->payload['pin']['member_id'] !== $plannedMember)
-            throw new CloudException('managed_dns_scope_changed');
+        $managed = app(MachineFailoverManagedDns::class)->forGrant($grant);
+        if (($grant->stop_receipt['automatic_generation'] ?? null) !== $automaticGeneration)
+            throw new CloudException('operator_scope_changed');
+        if ($automaticGeneration !== null) {
+            if ($plannedMember !== null || count($planIds) !== 1 || $automaticGeneration < 1)
+                throw new CloudException('operator_scope_changed');
+            if ($managed) {
+                $member = \App\Models\MachineFailoverMember::query()->where('service_id', $service)->where('enabled', true)
+                    ->findOrFail($managed->payload['pin']['member_id']);
+                if (!Plan::query()->whereKey($planIds[0])->where('policy_id', $member->policy_id)->where('status', 'blocked')->exists())
+                    throw new CloudException('managed_dns_scope_changed');
+            }
+        } elseif ($managed && $managed->payload['pin']['member_id'] !== $plannedMember) throw new CloudException('managed_dns_scope_changed');
         app(MachineFailoverHandover::class)->assertStart($grantId, $service, $revision, $release, $admin);
         if ($plannedMember !== null) {
             if ($planIds || $plannedMember < 1) throw new CloudException('operator_scope_changed');
@@ -114,7 +125,7 @@ final class MachineFailoverOperatorPermit
         }
         $policies = Plan::query()->useWritePdo()->whereIn('id', $planIds)->pluck('policy_id')->all();
         if (count($policies) !== count($planIds) || !$policies) throw new CloudException('operator_scope_changed');
-        return (new self('start', $grantId, null, $policies, $planIds))->within($work);
+        return (new self('start', $grantId, null, $policies, $planIds, automaticGeneration: $automaticGeneration))->within($work);
     }
 
     public static function worker(Execution $run, callable $work): mixed
@@ -141,7 +152,8 @@ final class MachineFailoverOperatorPermit
         app(MachineFailoverHandover::class)->assertNewWork($run->id);
         $members = Member::query()->useWritePdo()->where('execution_id', $run->id)->get(['policy_id', 'plan_id']);
         return new self($callback === null ? 'worker' : 'callback', $grant, $run->id,
-            $members->pluck('policy_id')->all(), $members->pluck('plan_id')->all(), $callback);
+            $members->pluck('policy_id')->all(), $members->pluck('plan_id')->all(), $callback,
+            automaticGeneration: $run->payload['automatic_generation'] ?? null);
     }
 
     public function within(callable $work): mixed

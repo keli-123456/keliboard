@@ -24,6 +24,14 @@ final class MachineFailoverOperatorController extends Controller
             fn ($input, $admin) => $operator->start((int) $input['service_id'], $input['confirmation'], $admin));
     }
 
+    public function automatic(Request $request, \App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto $auto)
+    {
+        return $this->run($request, ['service_id' => 'required|integer|min:1', 'service_revision' => 'required|integer|min:1',
+            'generation' => 'required|integer|min:0', 'enabled' => 'required|boolean'],
+            fn ($input, $admin) => $auto->configure((int) $input['service_id'], (int) $input['service_revision'],
+                (int) $input['generation'], (bool) $input['enabled'], $admin));
+    }
+
     public function receipt(Request $request, MachineFailoverOperator $operator)
     {
         return $this->run($request, ['service_id' => 'required|integer|min:1', 'request_id' => 'required|regex:/^[a-f0-9]{32}$/D'],

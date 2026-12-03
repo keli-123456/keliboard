@@ -95,17 +95,26 @@ final class MachineFailoverHandover
         });
     }
 
-    public function openManaged(Binding $binding, array $snapshot, int $admin, int $member, string $request, ?array $review): Grant
+    public function openManaged(Binding $binding, array $snapshot, int $admin, int $member, string $request, ?array $review, ?int $automaticGeneration = null): Grant
     {
         $this->available();
         if (DB::transactionLevel() < 1 || !preg_match('/^[a-f0-9]{32}$/D', $request))
             throw new CloudException('operator_scope_changed');
         $binding = Binding::query()->useWritePdo()->lockForUpdate()->findOrFail($binding->id);
-        app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true);
+        $dns = app(MachineFailoverManagedDns::class);
+        if ($automaticGeneration !== null) {
+            // The worker has no Web enrollment authority. Only the exact binding pinned by the opt-in can be reused.
+            $automation = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $binding->service_id)->lockForUpdate()->first();
+            if ($review !== null || !$automation || !$automation->enabled || (int) $automation->generation !== $automaticGeneration
+                || $automation->binding_id !== $binding->id || (int) $automation->admin_id !== $admin
+                || !hash_equals($automation->context_hash, $this->registry->fingerprint($snapshot)))
+                throw new CloudException('managed_dns_scope_changed');
+            $dns->assertCurrent($binding, $snapshot, $admin, $member);
+        } else $dns->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true);
         $this->requireSettled($binding->service_id);
         if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
         $this->releasePreviouslySettledReservations($binding);
-        $binding = app(MachineFailoverManagedDns::class)->bindingForStart($binding, $snapshot, $admin, $member, $review);
+        if ($automaticGeneration === null) $binding = $dns->bindingForStart($binding, $snapshot, $admin, $member, $review);
         $now = time();
         try {
             $grant = Grant::query()->create(['id' => (string) Str::uuid(), 'service_id' => $binding->service_id,
