@@ -227,7 +227,7 @@ class MachineProviderGroupsTest extends TestCase
         self::assertNull($after['pending_members']); self::assertSame($a['members'], $after['members']); Bus::assertNothingDispatched();
     }
 
-    public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready']]; }
+    public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review']]; }
 
     #[DataProvider('firstScans')]
     public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario): void
@@ -324,7 +324,7 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame(1, Task::query()->count()); self::assertSame($scope, $registry->snapshot($sid, $a['revision']));
         self::assertSame($original, $resource->fresh()->getRawOriginal()); Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
         self::assertFalse(config('machine_provision.allow_live')); self::assertFalse(config('machine_acceptance.allow_dns'));
-        if ($scenario !== 'ready') return;
+        if (!in_array($scenario, ['ready','receipt_review'], true)) return;
         // The existing source and the new child use one panel machine but independent installation IDs and credentials.
         $policy = Policy::query()->findOrFail($a['members'][0]['policy_id']);
         $source = $this->history($policy, $this->linode, 'accepted');
@@ -345,12 +345,64 @@ class MachineProviderGroupsTest extends TestCase
             'report_streak' => ['at' => [$now-10,$now-5,$now], 'uptime'=>100, 'ipv4' => $ip]];
         $inventory = $this->createMock(MachineAddressInventory::class);
         app()->instance(MachineAddressInventory::class, $inventory);
-        $inventory->method('snapshots')->willReturn([$this->machine->id => [$task->installation_id => $report]]);
-        $inventory->method('probes')->willReturn([$task->installation_id => ['status' => 'reachable', 'checked_at' => $now,
-            'address_installation_id' => $task->installation_id,'addresses' => [$ip => ['status' => 'reachable']]]]);
+        $probeState = 'reachable';
+        $inventory->method('probes')->willReturnCallback(function () use ($task,$now,$ip,&$probeState) {
+            return [$task->installation_id => ['status' => $probeState, 'checked_at' => $now,
+                'address_installation_id' => $task->installation_id,'addresses' => [$ip => ['status' => $probeState]]]];
+        });
+        if ($scenario === 'receipt_review') {
+            (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
+            $task->refresh()->fill(['status' => 'needs_review', 'reason' => 'reports_timeout', 'bootstrap_at' => $now-3, 'deadline_at' => $now-2, 'finished_at' => $now-1])->save();
+            $pin = $task->payload['pending_source']; $next=$task->installation_id; $origin=$owned->installation_id;
+            $review = app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class);
+            $open=fn ($external) => $review->openReceiptReview($task->id,$external,$sid,$child['id'],$this->admin->id);
+            $this->code('initial_source_scope_changed', fn () => $open('999'));
+            $open('789');
+            $this->code('initial_source_scope_changed', fn () => $open('789'));
+            $expired = clone $task->fresh();
+            $proof=$expired->evidence; $proof['first_receipt_review']['until']=$now-1; $expired->evidence=$proof;
+            self::assertFalse($review::reviewActive($expired,$pin));
+            $redis = new class extends \Illuminate\Redis\Connections\Connection {
+                public array $map=[];
+                public function createSubscription($channels,\Closure $callback,$method='subscribe') {}
+                public function command($method,array $parameters=[]) { return match ($method) {
+                    'get' => $this->map[$parameters[0]]??false,'setex' => $this->map[$parameters[0]]=$parameters[2],
+                    default => throw new \LogicException('unexpected Redis operation')}; }
+            };
+            $conflict=\App\Services\ServerMachine\Cloud\MachineFailoverReportConflict::class;
+            $conflict::observe($redis,$this->machine->id,180,[$origin,$next]);
+            $old=[$origin=>['installation_id'=>$origin,'at'=>$now]]; $private=$old;
+            $publish=function ($packet) use ($conflict,$redis,$next,&$private) {
+                $private=$conflict::mergeReports($redis,$this->machine,$private,fn () => [$next=>$packet],$next);
+            };
+            $publish(['installation_id'=>$origin]+$report); self::assertSame($old,$private);
+            $publish(['ips'=>[['ip'=>'8.8.4.4','observed'=>false]]]+$report); self::assertSame($old,$private);
+            $third=str_repeat('a',32); $conflict::observe($redis,$this->machine->id,180,[$origin,$next,$third]);
+            $conflict::observe($redis,$this->machine->id,180,[$origin,$next]); $publish($report); self::assertSame($old,$private);
+            unset($redis->map['state:conflict:'.$this->machine->id.':ambiguous']);
+            $two=$report; array_shift($two['report_streak']['at']); $publish($two);
+            $read=function () use ($conflict,$redis,&$private) {return $conflict::workerReports($redis,$this->machine,fn ()=>$private);};
+            self::assertSame([], $read());
+            self::assertSame([], MachineFailoverOperatorPermit::pending(['id'=>'wrong']+$pin,$read));
+            self::assertSame([$next=>$two], MachineFailoverOperatorPermit::pending($pin,$read));
+            self::assertSame($old[$origin],$private[$origin]);
+            $inventory->method('snapshots')->willReturnCallback(fn () => [$this->machine->id=>$read()]);
+            $tick(); self::assertSame('needs_review',$task->fresh()->status);
+            $publish($report); $probeState='unreachable'; $tick();
+            self::assertSame('needs_review',$task->fresh()->status); self::assertSame(1,$seen);
+            $probeState='reachable';
+        } else {
+            $inventory->method('snapshots')->willReturn([$this->machine->id => [$task->installation_id => $report]]);
+        }
         app(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class)->assertExclusive($policy);
         $tick();
         self::assertSame('accepted', $task->fresh()->status, json_encode([$task->fresh()->reason, $auto->value('blocker'), $task->fresh()->evidence]));
+        if ($scenario==='receipt_review') {
+            self::assertSame($now-2,$task->fresh()->deadline_at);
+            self::assertSame('reports_timeout',$task->fresh()->evidence['first_receipt_review']['old_reason']);
+            self::assertSame($report['report_streak']['at'],$task->fresh()->evidence['first_report_times']);
+            self::assertSame(['ready'=>true,'agent'=>'fresh','nodes'=>'not_bound'],$task->fresh()->evidence['reports']);
+        }
         $tick(); self::assertSame(1, $seen); self::assertSame(2, Task::query()->count()); self::assertSame(2, Resource::query()->count());
         self::assertSame($scope, $registry->snapshot($sid, $a['revision']));
         self::assertSame($oldOwned, $owned->fresh()->getRawOriginal()); self::assertSame($original, $resource->fresh()->getRawOriginal());

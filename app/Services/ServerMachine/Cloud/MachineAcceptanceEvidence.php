@@ -33,7 +33,8 @@ class MachineAcceptanceEvidence
             || ltrim((string) ($runtime['version'] ?? ''), 'v') !== ltrim($instance->version, 'v')
             || !is_string($runtime['observation_session'] ?? null) || !preg_match('/^[a-f0-9]{32}$/D', $runtime['observation_session'])) throw new CloudException('runtime_not_verified');
         $probe = $this->addresses->probes([$instance->installation_id => $row], time())[$instance->installation_id] ?? [];
-        if (($probe['address_installation_id'] ?? null) !== $instance->installation_id
+        if ((isset($task->payload['pending_source']) && ($probe['status'] ?? null) !== 'reachable')
+            || ($probe['address_installation_id'] ?? null) !== $instance->installation_id
             || ($probe['checked_at'] ?? 0) <= $task->dispatched_at || ($probe['addresses'][$instance->ip]['status'] ?? null) !== 'reachable') throw new CloudException('ipv4_not_verified');
         $bindings = NodeMachineBinding::available() ? DB::table('v2_server_machine_binding')->where('machine_id', $machine->id)->pluck('server_id') : [];
         $nodes = Server::query()->where('enabled', true)->where(fn ($query) => $query->where('machine_id', $machine->id)->orWhereIn('id', $bindings))->orderBy('id')->get();
@@ -49,6 +50,8 @@ class MachineAcceptanceEvidence
         if (($runtime['configured_nodes'] ?? null) !== $projection) throw new CloudException('configuration_not_verified');
         return ['configuration_fingerprint' => hash('sha256', json_encode($configs, JSON_THROW_ON_ERROR)), 'nodes' => $projection,
             'session' => $runtime['observation_session'], 'binary_sha256' => $instance->binary_sha256, 'ip' => $instance->ip]
-            + ($agentOnly ? ['mode' => 'agent_only'] : []);
+            + ($agentOnly ? ['mode' => 'agent_only'] : [])
+            + (isset($task->payload['pending_source']) ? ['first_report_times' => $row['report_streak']['at'],
+                'first_ipv4_checked_at' => $probe['checked_at']] : []);
     }
 }

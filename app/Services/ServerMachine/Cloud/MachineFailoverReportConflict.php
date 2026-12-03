@@ -34,16 +34,16 @@ final class MachineFailoverReportConflict
         return in_array($redis->get('state:conflict:' . $machine . ':ambiguous'), [false, null], true);
     }
 
-    public static function scope(Connection $redis, ServerMachine $machine): ?MachineFailoverReportPair
+    public static function scope(Connection $redis, ServerMachine $machine): MachineFailoverReportPair|MachineFailoverPendingReportPair|null
     {
         $ids = self::pair($redis, (int) $machine->id);
-        $pair = $ids !== null ? MachineFailoverReportPair::current($machine) : null;
+        $pair = $ids !== null ? (MachineFailoverReportPair::current($machine) ?? MachineFailoverPendingReportPair::current($machine, $ids)) : null;
         return $pair && $pair->matches($ids) && $pair->matches(self::pair($redis, (int) $machine->id) ?? []) ? $pair : null;
     }
 
     public static function workerReports(Connection $redis, ServerMachine $machine, callable $read): array
     {
-        if (MachineFailoverOperatorPermit::current()?->allows('queue') !== true) return [];
+        if (MachineFailoverOperatorPermit::current() === null) return [];
         $pair = self::scope($redis, $machine);
         if (!$pair || !$pair->allowsWorker()) return [];
         $rows = $pair->reports($read());
@@ -57,6 +57,16 @@ final class MachineFailoverReportConflict
             || !in_array($requiredReporter, self::pair($redis, $id) ?? [], true))) return $rows;
         $pair = self::scope($redis, $machine);
         if (!$pair) return $rows;
+        if ($pair instanceof MachineFailoverPendingReportPair) {
+            // Only a new authenticated packet for this installation may update its own evidence.
+            if ($requiredReporter !== $pair->reporter()) return $rows;
+            $delta = $pair->reports($merge($pair->reports($rows), time()));
+            if (!$delta || ($rows[$requiredReporter] ?? null) === $delta[$requiredReporter]) return $rows;
+            $fresh = self::scope($redis, $machine);
+            if (!$fresh instanceof MachineFailoverPendingReportPair || !$pair->sameTask($fresh) || $redis->get('state:conflict:' . $machine->id) !== '1'
+                || !$pair->matches(self::pair($redis, (int) $machine->id) ?? [])) return $rows;
+            return array_replace($rows, $fresh->reports($delta));
+        }
         $accepted = $pair->reports($merge($pair->reports($rows), time()));
         if ($requiredReporter === null) return $accepted;
         // A bad or late packet cannot evict the last valid receipt or switch to the ordinary writer.

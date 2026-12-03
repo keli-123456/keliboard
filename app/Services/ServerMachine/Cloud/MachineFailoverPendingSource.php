@@ -32,6 +32,11 @@ final class MachineFailoverPendingSource
             try {
                 MachineFailoverOperatorPermit::pending($pin, function () use ($row, $pin) {
                     $task = isset($row['first_task_id']) ? Task::query()->useWritePdo()->findOrFail($row['first_task_id']) : null;
+                    if ($task && self::reviewActive($task, $pin)) {
+                        $this->assertTask($task, $pin);
+                        $this->ready($task, $pin, true);
+                        return;
+                    }
                     if ($task && in_array($task->status, Task::TERMINAL, true) && $task->status !== 'awaiting_acceptance')
                         throw new CloudException($task->reason ?: 'candidate_not_ready');
                     $provision = app(MachineProvisionService::class);
@@ -144,9 +149,52 @@ final class MachineFailoverPendingSource
             'service_revision' => (int) $auto->service_revision]);
     }
 
-    private function ready(Task $task, array $pin): void
+    // The operator may grant one evidence-only review of the original timed-out task.
+    // Its terminal state and provisioning deadline remain intact; process() is never called.
+    public function openReceiptReview(string $taskId, string $externalId, int $serviceId, string $child, int $admin): void
     {
-        if ($task->deadline_at <= time()) {
+        if (!app()->runningInConsole()) throw new CloudException('initial_source_not_authorized');
+        DB::transaction(function () use ($taskId, $externalId, $serviceId, $child, $admin) {
+            Service::query()->lockForUpdate()->findOrFail($serviceId);
+            $task = Task::query()->lockForUpdate()->findOrFail($taskId);
+            $pin = $task->payload['pending_source'] ?? [];
+            if (($pin['service'] ?? null) !== $serviceId || ($pin['id'] ?? null) !== $child || ($pin['admin'] ?? null) !== $admin
+                || $externalId === '' || $task->external_id !== $externalId || !self::timedOut($task)
+                || isset($task->evidence['first_receipt_review'])) throw new CloudException('initial_source_scope_changed');
+            $this->assertTask($task, $pin, lock: true);
+            $task->evidence = ($task->evidence ?? []) + ['first_receipt_review' => ['task' => $task->id, 'external' => $externalId,
+                'installation' => $task->installation_id, 'pin' => hash('sha256', MachineIntentJson::encode($pin)),
+                'old_reason' => $task->reason, 'old_finished_at' => $task->finished_at, 'opened_at' => time(), 'until' => time() + 600]];
+            $task->save();
+        });
+    }
+
+    private static function timedOut(Task $task): bool
+    {
+        return $task->status === 'needs_review' && $task->reason === 'reports_timeout' && $task->deadline_at <= time()
+            && $task->finished_at && $task->dispatched_at && $task->external_id && $task->provider_created_at
+            && $task->bootstrap_state === 'succeeded' && $task->bootstrap_at >= $task->dispatched_at
+            && $task->bootstrap_at <= $task->deadline_at && $task->deadline_at <= $task->finished_at;
+    }
+
+    public static function reviewActive(Task $task, array $pin): bool
+    {
+        $grant = $task->evidence['first_receipt_review'] ?? [];
+        return self::timedOut($task) && ($grant['task'] ?? null) === $task->id && ($grant['external'] ?? null) === $task->external_id
+            && ($grant['installation'] ?? null) === $task->installation_id && ($grant['opened_at'] ?? PHP_INT_MAX) <= time()
+            && ($grant['until'] ?? 0) > time() && $grant['until'] <= $grant['opened_at'] + 600
+            && hash_equals(hash('sha256', MachineIntentJson::encode($pin)), $grant['pin'] ?? '');
+    }
+
+    private function ready(Task $task, array $pin, bool $review = false): void
+    {
+        if ($review) {
+            if (!self::reviewActive($task, $pin)) throw new CloudException('deadline');
+            $machine = ServerMachine::query()->findOrFail($task->machine_id);
+            $row = app(MachineAddressInventory::class)->snapshots([$machine], true)[$machine->id][$task->installation_id] ?? [];
+            if (!MachineFailoverAgentOnly::consecutive($row, $task->dispatched_at, time(), $task->public_ips ?? [], MachineFailoverAgentOnly::forTask($task)))
+                throw new CloudException('reports_not_ready');
+        } elseif ($task->deadline_at <= time()) {
             Task::query()->whereKey($task->id)->where('status', 'awaiting_acceptance')
                 ->update(['status' => 'needs_review', 'reason' => 'deadline', 'finished_at' => time()]);
             throw new CloudException('deadline');
@@ -156,12 +204,12 @@ final class MachineFailoverPendingSource
         if (!$snapshot || $snapshot['external_id'] !== $task->external_id || $snapshot['provider_created_at'] !== $task->provider_created_at
             || $snapshot['status'] !== 'running' || !$task->public_ips || array_diff($snapshot['public_ips'], $task->public_ips)
             || array_diff($task->public_ips, $snapshot['public_ips'])) throw new CloudException('identity_changed');
-        DB::transaction(function () use ($task, $pin) {
+        DB::transaction(function () use ($task, $pin, $review) {
             Service::query()->whereKey($pin['service'])->lockForUpdate()->firstOrFail();
             $row = Task::query()->lockForUpdate()->findOrFail($task->id);
             if ($row->status === 'accepted') return;
             $this->assertTask($row, $pin, lock: true);
-            if ($row->status !== 'awaiting_acceptance' || time() >= $row->deadline_at || $row->bootstrap_state !== 'succeeded')
+            if (($review ? !self::reviewActive($row, $pin) : ($row->status !== 'awaiting_acceptance' || time() >= $row->deadline_at)) || $row->bootstrap_state !== 'succeeded')
                 throw new CloudException('candidate_not_ready');
             [$svc, $entry] = $this->entry($pin);
             $machine = ServerMachine::query()->findOrFail($row->machine_id);
@@ -176,7 +224,8 @@ final class MachineFailoverPendingSource
             $policy->isolation_confirmed = true;
             $instance = new MachineOwnedInstance(['task_id' => $row->id, 'installation_id' => $row->installation_id, 'policy_revision' => 1,
                 'release_id' => $release->id, 'binary_sha256' => $release->binary_sha256, 'version' => $release->version, 'ip' => $ips[0]]);
-            app(MachineAcceptanceEvidence::class)->capture($instance, $policy);
+            $acceptance = app(MachineAcceptanceEvidence::class)->capture($instance, $policy);
+            if ($review && !self::reviewActive($row, $pin)) throw new CloudException('deadline');
             $policy->save();
             // This is a new source, not a grant to expand the existing DNS/execution scope.
             MachineFailoverMember::query()->create(['service_id' => $svc->id, 'policy_id' => $policy->id, 'policy_revision' => 1,
@@ -188,7 +237,10 @@ final class MachineFailoverPendingSource
             $svc->pending_members = array_values(array_filter($svc->pending_members, fn ($item) => $item['id'] !== $pin['id'])) ?: null;
             $svc->save();
             $ownership->assertExclusive($policy);
-            $row->fill(['status' => 'accepted', 'finished_at' => time(), 'evidence' => ($row->evidence ?? []) + ['first_resource_id' => $resource->id]])->save();
+            $row->fill(['status' => 'accepted', 'reason' => null, 'finished_at' => time(), 'evidence' => array_replace($row->evidence ?? [],
+                ['first_resource_id' => $resource->id, 'ipv4_probe' => 'reachable', 'first_report_times' => $acceptance['first_report_times'],
+                    'first_ipv4_checked_at' => $acceptance['first_ipv4_checked_at'],
+                    'reports' => ['ready' => true, 'agent' => 'fresh', 'nodes' => ($acceptance['mode'] ?? null) === 'agent_only' ? 'not_bound' : 'fresh']])])->save();
             DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $row->id, 'state' => 'accepted', 'reason' => '', 'created_at' => time()]);
         });
     }
