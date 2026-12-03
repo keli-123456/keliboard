@@ -3,6 +3,7 @@
 namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineDnsCredential;
+use App\Models\MachineCloudAccount;
 use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverExecutionMember as Member;
@@ -31,16 +32,28 @@ final class MachineFailoverPlannedReplacement
         $active = Instance::query()->useWritePdo()->where('active_policy_id', $policy->id)->first();
         if (!$active || $active->policy_revision !== $policy->revision) throw new CloudException('source_ownership_unverified');
         $owner = app(MachineNativeDnsAdmission::class)->sourcePin($policy, $active);
-        $probe = app(MachineFailoverObserver::class)->summary($policy, time())['probe'] ?? [];
-        if (!in_array($probe['state'] ?? null, ['healthy', 'failed'], true)
-            || ($probe['valid_until'] ?? 0) <= time() || ($probe['installation_id'] ?? null) !== $active->installation_id
-            || !is_string($probe['context_key'] ?? null) || !in_array($active->ip, $probe['ipv4'] ?? [], true))
-            throw new CloudException('planned_source_unverified');
+        if ($active->status === 'absent') {
+            $closed = MachineFailoverDeletedPair::absentReceipt(Task::query()->findOrFail($active->task_id), $owner);
+            if ($closed->service_id !== $snapshot['service']['id'] || ($closed->closure_receipt['member_id'] ?? null) !== $memberId
+                || app(MachineFailoverManagedDns::class)->find($closed->service_id)?->id !== ($closed->stop_receipt['managed_record_id'] ?? null)
+                || !MachineFailoverAgentOnly::eligible($policy, $snapshot, MachineFailoverWorkflow::configured()))
+                throw new CloudException('planned_source_unverified');
+            $context = $this->hash(['deleted_pair', $closed->id, $closed->closure_receipt]);
+            $until = time() + 30;
+        } else {
+            $probe = app(MachineFailoverObserver::class)->summary($policy, time())['probe'] ?? [];
+            if (!in_array($probe['state'] ?? null, ['healthy', 'failed'], true)
+                || ($probe['valid_until'] ?? 0) <= time() || ($probe['installation_id'] ?? null) !== $active->installation_id
+                || !is_string($probe['context_key'] ?? null) || !in_array($active->ip, $probe['ipv4'] ?? [], true))
+                throw new CloudException('planned_source_unverified');
+            $context = $probe['context_key'];
+            $until = $probe['valid_until'];
+        }
         return [
             'pin' => ['member_id' => $memberId, 'policy_id' => $policy->id, 'policy_revision' => $policy->revision,
                 'source_instance_id' => $active->id, 'source_installation_id' => $active->installation_id,
-                'source_context_key' => $probe['context_key'], 'source_hash' => $this->hash($owner)],
-            'valid_until' => $probe['valid_until'],
+                'source_context_key' => $context, 'source_hash' => $this->hash($owner)],
+            'valid_until' => $until,
         ];
     }
 
@@ -107,6 +120,12 @@ final class MachineFailoverPlannedReplacement
         $expected = $this->storedBaseline($member);
         if (!$expected) throw new CloudException('planned_dns_baseline_missing');
         $run = Execution::query()->findOrFail($member->execution_id);
+        $source = Instance::query()->useWritePdo()->findOrFail($member->payload['source_instance_id']);
+        if ($source->status === 'absent') {
+            $pin = app(MachineNativeDnsAdmission::class)->sourceForMember($member);
+            $account = MachineCloudAccount::query()->useWritePdo()->findOrFail($pin['task']['account_id']);
+            app(MachineFailoverDeletedPair::class)->requireAbsent($account, $pin['task']['external_id']);
+        }
         $managed = app(MachineFailoverManagedDns::class)->forRun($run->id);
         if (!MachineIntentJson::same($expected, $this->dnsBaseline($run->payload['snapshot'], $member->member_id, $managed)))
             throw new CloudException('planned_dns_baseline_changed');

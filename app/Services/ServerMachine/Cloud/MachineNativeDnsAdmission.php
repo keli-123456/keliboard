@@ -36,7 +36,7 @@ class MachineNativeDnsAdmission
         $resource = $instance->resource_id ? MachineCloudResource::query()->find($instance->resource_id) : null;
         $release = ServerMachineRelease::query()->find($instance->release_id);
         if (!$task || !$machine?->is_active || !$account || !$resource || !$policy->isolation_confirmed
-            || $instance->policy_id !== $policy->id || $instance->active_policy_id !== $policy->id || $instance->status !== 'active'
+            || $instance->policy_id !== $policy->id || $instance->active_policy_id !== $policy->id || !in_array($instance->status, ['active', 'absent'], true)
             || $task->status !== 'accepted' || $task->machine_id !== $policy->machine_id || $task->slot !== $policy->slot
             || $task->installation_id !== $instance->installation_id || !$task->external_id || !$task->provider_created_at
             || !app(MachineFailoverCredentials::class)->owns($policy, $task) || $account->revision !== $task->account_revision
@@ -49,9 +49,11 @@ class MachineNativeDnsAdmission
             throw new CloudException('native_source_identity_changed');
         $ips = $this->ips($task->public_ips); $addresses = $this->addresses($ips, $instance->ip);
         if (array_diff($ips, $this->ips($resource->public_ips))) throw new CloudException('native_source_identity_changed');
-        return ['instance' => $instance->only(['id', 'revision', 'policy_id', 'policy_revision', 'task_id', 'installation_id', 'resource_id', 'release_id', 'binary_sha256', 'version', 'ip']),
+        $pin = ['instance' => $instance->only(['id', 'revision', 'policy_id', 'policy_revision', 'task_id', 'installation_id', 'resource_id', 'release_id', 'binary_sha256', 'version', 'ip']),
             'task' => $task->only(['id', 'account_id', 'account_revision', 'machine_id', 'machine_authority', 'external_id', 'provider_created_at', 'marker']),
             'provider' => $account->provider, 'addresses' => $addresses];
+        if ($instance->status === 'absent') MachineFailoverDeletedPair::absentReceipt($task, $pin);
+        return $pin;
     }
     public function sourceForMember(Member $member): array
     {
@@ -301,7 +303,7 @@ class MachineNativeDnsAdmission
             $policy = Policy::query()->findOrFail($context['policy_id']); $member = Member::query()->findOrFail($context['execution_member_id']);
             $source = Instance::query()->where('active_policy_id', $policy->id)->lockForUpdate()->firstOrFail();
             if ($source->id !== $context['source']['instance']['id']) throw new CloudException('native_source_identity_changed');
-            $source->fill(['active_policy_id' => null, 'status' => 'retained'])->save();
+            $source->fill(['active_policy_id' => null, 'status' => $source->status === 'absent' ? 'absent' : 'retained'])->save();
             MachineCloudResource::query()->whereKey($source->resource_id)->update(['dns_hold' => true]);
             $candidate->fill(['active_policy_id' => $policy->id, 'status' => 'active', 'revision' => $candidate->revision + 1])->save();
             MachineCloudResource::query()->whereKey($candidate->resource_id)->update(['dns_hold' => false]);

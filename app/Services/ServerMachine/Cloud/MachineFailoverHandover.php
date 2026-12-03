@@ -377,7 +377,7 @@ final class MachineFailoverHandover
         if ($run->deadline_at <= now()->getTimestamp()) throw new CloudException('handover_execution_changed');
     }
 
-    private function assertOriginal(Grant $grant, Execution $run): void
+    public function assertOriginal(Grant $grant, Execution $run): void
     {
         $payload = $run->payload;
         if ($run->service_id !== $grant->service_id

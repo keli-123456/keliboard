@@ -16,6 +16,9 @@ use App\Models\MachineFailoverRuntime as Runtime;
 use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask as Task;
 use App\Services\ServerMachine\Cloud\MachineFailoverExecutionGate;
+use App\Services\ServerMachine\Cloud\MachineFailoverDeletedPair;
+use App\Services\ServerMachine\Cloud\LinodeClient;
+use App\Services\ServerMachine\Cloud\CloudRequestFailure;
 use App\Services\ServerMachine\Cloud\MachineFailoverHandover;
 use App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence;
 use App\Services\ServerMachine\Cloud\MachineFailoverHandoverRecovery;
@@ -663,6 +666,132 @@ trait TestsHandoverDispatch
     }
 
     public static function managedEnrollmentCases(): array { return [[false], [true]]; }
+
+    public static function externalDeletionCases(): array { return ['absent' => [false], 'source reappears before create' => [true]]; }
+
+    #[DataProvider('externalDeletionCases')]
+    public function test_external_deletion_of_both_instances_only_releases_a_finished_pre_dns_manual_run(bool $reappears): void
+    {
+        [$service, $source, $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        [$record, $original] = $this->enrollManualRecord($service, $operator, $member);
+        $admin = $this->admin->id;
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $admin, $member);
+        $run = $operator->start($service['id'], $preview()['confirmation'], $admin)['execution_id'];
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
+        $task = $this->task();
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
+        $now = time();
+        $task->refresh()->fill(['dispatched_at' => $now - 15])->save();
+        foreach ([1, 2, 3] as $i) $this->report($source, $task, $task->public_ips[0], true, $now - 10 + $i, true, uptime: 100 + $i);
+        $admission = \App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class;
+        app()->instance($admission, new class(app(MachineFailoverExecutionGate::class)) extends \App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission {
+            public function prepare(Attempt $attempt, MachineOwnedInstance $instance): array { throw new \RuntimeException('fixture'); }
+        });
+        self::assertSame('needs_review', $this->operatorTick(['id' => $run])['members'][0]['phase']);
+        app()->forgetInstance($admission);
+        self::assertSame(0, DnsRun::query()->count());
+        $grant = Grant::query()->sole();
+        Carbon::setTestNow(Carbon::createFromTimestamp($grant->expires_at + 1));
+        $ids = [$source['source']->fresh()->external_id, $task->external_id];
+        $calls = []; $responses = [];
+        $client = $this->createStub(LinodeClient::class);
+        $client->method('instance')->willReturnCallback(function ($account, $id) use (&$calls, &$responses, $task, $source, $ids) {
+            self::assertSame($id === $ids[0] ? $source['source']->account_id : $task->account_id, $account->id);
+            $calls[] = $id;
+            $response = array_shift($responses) ?? 404;
+            if ($response === 200) return ['external_id' => $id];
+            throw new CloudRequestFailure(['code' => 'fixture_cloud_error', 'http_status' => $response,
+                'kind' => $response === 404 ? 'resource_missing' : 'authorization']);
+        });
+        app()->instance(LinodeClient::class, $client);
+        $recovery = app(MachineFailoverDeletedPair::class);
+        $args = [$run, ...$ids, $admin];
+        \Illuminate\Support\Sleep::fake(true, true);
+        try {
+            $responses = [403];
+            self::assertSame(['needs_review', 'finished', 'dispatched', 'needs_review', 'awaiting_acceptance'], [Execution::query()->sole()->status,
+                Runtime::query()->sole()->state, Attempt::query()->sole()->status, Member::query()->sole()->phase, $task->fresh()->status]);
+            $this->code('deleted_pair_scope_changed', fn () => $recovery->reconcile($run, $ids[1], $ids[0], $admin, true));
+            Runtime::query()->whereKey($run)->update(['lease_until' => now()->timestamp + 60]);
+            $this->code('deleted_pair_scope_changed', fn () => $recovery->reconcile(...[...$args, true]));
+            Runtime::query()->whereKey($run)->update(['lease_until' => null]);
+            self::assertSame([], $calls);
+            $restricted = $this->createStub(\App\Services\ServerMachine\Cloud\LinodeFailoverCostClient::class);
+            $restricted->method('authority')->willReturn(false);
+            app()->instance(\App\Services\ServerMachine\Cloud\LinodeFailoverCostClient::class, $restricted);
+            $this->code('provider_scope_unverified', fn () => $recovery->reconcile(...[...$args, true]));
+            self::assertSame([], $calls);
+            app()->forgetInstance(\App\Services\ServerMachine\Cloud\LinodeFailoverCostClient::class);
+            $this->code('fixture_cloud_error', fn () => $recovery->reconcile(...[...$args, true]));
+            $responses = [404, 404, 404, 200];
+            $this->code('instance_still_present', fn () => $recovery->reconcile(...[...$args, true]));
+            $this->records[$record]['Remark'] = 'another-writer';
+            $this->code('deleted_pair_scope_changed', fn () => $recovery->reconcile(...[...$args, true]));
+            $this->records[$record] = $original;
+            $calls = [];
+            self::assertSame('verified', $recovery->reconcile(...$args)['state']);
+            self::assertSame([...$ids, ...$ids], $calls);
+            self::assertSame(1, $grant->fresh()->writer_slot);
+            self::assertSame('awaiting_acceptance', $task->fresh()->status);
+            $calls = [];
+            self::assertSame('closed', $recovery->reconcile(...[...$args, true])['state']);
+            self::assertSame('closed', $recovery->reconcile(...[...$args, true])['state']);
+            self::assertSame([...$ids, ...$ids], $calls);
+            self::assertNull($grant->fresh()->writer_slot);
+            self::assertSame('released', Attempt::query()->sole()->status);
+            self::assertSame('cancelled', $task->fresh()->status);
+            self::assertSame(2, MachineOwnedInstance::query()->where('status', 'absent')->count());
+            self::assertSame($original, $this->records[$record]);
+            self::assertCount(1, $this->posts);
+            self::assertSame(0, $this->candidateDeletes);
+            self::assertSame(0, $this->dnsWrites);
+            Carbon::setTestNow();
+            $this->operatorConsumer(true);
+            $view = $preview();
+            self::assertNull($view['blocker'], json_encode($view));
+            self::assertNotEmpty($view['confirmation']);
+            self::assertSame(1, Execution::query()->count());
+            $evidence = $source['source']->fresh()->evidence;
+            $source['source']->refresh()->fill(['evidence' => []])->save();
+            self::assertNotNull($preview()['blocker']);
+            $source['source']->fill(['evidence' => $evidence])->save();
+            app()->forgetInstance(LinodeClient::class);
+            foreach ($ids as $id) unset($this->remote[(int) $id]);
+            Task::query()->whereKey($task->id)->update(['created_at' => time() - 86400]);
+            $view = $preview();
+            $again = $operator->start($service['id'], $view['confirmation'], $admin);
+            self::assertSame($again, $operator->start($service['id'], $view['confirmation'], $admin));
+            if ($reappears) {
+                $this->remote[(int) $ids[0]] = ['id' => (int) $ids[0], 'status' => 'running', 'created' => '2020-01-01T00:00:00',
+                    'ipv4' => [$source['sourceIp']], 'label' => 'external', 'backups' => ['enabled' => false]];
+            }
+            Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
+            if ($reappears) {
+                self::assertCount(1, $this->posts);
+                self::assertSame(0, $this->dnsWrites);
+                self::assertSame(0, $this->candidateDeletes);
+                return;
+            }
+            self::assertCount(2, $this->posts, json_encode(Member::query()->orderByDesc('id')->first()->only(['phase','reason'])));
+            self::assertSame(0, $this->dnsWrites);
+            $nextMember = Member::query()->where('execution_id', $again['execution_id'])->sole();
+            $newTask = Task::query()->findOrFail(Attempt::query()->where('execution_member_id', $nextMember->id)->sole()->task_id);
+            self::assertNotSame($task->external_id, $newTask->external_id);
+            self::assertTrue(app(MachineProvisionService::class)->callback($newTask->id, $newTask->installation_id, $this->callbackSecret($newTask), 'succeeded'));
+            $newTask->refresh()->fill(['dispatched_at' => time() - 15])->save();
+            $newRun = ['id' => $again['execution_id']];
+            foreach ([1, 2, 3] as $i) $this->report($source, $newTask, $newTask->public_ips[0], $i === 3, time() - 8 + $i, true, uptime: 100 + $i);
+            for ($i = 0; $i < 12 && ($newRun['status'] ?? 'running') === 'running'; $i++) $newRun = $this->operatorTick($newRun);
+            self::assertSame('completed', $newRun['status'], json_encode($newRun));
+            self::assertSame(array_replace($original, ['Value' => $newTask->public_ips[0]]), $this->records[$record]);
+            self::assertSame(1, $this->dnsWrites);
+            self::assertSame(0, $this->candidateDeletes);
+        } finally {
+            \Illuminate\Support\Sleep::fake(false);
+            Carbon::setTestNow();
+        }
+    }
 
     public function test_managed_operator_reuses_one_enrollment_after_limit_changes_but_never_reuses_a_confirmation(): void
     {

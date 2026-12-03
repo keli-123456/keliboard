@@ -1,0 +1,162 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\ServerMachine\Cloud;
+
+use App\Models\MachineCloudAccount as Account;
+use App\Models\MachineCloudResource as Resource;
+use App\Models\MachineDnsTransition;
+use App\Models\MachineFailoverAttempt as Attempt;
+use App\Models\MachineFailoverDnsRun as DnsRun;
+use App\Models\MachineFailoverExecution as Execution;
+use App\Models\MachineFailoverExecutionMember as Member;
+use App\Models\MachineFailoverHandoverGrant as Grant;
+use App\Models\MachineFailoverRuntime as Runtime;
+use App\Models\MachineOwnedInstance as Instance;
+use App\Models\MachineProvisionTask as Task;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Sleep;
+use Illuminate\Support\Str;
+
+/** Reconcile externally deleted instances. No provider write or queue dispatch belongs here. */
+final class MachineFailoverDeletedPair
+{
+    private const ORIGIN = 'managed_pair_absent_v1';
+
+    public function __construct(private MachineFailoverServiceRegistry $registry, private MachineFailoverManagedDns $dns,
+        private LinodeClient $linode, private MachineFailoverNativeBridge $bridge) {}
+
+    public function reconcile(string $execution, string $source, string $candidate, int $admin, bool $apply = false): array
+    {
+        if (!Str::isUuid($execution) || $source === $candidate || !ctype_digit($source) || !ctype_digit($candidate))
+            throw new CloudException('invalid_resource');
+        $this->registry->actor($admin);
+        MachineFailoverOperatorPermit::requireLegacyClosed();
+        $args = [$execution, $source, $candidate, $admin];
+        $prior = Grant::query()->useWritePdo()->where('execution_id', $execution)->first();
+        if ($prior && $prior->admin_id === $admin && $prior->released_at && $prior->writer_slot === null
+            && ($prior->closure_receipt['origin'] ?? null) === self::ORIGIN
+            && ($prior->closure_receipt['ids'] ?? null) === [$source, $candidate]) return ['state' => 'closed', 'absence_reads' => 2];
+        $first = $this->context(...$args);
+        $this->observe($first);
+        $at = now()->timestamp;
+        Sleep::sleep(10);
+        // Never hold a DB transaction open while waiting for the second provider observation.
+        $finish = function () use ($first, $args, $at, $admin, $apply) {
+            $current = $this->context(...$args);
+            if ($current['hash'] !== $first['hash']) $this->changed();
+            $this->observe($current);
+            $end = now()->timestamp;
+            if ($end - $at < 10 || $end - $at > 60) $this->changed();
+            if (!$apply) return ['state' => 'verified', 'absence_reads' => 2];
+            DB::transaction(function () use ($args, $current, $at, $end, $admin) {
+                $c = $this->context(...[...$args, true]);
+                if ($c['hash'] !== $current['hash'] || now()->timestamp - $end > 10) $this->changed();
+                $receipt = ['origin' => self::ORIGIN, 'ids' => $c['ids'], 'read_at' => [$at, $end],
+                    'source_hash' => MachineFailoverHandoverEvidence::hash($c['pin']), 'member_id' => $c['member']->member_id,
+                    'result' => 'source_and_candidate_confirmed_absent', 'dns_baseline' => $c['grant']->stop_receipt['baseline_sha256'],
+                    'attempt_id' => $c['attempt']->id, 'previous_task_status' => $c['task']->status];
+                // Keep the original DNS origin and its historical identity until an explicit new cutover.
+                $c['sourceTask']->fill(['evidence' => array_merge($c['sourceTask']->evidence ?? [], ['absent_grant' => $c['grant']->id])])->save();
+                foreach ([$c['owner'], $c['next']] as $instance) $instance->fill(['status' => 'absent'])->save();
+                foreach ([$c['oldResource'], $c['resource']] as $resource) $resource->fill(['status' => 'missing'])->save();
+                $c['task']->fill(['status' => 'cancelled', 'reason' => 'external_absence_confirmed', 'finished_at' => $end])->save();
+                $c['attempt']->fill(['status' => 'released'])->save();
+                $c['grant']->fill(['writer_slot' => null, 'released_at' => $end, 'released_by' => $admin, 'closure_receipt' => $receipt])->save();
+            });
+            return ['state' => 'closed', 'absence_reads' => 2];
+        };
+        return $apply ? $this->registry->locked($finish) : $finish();
+    }
+
+    public static function absentReceipt(Task $task, array $pin): Grant
+    {
+        $id = $task->evidence['absent_grant'] ?? null;
+        $grant = is_string($id) ? Grant::query()->useWritePdo()->find($id) : null;
+        if (!$grant?->released_at || $grant->writer_slot !== null || !is_string($grant->stop_receipt['managed_record_id'] ?? null)
+            || ($grant->closure_receipt['origin'] ?? null) !== self::ORIGIN
+            || ($grant->closure_receipt['ids'][0] ?? null) !== $task->external_id
+            || ($grant->closure_receipt['source_hash'] ?? null) !== MachineFailoverHandoverEvidence::hash($pin))
+            throw new CloudException('native_source_identity_changed');
+        return $grant;
+    }
+
+    private function observe(array $c): void
+    {
+        foreach ($c['ids'] as $index => $id) $this->requireAbsent($c['accounts'][$index], $id);
+        $review = $this->dns->review($c['grant']->only(['service_id', 'service_revision', 'context_hash']), $c['member']->member_id);
+        if (!MachineIntentJson::same($c['binding']->payload['pin'], $review['pin'])
+            || ($c['grant']->stop_receipt['baseline_sha256'] ?? null) !== $review['baseline_sha256']) $this->changed();
+    }
+
+    public function requireAbsent(Account $account, string $id): void
+    {
+        // A restricted user's 404 can mean hidden rather than deleted.
+        if (!app(LinodeFailoverCostClient::class)->authority($account)) throw new CloudException('provider_scope_unverified');
+        try { $this->linode->instance($account, $id); }
+        catch (CloudRequestFailure $e) {
+            if (($e->decision['http_status'] ?? null) === 404 && ($e->decision['kind'] ?? null) === 'resource_missing') return;
+            throw $e;
+        }
+        throw new CloudException('instance_still_present');
+    }
+
+    private function context(string $execution, string $source, string $candidate, int $admin, bool $lock = false): array
+    {
+        $this->registry->actor($admin);
+        MachineFailoverOperatorPermit::requireLegacyClosed();
+        $q = fn ($class) => $class::query()->useWritePdo()->when($lock, fn ($q) => $q->lockForUpdate());
+        $rt = $q(Runtime::class)->findOrFail($execution);
+        $run = $q(Execution::class)->findOrFail($execution);
+        $grant = $q(Grant::class)->where('execution_id', $execution)->sole();
+        app(MachineFailoverHandover::class)->assertOriginal($grant, $run);
+        if ($run->status !== 'needs_review' || $rt->state !== 'finished' || $rt->lease_until || $rt->ticket_hash || $rt->stop_requested_at
+            || $run->admin_id !== $admin || $grant->admin_id !== $admin || $grant->writer_slot !== 1
+            || $grant->released_at || $grant->revoked_at || $grant->closure_receipt !== null || $grant->expires_at > now()->timestamp
+            || !MachineFailoverOperatorPermit::issuedForOperator($grant)
+            || $q(Execution::class)->where('service_id', $run->service_id)->where('status', 'running')->exists()) $this->changed();
+        $snapshot = $this->registry->snapshot($run->service_id, $run->service_revision);
+        $member = $q(Member::class)->where('execution_id', $execution)->sole();
+        $attempt = $q(Attempt::class)->where('execution_member_id', $member->id)->sole();
+        $binding = $this->dns->forGrant($grant);
+        if (!$binding || $member->phase !== 'needs_review' || ($member->payload['agent_only'] ?? false) !== true
+            || ($member->payload['planned'] ?? false) !== true || $attempt->ordinal !== 1 || $attempt->status !== 'dispatched'
+            || $attempt->id !== $member->attempt_id || !empty($attempt->payload['dns_set_runs']) || isset($attempt->payload['transition_id'])) $this->changed();
+        $this->dns->assertCurrent($binding, $snapshot, $admin, $member->member_id, initiating: true);
+        $set = $snapshot['dns_sets'][0];
+        if ($q(DnsRun::class)->where('request_key', MachineNativeDnsAdmission::requestKey($attempt->id, $set['id']))->exists()
+            || $q(MachineDnsTransition::class)->where('request_key', $this->bridge->dnsRequestKey($attempt, $admin))->exists()) $this->changed();
+        $task = $q(Task::class)->findOrFail($attempt->task_id);
+        $owner = $q(Instance::class)->findOrFail($member->payload['source_instance_id']);
+        $sourceTask = $q(Task::class)->findOrFail($owner->task_id);
+        $oldResource = $q(Resource::class)->findOrFail($owner->resource_id);
+        $pin = app(MachineNativeDnsAdmission::class)->sourceForMember($member);
+        $next = $q(Instance::class)->where('task_id', $task->id)->sole();
+        $resource = $q(Resource::class)->findOrFail($next->resource_id);
+        $account = $q(Account::class)->findOrFail($task->account_id);
+        $sourceAccount = $q(Account::class)->findOrFail($sourceTask->account_id);
+        $accounts = [$sourceAccount, $account];
+        if ($owner->status !== 'active' || $sourceTask->external_id !== $source || $task->external_id !== $candidate
+            || $account->provider !== 'linode' || $sourceAccount->provider !== 'linode' || $sourceAccount->revision !== $sourceTask->account_revision
+            || $task->account_revision !== $account->revision || !MachineFailoverAgentOnly::unbound($task->machine_id)
+            || $task->admin_id !== $admin || !$task->dispatched_at || $task->status !== 'awaiting_acceptance'
+            || $task->request_key !== hash('sha256', $admin . ':' . $attempt->request_id)
+            || ($task->evidence['dns_changed'] ?? null) !== false || ($task->evidence['old_resources_changed'] ?? null) !== false
+            || $task->machine_id !== $sourceTask->machine_id || $task->installation_id === $sourceTask->installation_id
+            || !$this->bridge->bindingCurrent($attempt, $task) || $next->policy_id !== $owner->policy_id
+            || $next->policy_revision !== $owner->policy_revision || $next->active_policy_id !== null || $next->status !== 'ready'
+            || $next->installation_id !== $task->installation_id || $resource->installation_id !== $task->installation_id
+            || $resource->external_id !== $candidate || $resource->account_id !== $account->id || $resource->provider !== 'linode'
+            || $resource->provider_created_at !== $task->provider_created_at || $resource->machine_id !== $task->machine_id
+            || $resource->active_task_id || $resource->armed || $resource->auto_boot
+            || $resource->machine_authority !== $task->machine_authority || $oldResource->id === $resource->id) $this->changed();
+        $ids = [$source, $candidate];
+        $hash = MachineFailoverHandoverEvidence::hash([$ids, $pin, $grant->id, $grant->context_hash, $binding->proof_hash,
+            $rt->generation, $attempt->id, $member->id, $task->id, $next->id, $resource->id, $account->revision, $task->installation_id]);
+        return compact('ids', 'hash', 'pin', 'member', 'attempt', 'grant', 'binding', 'task', 'owner', 'sourceTask',
+            'oldResource', 'next', 'resource', 'accounts');
+    }
+
+    private function changed(): never { throw new CloudException('deleted_pair_scope_changed'); }
+}

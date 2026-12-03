@@ -117,7 +117,7 @@ class MachineReplacementService
         $manual = $planned ? app(MachineFailoverPlannedReplacement::class)->validate($plan, $dnsScope ?? []) : null;
         $source = $manual['source_installation_id'] ?? $plan->evidence['installation_id'] ?? null;
         $sourceTask = $active ? Task::query()->find($active->task_id) : null;
-        if (!$active || !$sourceTask || $sourceTask->status !== 'accepted' || $active->installation_id !== $source
+        if (!$active || (!$planned && $active->status !== 'active') || !$sourceTask || $sourceTask->status !== 'accepted' || $active->installation_id !== $source
             || $active->policy_revision !== $policy->revision) throw new CloudException('ownership_mismatch');
         $this->ownership->assertExclusive($policy);
         $context = $manual['source_context_key'] ?? $this->failureContext($plan, $policy, $source, $current !== null || $attempt !== null);
