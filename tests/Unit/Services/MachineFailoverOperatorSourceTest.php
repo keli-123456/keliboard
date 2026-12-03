@@ -37,11 +37,12 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             '17 saved existing member' => [17, false, 'edit'], '17 configuration drift' => [17, false, 'drift'],
             '17 policy newer than saved member' => [17, false, 'edit-stale'],
             '17 member revision must not be downgraded' => [17, false, 'edit-future'],
-            '41 new member' => [41, false, 'add']];
+            '41 new member' => [41, false, 'add'],
+            'two independent installations on the same panel machine' => [41, false, 'add', true]];
     }
 
     #[DataProvider('sourceKinds')]
-    public function test_operator_adopts_and_observes_only_a_verified_existing_source_without_enabling_writes(int $machineId, bool $private, string $flow = 'cli'): void
+    public function test_operator_adopts_and_observes_only_a_verified_existing_source_without_enabling_writes(int $machineId, bool $private, string $flow = 'cli', bool $shared = false): void
     {
         foreach (['2026_11_07_180000_create_machine_failover_native_journal.php', '2026_11_18_000000_create_machine_failover_handover_grants.php',
             '2026_06_12_000002_create_v2_server_machine_release_table.php', '2026_07_14_000001_add_binary_sha256_to_server_machine_release.php'] as $file)
@@ -61,12 +62,14 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             'status' => 'running', 'observed_at' => time()]);
         $binary = $private ? str_repeat('d', 64) : $release->binary_sha256;
         $runtime = ['version' => $release->version, 'binary_sha256' => $binary, 'observation_session' => str_repeat('c', 32)];
-        $sample = function (bool $reachable, array $change = []) use ($machine, $resource, $ip, $runtime) {
+        $sample = function (bool $reachable, array $change = [], ?MachineCloudResource $source = null) use ($machine, $resource, $runtime) {
+            $source ??= $resource;
+            $ip = $source->public_ips[0];
             $config = app(MachineEntryProbe::class)->configuration();
             $probe = ['schema' => 1, 'revision' => $config['revision'], 'state' => 'ready', 'checked_at' => $this->clock,
                 'targets' => array_map(fn ($t, $i) => ['id' => $t['id'], 'status' => $reachable && $i === 0 ? 'reachable' : 'unreachable',
                     'source_ip' => $ip], $config['targets'], array_keys($config['targets']))];
-            app(MachineAddressInventory::class)->record($machine, $resource->installation_id, ['public_ipv4' => $ip],
+            app(MachineAddressInventory::class)->record($machine, $source->installation_id, ['public_ipv4' => $ip],
                 $this->clock, $change + $runtime, $probe);
         };
         $sample(true);
@@ -203,6 +206,80 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         self::assertSame(['policies_checked' => 1, 'errors' => 0, 'executed' => false], $observer->collectOperator());
         self::assertSame('healthy', $observer->summary($policy->fresh(), $this->clock)['probe']['state']);
         self::assertSame(1, MachineFailoverObservation::query()->count());
+        if ($shared) {
+            $migration = require base_path('database/migrations/2026_12_03_230000_scope_failover_members_to_independent_policies.php');
+            $migration->up();
+            $add = ['service_id' => $service['id'], 'expected_revision' => $revision,
+                'policy' => array_replace($draft, ['name' => 'B'])];
+            try {
+                $registry->addSourceMember($add, $this->admin->id, true);
+                self::fail('B must not adopt A when there is no independent instance.');
+            } catch (CloudException $error) { self::assertSame('source_identity_unverified', $error->getMessage()); }
+            $second = $resource->replicate()->fill(['external_id' => '8282', 'installation_id' => str_repeat('e', 32),
+                'public_ips' => ['9.9.9.9'], 'label' => 'fixture-second']);
+            $second->save();
+            $sample(true, [], $second);
+            Http::fake(['https://api.linode.com/v4/linode/instances/8282*' => Http::response(['id' => 8282, 'label' => $second->label,
+                'status' => 'running', 'created' => $second->provider_created_at, 'region' => $second->region,
+                'type' => $second->size, 'ipv4' => $second->public_ips])]);
+            $other = $registry->save(['name' => 'Separate service'], $this->admin->id);
+            try {
+                $registry->addSourceMember(array_replace($add, ['service_id' => $other['id'], 'expected_revision' => $other['revision']]), $this->admin->id, true);
+                self::fail('A different service cannot share this panel machine.');
+            } catch (CloudException $error) { self::assertSame('machine_in_use', $error->getMessage()); }
+            $both = $registry->addSourceMember($add, $this->admin->id, true);
+            self::assertSame(['registered', 'registered'], array_column($both['members'], 'source_monitoring'), $both['members'][1]['source_monitoring_error'] ?? '');
+            self::assertSame([$machineId, $machineId], array_column($both['members'], 'machine_id'));
+            $b = $policy->newQuery()->findOrFail($both['members'][1]['policy_id']);
+            self::assertNotSame($policy->id, $b->id);
+            self::assertNotSame($policy->fresh()->slot, $b->slot);
+            self::assertSame($second->installation_id, MachineOwnedInstance::query()->where('active_policy_id', $b->id)->sole()->installation_id);
+            for ($i = 0; $i < 2; $i++) {
+                $this->tick(); $sample(false); $sample(true, [], $second); $observer->collectOperator();
+            }
+            self::assertTrue($observer->summary($policy->fresh(), $this->clock)['threshold_reached']);
+            self::assertSame('healthy', $observer->summary($b, $this->clock)['probe']['state']);
+            self::assertFalse($observer->summary($b, $this->clock)['threshold_reached']);
+            (require base_path('database/migrations/2026_11_18_010000_add_machine_failover_handover_receipts.php'))->up();
+            $edit = $b->only(array_keys($draft)) + ['id' => $b->id, 'expected_revision' => $b->revision,
+                'member_template' => ['service_id' => $service['id'], 'revision' => $both['revision'], 'member_id' => $both['members'][1]['id']]];
+            $edit['size'] = 'g6-standard-2';
+            $policies = app(\App\Services\ServerMachine\Cloud\MachineFailoverPolicyService::class);
+            $wrong = $edit; $wrong['member_template']['member_id'] = $both['members'][0]['id'];
+            try { $policies->save($wrong, $this->admin->id); self::fail('A sibling cannot authorize this edit.'); }
+            catch (CloudException $error) { self::assertSame('config_changed', $error->getMessage()); }
+            $bSource = MachineOwnedInstance::query()->where('active_policy_id', $b->id)->sole();
+            $bTask = MachineProvisionTask::query()->findOrFail($bSource->task_id);
+            $bTask->update(['status' => 'waiting_initialization']);
+            try { $policies->save($edit, $this->admin->id); self::fail('An in-flight task must retain its selected size.'); }
+            catch (CloudException $error) { self::assertSame('run_active', $error->getMessage()); }
+            $bTask->update(['status' => 'accepted']);
+            $auto = 'v2_machine_failover_service_auto';
+            if (!\Illuminate\Support\Facades\Schema::hasTable($auto))
+                (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+            DB::table($auto)->insert(['service_id' => $service['id'], 'enabled' => true, 'generation' => 1,
+                'service_revision' => $both['revision'], 'admin_id' => $this->admin->id, 'changed_at' => $this->clock]);
+            try { $policies->save($edit, $this->admin->id); self::fail('Editing must never turn off automation implicitly.'); }
+            catch (CloudException $error) { self::assertSame('disable_auto_for_template', $error->getMessage()); }
+            self::assertTrue((bool) DB::table($auto)->where('service_id', $service['id'])->value('enabled'));
+            self::assertSame($b->revision, $b->fresh()->revision);
+            DB::table($auto)->where('service_id', $service['id'])->update(['enabled' => false]);
+            $new = $policies->save($edit, $this->admin->id);
+            self::assertSame('g6-standard-2', $new['size']);
+            self::assertSame('g6-standard-4', $second->fresh()->size);
+            self::assertSame('g6-standard-4', $policy->fresh()->size);
+            self::assertSame($new['revision'], MachineOwnedInstance::query()->where('active_policy_id', $b->id)->sole()->policy_revision);
+            $snap = $registry->snapshot($service['id'], $both['revision'] + 1);
+            self::assertSame(['g6-standard-4', 'g6-standard-2'], array_column(array_column($snap['members'], 'policy'), 'size'));
+            try { $policies->save($edit, $this->admin->id); self::fail('Old template revisions cannot be replayed.'); }
+            catch (CloudException $error) { self::assertSame('config_changed', $error->getMessage()); }
+            MachineOwnedInstance::query()->where('active_policy_id', $b->id)->update(['active_policy_id' => null]);
+            self::assertSame('source_unverified', $observer->summary($b, $this->clock)['probe']['reason']);
+            try { $migration->down(); self::fail('Rollback must retain both members.'); }
+            catch (\RuntimeException $error) { self::assertStringContainsString('multiple failover members', $error->getMessage()); }
+            Bus::assertNothingDispatched();
+            return;
+        }
         $this->tick(); $sample(false); $observer->collectOperator();
         self::assertFalse($observer->summary($policy->fresh(), $this->clock)['threshold_reached']);
         $this->tick(); $sample(false); $observer->collectOperator();

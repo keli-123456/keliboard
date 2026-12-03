@@ -143,6 +143,8 @@ class MachineProviderGroupsTest extends TestCase
 
     public function test_service_detail_reuses_source_policy_and_updates_template_atomically(): void
     {
+        config(['machine_provision.supported_sizes' => ['g6-standard-4'],
+            'machine_provision.providers.digitalocean.sizes' => ['s-1vcpu-1gb'], 'machine_provision.providers.vultr.sizes' => ['vc2-1c-1gb']]);
         $resource = $this->enrolledSource(); $bound = $resource->fresh()->getRawOriginal();
         (require base_path('database/migrations/2026_11_07_140000_create_machine_failover_services.php'))->up();
         $sources = app(MachineFailoverExistingSource::class); $policies = app(MachineFailoverPolicyService::class);

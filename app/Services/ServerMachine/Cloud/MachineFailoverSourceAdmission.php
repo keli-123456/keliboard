@@ -84,8 +84,8 @@ final class MachineFailoverSourceAdmission
                 $member->fill(['policy_revision' => $policy->revision])->save();
                 $service = MachineFailoverService::query()->findOrFail($member->service_id);
                 $service->fill(['revision' => $service->revision + 1, 'updated_by' => $scope['admin_id']])->save();
-                $plan += ['machine_id' => $policy->machine_id, 'slot' => $slot, 'region' => $policy->region,
-                    'size' => $policy->size, 'image' => $policy->image];
+                $plan += ['machine_id' => $policy->machine_id, 'slot' => $slot, 'region' => $resource->region,
+                    'size' => $resource->size, 'image' => $policy->image];
                 $task = MachineProvisionTask::query()->create(['id' => $id, 'request_key' => $expected, 'admin_id' => $scope['admin_id'],
                     'account_id' => $account->id, 'account_revision' => $account->revision, 'machine_id' => $policy->machine_id,
                     'machine_authority' => $policy->machine_authority, 'slot' => $slot, 'installation_id' => $resource->installation_id,
@@ -117,10 +117,14 @@ final class MachineFailoverSourceAdmission
         $snapshot = $this->registry->snapshot($scope['service_id'], $scope['service_revision']);
         $member = MachineFailoverMember::query()->where('service_id', $scope['service_id'])->where('enabled', true)->find($scope['member_id']);
         if (!$member || $member->machine_id !== $scope['machine_id']
-            || MachineFailoverExecution::query()->where('service_id', $scope['service_id'])->exists()
             || MachineFailoverRun::query()->where('service_id', $scope['service_id'])->where('status', 'running')->exists()
             || MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists())
             throw new CloudException('operator_scope_changed');
+        if (MachineFailoverExecution::query()->where('service_id', $scope['service_id'])->exists()) {
+            if (!MachineFailoverMember::query()->where('service_id', $member->service_id)->where('machine_id', $member->machine_id)
+                ->where('id', '!=', $member->id)->exists()) throw new CloudException('operator_scope_changed');
+            app(MachineFailoverHandover::class)->assertSettledForManaged($member->service_id);
+        }
         $policy = MachineFailoverPolicy::query()->findOrFail($member->policy_id);
         if (!MachineFailoverExistingSource::isDraft($policy) || MachineOwnedInstance::query()->where('policy_id', $policy->id)->exists())
             throw new CloudException('source_admission_not_pending');

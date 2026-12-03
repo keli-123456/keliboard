@@ -205,6 +205,11 @@ class MachineFailoverObserver
         if (Schema::hasTable('v2_machine_owned_instance')) {
             $active = MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->first(['installation_id', 'version', 'binary_sha256', 'ip']);
             if ($active) $rows = isset($rows[$active->installation_id]) ? [$active->installation_id => $rows[$active->installation_id]] : [];
+            elseif (Schema::hasTable('v2_machine_failover_member') && Member::query()->where('machine_id', $machine->id)
+                ->where('policy_id', '!=', $policy->id)->exists()) {
+                // A lone fresh heartbeat can be the sibling's, not this member's source.
+                return array_replace($result, ['reason' => 'source_unverified']);
+            }
         }
         $fresh = array_filter($rows, fn ($row) => is_int($row['at'] ?? null) && $row['at'] >= max((int) $policy->created_at, $now - $policy->stale_after_seconds) && $row['at'] <= $now);
         if (!$fresh) return array_replace($result, ['reason' => $rows ? 'agent_stale' : 'initialization_required']);

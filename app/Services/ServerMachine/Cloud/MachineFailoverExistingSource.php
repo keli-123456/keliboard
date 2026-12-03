@@ -37,9 +37,9 @@ final class MachineFailoverExistingSource
         return self::PREFIX . $proof;
     }
 
-    public function inspect(int $machineId, ?int $policyId = null, ?string $expectedIp = null): array
+    public function inspect(int $machineId, ?int $policyId = null, ?string $expectedIp = null, ?int $service = null): array
     {
-        [$resource, $account, $ip, $proof, $ips] = $this->evidence($machineId, $policyId);
+        [$resource, $account, $ip, $proof, $ips] = $this->evidence($machineId, $policyId, service: $service);
         if ($expectedIp !== null && !in_array($expectedIp, $ips, true)) throw new CloudException('source_identity_unverified');
         $ip = $expectedIp ?? $ip;
         $client = match ($account->provider) {
@@ -60,14 +60,14 @@ final class MachineFailoverExistingSource
             || ($instance['status'] ?? null) !== 'running' || !in_array($ip, $instance['public_ips'] ?? [], true)) {
             throw new CloudException('source_identity_unverified');
         }
-        $this->assertCurrent($machineId, $policyId, $proof);
+        $this->assertCurrent($machineId, $policyId, $proof, service: $service);
         return ['machine_id' => $machineId, 'provider' => $account->provider, 'region' => $resource->region,
-            'size' => $resource->size, 'proof' => $proof];
+            'size' => $resource->size, 'proof' => $proof] + ($service === null ? [] : ['external_id' => $resource->external_id]);
     }
 
-    public function assertCurrent(int $machineId, ?int $policyId, string $proof, bool $lock = false): void
+    public function assertCurrent(int $machineId, ?int $policyId, string $proof, bool $lock = false, ?int $service = null): void
     {
-        [, , , $current] = $this->evidence($machineId, $policyId, $lock);
+        [, , , $current] = $this->evidence($machineId, $policyId, $lock, $service);
         if (!hash_equals($current, $proof)) throw new CloudException('source_identity_changed');
     }
 
@@ -89,7 +89,7 @@ final class MachineFailoverExistingSource
         return $ips;
     }
 
-    private function evidence(int $machineId, ?int $policyId, bool $lock = false): array
+    private function evidence(int $machineId, ?int $policyId, bool $lock = false, ?int $service = null): array
     {
         if (!Schema::hasColumn('v2_machine_cloud_resource', 'provider') || !Schema::hasTable('v2_machine_failover_policy')) {
             throw new CloudException('migration_required');
@@ -97,6 +97,9 @@ final class MachineFailoverExistingSource
         $machineQuery = ServerMachine::query();
         $resourceQuery = Resource::query()->where('machine_id', $machineId)->orderBy('id')->limit(2);
         $machine = ($lock ? $machineQuery->lockForUpdate() : $machineQuery)->find($machineId);
+        if (!$machine?->is_active) throw new CloudException('source_identity_unverified');
+        $peers = app(MachineInstanceOwnership::class)->siblings($machine, $policyId, $service);
+        $resourceQuery->whereNotIn('id', $peers->pluck('resource_id')->filter());
         $resources = ($lock ? $resourceQuery->lockForUpdate() : $resourceQuery)->get();
         if (!$machine?->is_active || $resources->count() !== 1) throw new CloudException('source_identity_unverified');
         $resource = $resources->first();
@@ -107,7 +110,9 @@ final class MachineFailoverExistingSource
         }
         $policy = $policyId ? Policy::query()->find($policyId) : null;
         if (($policyId && (!$policy || $policy->machine_id !== $machineId || !self::isDraft($policy)))
-            || Policy::query()->where('machine_id', $machineId)->when($policyId, fn ($q) => $q->where('id', '!=', $policyId))->exists()
+            || Policy::query()->where('machine_id', $machineId)->whereNotIn('id', $peers->pluck('policy_id'))
+                ->when($policyId, fn ($q) => $q->where('id', '!=', $policyId))->exists()
+            || $peers->contains('installation_id', $installation)
             || $resource->auto_boot || $resource->armed || $resource->active_task_id !== null
             || (Schema::hasTable('v2_machine_owned_instance') && DB::table('v2_machine_owned_instance')->where('resource_id', $resource->id)->exists())
             || (Schema::hasTable('v2_machine_dns_binding') && DB::table('v2_machine_dns_binding')->where('machine_id', $machineId)->exists())) {
@@ -119,11 +124,12 @@ final class MachineFailoverExistingSource
         try {
             $reports = $this->addresses->snapshots([$machine], true)[$machineId] ?? [];
             $fresh = array_filter($reports, fn ($row) => ($row['at'] ?? 0) >= $now - 180);
+            $fresh = array_diff_key($fresh, array_flip($peers->pluck('installation_id')->all()));
             $report = $fresh[$installation] ?? [];
             if (count($fresh) !== 1 || ($report['installation_id'] ?? null) !== $installation || $report['at'] > $now + 30) {
                 throw new CloudException('source_agent_unverified');
             }
-            $this->assertNodeScope($machineId, $installation, $now);
+            $this->assertNodeScope($machineId, [...$peers->pluck('installation_id')->all(), $installation], $now);
         } catch (CloudException $error) {
             throw $error;
         } catch (\Throwable) {
@@ -144,7 +150,7 @@ final class MachineFailoverExistingSource
         return [$resource, $account, $ips[0], $proof, $ips, $report['runtime'] ?? []];
     }
 
-    private function assertNodeScope(int $machineId, string $installation, int $now): void
+    private function assertNodeScope(int $machineId, array $installations, int $now): void
     {
         if (!Schema::hasTable('v2_server')) throw new CloudException('source_identity_unverified');
         $bindings = NodeMachineBinding::available();
@@ -157,7 +163,7 @@ final class MachineFailoverExistingSource
             }
             foreach ($this->nodes->snapshot($node->id) as $row) {
                 if (($row['last_seen_at'] ?? 0) >= $now - 180
-                    && (($row['machine_id'] ?? null) !== $machineId || ($row['installation_id'] ?? null) !== $installation)) {
+                    && (($row['machine_id'] ?? null) !== $machineId || !in_array($row['installation_id'] ?? null, $installations, true))) {
                     throw new CloudException('machine_in_use');
                 }
             }

@@ -3,6 +3,7 @@ namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineCloudResource;
 use App\Models\MachineFailoverPolicy as Policy;
+use App\Models\MachineFailoverMember;
 use App\Models\MachineOwnedInstance as Instance;
 use App\Models\MachineProvisionTask;
 use App\Models\Server;
@@ -39,8 +40,41 @@ class MachineInstanceOwnership
 
     public function assertExclusive(Policy $policy, ?string $candidate = null): void
     {
-        $owned = Instance::query()->where('policy_id', $policy->id)->get();
         $machine = ServerMachine::query()->findOrFail($policy->machine_id);
+        $owned = $this->verifiedInstances($policy, $machine);
+        // Siblings share panel credentials, never ownership of each other's cloud resources.
+        $peers = $this->siblings($machine, $policy->id);
+        $known = $owned->concat($peers);
+        $allowed = $known->pluck('installation_id')->all(); if ($candidate !== null) $allowed[] = $candidate;
+        if ($candidate !== null && $peers->contains('installation_id', $candidate)) throw new CloudException('ownership_mismatch');
+        if (MachineCloudResource::query()->where('machine_id', $policy->machine_id)->whereNotIn('id', $known->pluck('resource_id')->filter())->exists()) throw new CloudException('machine_in_use');
+        if (Schema::hasTable('v2_machine_dns_binding') && DB::table('v2_machine_dns_binding')->where('machine_id', $policy->machine_id)->exists()) throw new CloudException('machine_in_use');
+        foreach ((app(MachineAddressInventory::class)->snapshots([$machine], true)[$machine->id] ?? []) as $id => $row) {
+            if (($row['at'] ?? 0) >= time() - 300 && !in_array($id, $allowed, true)) throw new CloudException('machine_in_use');
+        }
+        $this->assertNodeScope($machine, $allowed);
+    }
+
+    public function siblings(ServerMachine $machine, ?int $policyId, ?int $service = null): \Illuminate\Support\Collection
+    {
+        if (!Schema::hasTable('v2_machine_failover_member')) return collect();
+        $service ??= $policyId ? MachineFailoverMember::query()->where('policy_id', $policyId)->value('service_id') : null;
+        if (!$service) return collect();
+        $others = Policy::query()->where('machine_id', $machine->id)->when($policyId, fn ($q) => $q->where('id', '!=', $policyId))->get();
+        if ($others->isEmpty()) return collect();
+        if (!Schema::hasIndex('v2_machine_failover_member', 'failover_member_machine_policy')) throw new CloudException('machine_in_use');
+        $members = MachineFailoverMember::query()->where('service_id', $service)->where('machine_id', $machine->id)->get()->keyBy('policy_id');
+        $peers = collect();
+        foreach ($others as $other) {
+            if ($members->get($other->id)?->policy_revision !== $other->revision) throw new CloudException('machine_in_use');
+            $peers = $peers->concat($this->verifiedInstances($other, $machine));
+        }
+        return $peers;
+    }
+
+    private function verifiedInstances(Policy $policy, ServerMachine $machine): \Illuminate\Support\Collection
+    {
+        $owned = Instance::query()->where('policy_id', $policy->id)->get();
         foreach ($owned as $instance) {
             $task = MachineProvisionTask::query()->find($instance->task_id);
             if (!$task || $task->installation_id !== $instance->installation_id || $task->machine_id !== $policy->machine_id
@@ -53,12 +87,11 @@ class MachineInstanceOwnership
                     || $resource->provider_created_at !== $task->provider_created_at) throw new CloudException('ownership_mismatch');
             }
         }
-        $allowed = $owned->pluck('installation_id')->all(); if ($candidate !== null) $allowed[] = $candidate;
-        if (MachineCloudResource::query()->where('machine_id', $policy->machine_id)->whereNotIn('id', $owned->pluck('resource_id')->filter())->exists()) throw new CloudException('machine_in_use');
-        if (Schema::hasTable('v2_machine_dns_binding') && DB::table('v2_machine_dns_binding')->where('machine_id', $policy->machine_id)->exists()) throw new CloudException('machine_in_use');
-        foreach ((app(MachineAddressInventory::class)->snapshots([$machine], true)[$machine->id] ?? []) as $id => $row) {
-            if (($row['at'] ?? 0) >= time() - 300 && !in_array($id, $allowed, true)) throw new CloudException('machine_in_use');
-        }
+        return $owned;
+    }
+
+    private function assertNodeScope(ServerMachine $machine, array $allowed): void
+    {
         $bindings = NodeMachineBinding::available() ? DB::table('v2_server_machine_binding')->where('machine_id', $machine->id)->pluck('server_id') : [];
         $nodes = Server::query()->where('enabled', true)->where(fn ($query) => $query->where('machine_id', $machine->id)->orWhereIn('id', $bindings))->get(['id', 'machine_id']);
         foreach ($nodes as $node) {

@@ -39,6 +39,7 @@ class MachineFailoverServiceRegistry
         $result['dns_sets_available'] = app(MachineFailoverDnsRegistry::class)->available();
         $result['source_monitoring_available'] = $this->monitoringAvailable();
         if (!$result['available']) return $result;
+        $result['shared_machine_members_available'] = Schema::hasIndex('v2_machine_failover_member', 'failover_member_machine_policy');
         $members = Member::query()->get()->keyBy('policy_id');
         $result['policies'] = Policy::query()->orderBy('id')->limit(100)->get()->map(fn ($policy) => $policy->only(['id', 'name', 'revision', 'machine_id',
             'region', 'size', 'image', 'dns_hostname', 'monthly_limit_usd', 'isolation_confirmed']) + ['provider' => app(MachineFailoverCredentials::class)->provider($policy),
@@ -120,14 +121,16 @@ class MachineFailoverServiceRegistry
                     || !is_int($row['priority'] ?? null) || $row['priority'] < 1 || $row['priority'] > 100) throw new CloudException('invalid_members');
                 $policy = Policy::query()->find($row['policy_id']);
                 if (!$policy || $policy->revision !== $row['policy_revision']) throw new CloudException('member_policy_changed');
-                if (isset($seen[$policy->id]) || isset($machines[$policy->machine_id])) throw new CloudException('duplicate_member');
+                if (isset($seen[$policy->id]) || (isset($machines[$policy->machine_id]) && (!$service->exists ||
+                    Member::query()->where('service_id', $service->id)->where('machine_id', $policy->machine_id)
+                        ->whereIn('policy_id', [$machines[$policy->machine_id], $policy->id])->count() !== 2))) throw new CloudException('duplicate_member');
                 if (Member::query()->where(fn ($query) => $query->where('policy_id', $policy->id)->orWhere('machine_id', $policy->machine_id))
                     ->when($service->exists, fn ($query) => $query->where('service_id', '!=', $service->id))->exists()) throw new CloudException('member_in_use');
                 if (MachineFailoverExistingSource::isDraft($policy)
                     && (!$service->exists || !Member::query()->where('service_id', $service->id)->where('policy_id', $policy->id)->exists())) {
                     app(MachineFailoverExistingSource::class)->assertDraftCurrent($policy);
                 }
-                $seen[$policy->id] = true; $machines[$policy->machine_id] = true;
+                $seen[$policy->id] = true; $machines[$policy->machine_id] = $policy->id;
                 if (array_key_exists('attempt_limit', $row)) {
                     if (!Schema::hasColumn('v2_machine_failover_member', 'attempt_limit')) throw new CloudException('migration_required');
                     if ($row['attempt_limit'] !== null && (!is_int($row['attempt_limit']) || $row['attempt_limit'] < 1 || $row['attempt_limit'] > 20)) throw new CloudException('invalid_members');
@@ -177,7 +180,8 @@ class MachineFailoverServiceRegistry
             function (Policy $policy) use ($id, $revision, $admin, $policyId) {
             $service = $this->memberTarget($id, $revision, $policyId);
             if (!MachineFailoverExistingSource::isDraft($policy)) throw new CloudException('existing_source_draft_only');
-            $linked = Member::query()->where('machine_id', $policy->machine_id)->orWhere('policy_id', $policy->id)->first();
+            if (Member::query()->where('machine_id', $policy->machine_id)->where('service_id', '!=', $id)->exists()) throw new CloudException('member_in_use');
+            $linked = Member::query()->where('policy_id', $policy->id)->first();
             if ($linked && (!$policyId || $linked->service_id !== $id || $linked->machine_id !== $policy->machine_id
                 || $linked->policy_id !== $policyId)) throw new CloudException('member_in_use');
             // Policy saving already verified the editor's expected revision. Rebind the same member
@@ -192,8 +196,48 @@ class MachineFailoverServiceRegistry
             $member->fill(['policy_revision' => $policy->revision, 'name' => $policy->name])->save();
             $service->fill(['revision' => $service->revision + 1, 'updated_by' => $admin])->save();
             return [$this->present($service), $member->id];
-        }, $monitor));
+        }, $monitor, $id));
         return $monitor ? $this->registerSources($view, [$memberId], $admin) : $view;
+    }
+
+    /** Called under the policy writer lock, in the same transaction as the policy save. */
+    public function memberForTemplateChange(Policy $policy, array $edit, array $values): Member
+    {
+        $service = Service::query()->lockForUpdate()->findOrFail($edit['service_id']);
+        $member = Member::query()->where('service_id', $service->id)->where('policy_id', $policy->id)->lockForUpdate()->find($edit['member_id']);
+        if (!$member || $member->machine_id !== $policy->machine_id || $service->revision !== $edit['revision']
+            || $member->policy_revision !== $policy->revision || $values['size'] === $policy->size) throw new CloudException('config_changed');
+        if (!MachineProvisionProviders::templateSupported(app(MachineFailoverCredentials::class)->provider($policy) ?? '',
+            $policy->region, $values['size'], $policy->image)) throw new CloudException('template_unsupported');
+        if (($values['credential_group_id'] ?? null) !== $policy->credential_group_id || ($values['provider'] ?? null) !== $policy->provider)
+            throw new CloudException('owned_identity_locked');
+        app(MachineFailoverHandover::class)->assertSettledForManaged($service->id);
+        if ($this->nativeHistory($service->id, true) || Run::query()->where('service_id', $service->id)->where('status', 'running')->exists()
+            || \App\Models\MachineFailoverHandoverGrant::query()->where('service_id', $service->id)->whereNotNull('writer_slot')->exists()
+            || \App\Models\MachineProvisionTask::query()->where('machine_id', $policy->machine_id)->where('slot', $policy->slot)
+                ->whereNotIn('status', ['accepted', 'failed', 'cancelled'])->exists()) throw new CloudException('run_active');
+        if (Schema::hasTable(MachineFailoverServiceAuto::TABLE) && DB::table(MachineFailoverServiceAuto::TABLE)
+            ->where('service_id', $service->id)->where('enabled', true)->exists()) throw new CloudException('disable_auto_for_template');
+        app(MachineInstanceOwnership::class)->assertExclusive($policy);
+        return $member;
+    }
+
+    public function linkMemberTemplate(Policy $next, Member $member, int $admin): void
+    {
+        $previous = $member->policy_revision;
+        if (array_diff(array_keys($next->getDirty()), ['size', 'revision', 'updated_by', 'catalog_fingerprint', 'catalog_checked_at']))
+            throw new CloudException('member_size_only');
+        $dns = app(MachineFailoverManagedDns::class);
+        $service = Service::query()->findOrFail($member->service_id);
+        $binding = $dns->find($service->id);
+        if ($binding) $dns->assertCurrent($binding, $this->snapshot($service->id, $service->revision), $admin, $member->id, initiating: true, settingsOnly: true);
+        if (DB::transactionLevel() < 1 || $next->revision !== $previous + 1
+            || MachineOwnedInstance::query()->where('active_policy_id', $next->id)->where('status', 'active')->where('policy_revision', $previous)
+                ->update(['policy_revision' => $next->revision]) !== 1) throw new CloudException('source_ownership_unverified');
+        $member->fill(['policy_revision' => $next->revision])->save();
+        $next->save();
+        $service->fill(['revision' => $service->revision + 1, 'updated_by' => $admin])->save();
+        if ($binding) $dns->anchorMemberTemplate($binding, $this->snapshot($service->id, $service->revision), $member->id);
     }
 
     public function retrySourceMonitoring(array $input, int $admin): array

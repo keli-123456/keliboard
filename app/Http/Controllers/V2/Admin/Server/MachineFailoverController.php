@@ -43,8 +43,10 @@ class MachineFailoverController extends Controller
     public function existingSource(Request $request, MachineFailoverExistingSource $sources)
     {
         return $this->run($request, function () use ($request, $sources) {
-            $v = $request->validate(['machine_id' => 'required|integer|min:1', 'policy_id' => 'sometimes|required|integer|min:1']);
-            return $sources->inspect((int) $v['machine_id'], isset($v['policy_id']) ? (int) $v['policy_id'] : null);
+            $v = $request->validate(['machine_id' => 'required|integer|min:1', 'policy_id' => 'sometimes|required|integer|min:1',
+                'service_id' => 'sometimes|required|integer|min:1']);
+            return $sources->inspect((int) $v['machine_id'], isset($v['policy_id']) ? (int) $v['policy_id'] : null,
+                service: isset($v['service_id']) ? (int) $v['service_id'] : null);
         });
     }
 

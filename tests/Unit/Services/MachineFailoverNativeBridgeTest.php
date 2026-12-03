@@ -116,13 +116,14 @@ class MachineFailoverNativeBridgeTest extends TestCase
     protected function tearDown(): void { Carbon::setTestNow(); parent::tearDown(); }
 
     private function fixture(int $n, string $provider = 'linode', bool $initiallyUnreachable = false, int $sampleAge = 2,
-        bool $usdo1 = false): array
+        bool $usdo1 = false, ?string $templateSize = null): array
     {
         [$region, $size, $image] = match ($provider) {
             'digitalocean' => ['sgp1', 's-1vcpu-1gb', 'debian-12-x64'], 'vultr' => ['sgp', 'vc2-1c-1gb', '2136'],
             default => ['sg-sin-2', 'g6-standard-4', 'linode/debian12'],
         };
         $machine = ServerMachine::query()->create(['name' => 'Isolated fixture ' . $n, 'token' => 'synthetic-machine-' . $n, 'is_active' => true]);
+        $size = $templateSize ?? $size;
         DB::table('v2_server')->insert(['id' => $n, 'machine_id' => $machine->id, 'enabled' => true, 'type' => 'hysteria', 'port' => 8443, 'server_port' => 8443]);
         $group = MachineCloudGroup::query()->create(['name' => 'Fixture pool ' . $n, 'name_key' => hash('sha256', 'pool' . $n), 'revision' => 1]);
         $accounts = [];
@@ -643,7 +644,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
                 if (str_contains($url, '/volumes?')) return Http::response(['page' => 1, 'pages' => 1, 'results' => 0, 'data' => []]);
                 if (str_contains($url, '/regions/')) return Http::response(['id' => 'sg-sin-2', 'status' => 'ok', 'capabilities' => ['Metadata']]);
                 if (str_contains($url, '/images/')) return Http::response(['id' => 'linode/debian12', 'status' => 'available', 'deprecated' => false, 'capabilities' => ['cloud-init']]);
-                if (str_contains($url, '/linode/types/')) return Http::response(['id' => 'g6-standard-4', 'class' => 'standard', 'price' => ['monthly' => 48], 'region_prices' => []]);
+                if (str_contains($url, '/linode/types/')) return Http::response(['id' => basename(parse_url($url, PHP_URL_PATH)), 'class' => 'standard', 'price' => ['monthly' => 48], 'region_prices' => []]);
                 if (str_contains($url, '/account/settings')) { if ($this->duringPreflight) ($this->duringPreflight)(); return Http::response(['backups_enabled' => false]); }
                 if (preg_match('~/linode/instances/(\d+)$~', $url, $m)) {
                     if ($request->method() === 'DELETE') {
@@ -800,7 +801,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
     public static function jsonProviders(): array { return [['digitalocean'], ['vultr']]; }
 
     private function startSets(array $types = ['A', 'AAAA'], string $dnsProvider = 'cloudflare', int $setCount = 1, bool $legacyDns = true,
-        bool $handover = false, ?\Closure $usdo1 = null, bool $operator = false, ?\Closure $operatorRetry = null): array
+        bool $handover = false, ?\Closure $usdo1 = null, bool $operator = false, ?\Closure $operatorRetry = null, bool $prepareOnly = false): array
     {
         foreach (['2026_11_09_180000_create_machine_failover_dns_sets.php', '2026_11_09_200000_create_machine_dns_set_runtime.php',
             '2026_11_10_010000_create_machine_native_address_proofs.php'] as $file) (require base_path('database/migrations/' . $file))->up();
@@ -849,7 +850,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
                     'RR' => substr($set['hostname'], 0, -strlen('.' . $input['zone_name'])), 'DomainName' => $input['zone_name'], 'Line' => $slot['line'], 'TTL' => 600, 'Remark' => $slot['marker'], 'Status' => 'ENABLE', 'Locked' => false];
         }
         if ($usdo1) return $usdo1($service, $view);
-        if ($operator) return ['revision' => $view['service_revision']] + $service;
+        if ($operator || $prepareOnly) return ['revision' => $view['service_revision']] + $service;
         if ($operatorRetry) return $operatorRetry($service, $view);
         return app(MachineFailoverNativeBridge::class)->start($service['id'], $view['service_revision'], array_map(fn ($f) => MachineFailoverPlan::query()
             ->where('policy_id', $f['policy']->id)->latest('id')->value('id'), $this->fixtures), $this->release->id, str_repeat('d', 32), $this->admin->id,
@@ -922,6 +923,34 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $this->assertCount(2, $this->posts);
         foreach (Attempt::query()->get() as $attempt) $this->assertTrue(app(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class)
             ->completionCurrent($attempt, Task::query()->findOrFail($attempt->task_id)));
+    }
+
+    public function test_one_shared_panel_member_replaces_only_its_instances_and_aliyun_records(): void
+    {
+        (require base_path('database/migrations/2026_12_03_230000_scope_failover_members_to_independent_policies.php'))->up();
+        $this->fixtures[] = $this->fixture(2);
+        $service = $this->startSets(['A', 'AAAA'], 'aliyun', legacyDns: false, prepareOnly: true);
+        $a = $this->fixtures[0]; $b = &$this->fixtures[1];
+        $b['machine'] = $a['machine'];
+        $shared = ['machine_id' => $a['machine']->id, 'machine_authority' => $a['policy']->machine_authority];
+        $b['policy']->fill($shared)->save();
+        $payload = $b['source']->payload;
+        $payload['plan']['machine_id'] = $a['machine']->id;
+        $b['source']->fill($shared + ['payload' => $payload, 'plan_hash' => hash('sha256', json_encode($payload['plan']))])->save();
+        \App\Models\MachineCloudResource::query()->where('external_id', $b['source']->external_id)->update($shared);
+        DB::table('v2_machine_failover_member')->where('policy_id', $b['policy']->id)->update(['machine_id' => $a['machine']->id]);
+        $this->sourceReport($b, true);
+        $original = array_filter($this->records, fn ($r) => isset($r['RecordId']) && in_array($r['Value'], [$b['sourceIp'], '2600:3c00::2'], true));
+        $this->assertCount(6, $original);
+        $plan = MachineFailoverPlan::query()->where('policy_id', $a['policy']->id)->latest('id')->firstOrFail();
+        $run = app(MachineFailoverNativeBridge::class)->start($service['id'], $service['revision'], [$plan->id], $this->release->id,
+            str_repeat('5', 32), $this->admin->id);
+        $run = $this->finishSets($this->ready($this->advance($run)));
+        $this->assertSame('completed', $run['status'], json_encode($run));
+        $this->assertCount(1, $this->posts);
+        $this->assertSame(6, $this->dnsWrites);
+        $this->assertSame($original, array_intersect_key($this->records, $original));
+        $this->assertSame($b['source']->id, MachineOwnedInstance::query()->where('active_policy_id', $b['policy']->id)->sole()->task_id);
     }
     public static function changedContexts(): array
     {
@@ -1396,8 +1425,10 @@ class MachineFailoverNativeBridgeTest extends TestCase
 
     public function test_two_members_complete_with_independent_native_tasks_and_receipts(): void
     {
-        $this->fixtures[] = $this->fixture(2); $run = $this->advance($this->start(400, 2));
+        $this->fixtures[] = $this->fixture(2, templateSize: 'g6-standard-2'); $run = $this->advance($this->start(400, 2));
         $this->assertCount(2, $this->posts); $this->assertSame(2, Attempt::count());
+        $this->assertSame('g6-standard-4', $this->task()->payload['request']['type']);
+        $this->assertSame('g6-standard-2', $this->task(1)->payload['request']['type']);
         $run = $this->ready($run); $run = $this->ready($run, 1); $run = $this->advance($run);
         $this->assertSame('completed', $run['status'], json_encode($run)); $this->assertSame(0, $run['reserved_cents']);
         $this->assertSame(2, $this->verifications); $this->assertSame(2, $this->dnsWrites);

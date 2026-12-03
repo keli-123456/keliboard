@@ -72,32 +72,38 @@ class MachineFailoverPolicyService
         return $result;
     }
 
-    public function save(array $input, int $admin, ?callable $afterSave = null, bool $verifyExisting = false): array
+    public function save(array $input, int $admin, ?callable $afterSave = null, bool $verifyExisting = false, ?int $memberService = null): array
     {
         $this->actor($admin);
         $this->requireStorage();
         $proof = $input['existing_source_proof'] ?? null;
-        unset($input['existing_source_proof']);
+        $edit = $input['member_template'] ?? null;
+        unset($input['existing_source_proof'], $input['member_template']);
+        if ($edit !== null && ($afterSave || $proof !== null || !isset($input['id']) || !is_array($edit)
+            || count($edit) !== 3 || array_diff(['service_id', 'revision', 'member_id'], array_keys($edit))
+            || array_filter($edit, fn ($v) => !is_int($v) || $v < 1))) throw new CloudException('invalid_members');
         $values = $this->normalize($input);
         $existing = app(MachineFailoverExistingSource::class);
         if ($proof !== null || $verifyExisting) {
             if (($proof !== null && (!is_string($proof) || !preg_match('/^[a-f0-9]{64}$/D', $proof))) || $values['isolation_confirmed']
                 || $values['dns_credential_id'] !== null || $values['dns_hostname'] !== '') throw new CloudException('existing_source_draft_only');
-            $verified = $existing->inspect($values['machine_id'], $input['id'] ?? null);
+            $verified = $existing->inspect($values['machine_id'], $input['id'] ?? null, service: $memberService);
             if ($proof !== null && !hash_equals($verified['proof'], $proof)) throw new CloudException('source_identity_changed');
             $proof = $verified['proof'];
         }
-        $locked = function () use ($input, $values, $admin, $proof, $existing, $afterSave) {
+        $locked = function () use ($input, $values, $admin, $proof, $existing, $afterSave, $memberService, $edit) {
             $hostname = $values['dns_hostname'];
-            $work = function () use ($input, $values, $admin, $proof, $existing, $afterSave) {
-                $credentialWork = fn () => DB::transaction(function () use ($input, $values, $admin, $proof, $existing, $afterSave) {
+            $work = function () use ($input, $values, $admin, $proof, $existing, $afterSave, $memberService, $edit) {
+                $credentialWork = fn () => DB::transaction(function () use ($input, $values, $admin, $proof, $existing, $afterSave, $memberService, $edit) {
                     $this->actor($admin);
                     $policy = isset($input['id']) ? Policy::query()->findOrFail($input['id']) : new Policy();
                     if (!$policy->exists && !array_key_exists('monthly_limit_usd', $values)) $policy->monthly_limit_usd = 0;
                     if ($policy->exists && $policy->revision !== $input['expected_revision']) throw new CloudException('config_changed');
                     if (MachineFailoverExistingSource::isDraft($policy) && $proof === null) throw new CloudException('source_identity_unverified');
+                    $member = $edit === null ? null : app(MachineFailoverServiceRegistry::class)->memberForTemplateChange($policy, $edit, $values);
                     if ($policy->exists && Schema::hasTable('v2_machine_owned_instance') && \App\Models\MachineOwnedInstance::query()->where('policy_id', $policy->id)->exists()) {
-                        foreach (array_merge(['machine_id', 'account_id', 'region', 'size', 'image', 'dns_credential_id', 'dns_hostname'], isset($values['credential_group_id']) ? ['credential_group_id', 'provider'] : []) as $field) {
+                        foreach (array_merge(['machine_id', 'account_id', 'region', 'image', 'dns_credential_id', 'dns_hostname'],
+                            $member ? [] : ['size'], isset($values['credential_group_id']) ? ['credential_group_id', 'provider'] : []) as $field) {
                             if ($policy->{$field} !== $values[$field]) throw new CloudException('owned_identity_locked');
                         }
                     }
@@ -106,7 +112,7 @@ class MachineFailoverPolicyService
                     $catalog = null;
                     if ($grouped) {
                         app(MachineFailoverCredentials::class)->pool($values['credential_group_id'], $values['provider']);
-                        if (Policy::query()->where('machine_id', $values['machine_id'])->when($policy->exists, fn ($query) => $query->where('id', '!=', $policy->id))->exists()) throw new CloudException('machine_in_use');
+                        if (!$member && (!$memberService || $proof === null) && Policy::query()->where('machine_id', $values['machine_id'])->when($policy->exists, fn ($query) => $query->where('id', '!=', $policy->id))->exists()) throw new CloudException('machine_in_use');
                         $same = $policy->exists;
                         foreach (['provider', 'credential_group_id', 'region', 'size', 'image', 'catalog_fingerprint'] as $field) $same = $same && $policy->{$field} === $values[$field];
                         if (!$same || $afterSave !== null) $catalog = app(MachineCloudCatalog::class)->validate($values);
@@ -116,7 +122,7 @@ class MachineFailoverPolicyService
                     if (!$grouped && !$account) throw new CloudException('credentials_required');
                     if (!$grouped && $account->provider !== 'linode') throw new CloudException('unsupported_provider');
                     if (!$machine || !$machine->is_active) throw new CloudException('invalid_policy');
-                    if ($proof !== null) $existing->assertCurrent($machine->id, $input['id'] ?? null, $proof, true);
+                    if ($proof !== null) $existing->assertCurrent($machine->id, $input['id'] ?? null, $proof, true, $memberService);
                     elseif ($this->machineInUse($machine, $policy->exists ? $policy : null)
                         || Policy::query()->where('machine_id', $machine->id)->where('slot', 'like', 'existing-source:%')->exists()) {
                         throw new CloudException('machine_in_use');
@@ -129,8 +135,11 @@ class MachineFailoverPolicyService
                         'updated_by' => $admin, 'revision' => $policy->exists ? $policy->revision + 1 : 1]);
                     if ($catalog !== null) $policy->catalog_checked_at = $catalog['checked_at'];
                     if (!$policy->exists) $policy->slot = $proof === null ? 'independent:' . Str::uuid() : MachineFailoverExistingSource::slot($proof);
-                    if ($policy->exists && $afterSave === null) app(MachineFailoverManagedDns::class)->linkPolicySettings($policy, $admin);
-                    $policy->save();
+                    if ($member) app(MachineFailoverServiceRegistry::class)->linkMemberTemplate($policy, $member, $admin);
+                    else {
+                        if ($policy->exists && $afterSave === null) app(MachineFailoverManagedDns::class)->linkPolicySettings($policy, $admin);
+                        $policy->save();
+                    }
                     $saved = $policy->fresh();
                     return $afterSave ? $afterSave($saved) : $this->present($saved);
                 });

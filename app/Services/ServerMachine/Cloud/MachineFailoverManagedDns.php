@@ -228,6 +228,16 @@ final class MachineFailoverManagedDns
         return MachineFailoverHandoverEvidence::hash([$snapshot, $policy, $source]);
     }
 
+    // Keep only the identity anchor. The old execution context is deliberately not rewritten:
+    // the next manual start still needs a fresh review and provider readback.
+    public function anchorMemberTemplate(Binding $binding, array $snapshot, int $member): void
+    {
+        if (DB::transactionLevel() < 1 || !isset($binding->payload['stop_receipt']['manual_attestation_sha256'])
+            || $binding->active_service_id !== $snapshot['service']['id'] || $binding->payload['pin']['member_id'] !== $member)
+            throw new CloudException('managed_dns_scope_changed');
+        $binding->fill(['payload' => array_replace($binding->payload, ['settings_scope' => $this->settingsScope($snapshot, $member)])])->save();
+    }
+
     /** Anchor an exact legacy registration, or its proven successor after a completed cutover. */
     public function rememberSettingsScope(int $service, int $revision, int $admin, ?string $acceptedTask = null, ?string $settledBinding = null): void
     {

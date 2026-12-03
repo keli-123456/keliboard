@@ -1043,6 +1043,34 @@ trait TestsHandoverDispatch
         self::assertCount(0, $this->posts); self::assertSame(0, $this->dnsWrites);
     }
 
+    public function test_replacing_member_size_preserves_existing_a_and_invalidates_old_confirmation(): void
+    {
+        [$service, $source, $op, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        [$key, $original] = $this->enrollManualRecord($service, $op, $member);
+        $admin = $this->admin->id; $id = $service['id']; $revision = $service['revision'];
+        $before = $op->preview($id, $revision, $admin, $member);
+        $p = $source['policy']->fresh();
+        $pool = app(\App\Services\ServerMachine\Cloud\MachineFailoverCredentials::class)->pool($p->credential_group_id, $p->provider);
+        $cacheKey = 'machine-cloud:catalog:' . $pool['fingerprint'];
+        $catalog = Cache::get($cacheKey);
+        $catalog['sizes'][] = ['id' => 'g6-standard-2', 'regions' => [$p->region], 'disk_gib' => 80];
+        Cache::put($cacheKey, $catalog, 600);
+        $input = $p->only(['name', 'machine_id', 'provider', 'credential_group_id', 'catalog_fingerprint', 'region', 'image',
+            'failure_threshold', 'stale_after_seconds', 'dns_credential_id', 'dns_hostname', 'isolation_confirmed', 'daily_limit', 'cooldown_seconds']);
+        app(\App\Services\ServerMachine\Cloud\MachineFailoverPolicyService::class)->save($input + ['id' => $p->id,
+            'expected_revision' => $p->revision, 'size' => 'g6-standard-2',
+            'member_template' => ['service_id' => $id, 'member_id' => $member, 'revision' => $revision]], $admin);
+        self::assertSame($original, $this->records[$key]);
+        $this->code('config_changed', fn () => $op->start($id, $before['confirmation'], $admin));
+        $this->sourceReport($source, true);
+        $after = $op->preview($id, $revision + 1, $admin, $member);
+        self::assertNull($after['blocker'], json_encode($after));
+        self::assertNotSame($before['confirmation'], $after['confirmation']);
+        self::assertSame(1, ManagedRecord::query()->count()); self::assertSame(0, Grant::query()->count());
+        self::assertCount(0, $this->posts); self::assertSame(0, $this->dnsWrites);
+    }
+
     public function test_managed_operator_legacy_binding_needs_exact_evidence_before_a_settings_edit(): void
     {
         [$service, , $op, $member] = $this->plannedOperator();
