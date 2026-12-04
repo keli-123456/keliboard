@@ -33,27 +33,21 @@ final class MachineFailoverDnsInspection
         }
         [$current] = $this->scope($service, $revision, $setId, $setRevision, $admin);
         if ($current !== $context) throw new CloudException('config_changed');
-        $after = $this->expected($current['members']); $addresses = [];
+        $after = $this->expected($current['members']); $addresses = []; $tasks = [];
         // A changed or expired address observation cannot confirm a provider record.
         foreach ($after as $member => $evidence) {
             if (($before[$member]['identity'] ?? null) === $evidence['identity']) {
                 $addresses[$member] = array_intersect_assoc($evidence['addresses'], $before[$member]['addresses']);
+                $tasks[$member] = $evidence['task'];
             }
         }
         $set = $context['set'];
-        if (Schema::hasTable(MachineFailoverMemberDns::TABLE)
-            && \Illuminate\Support\Facades\DB::table(MachineFailoverMemberDns::TABLE)->where('service_id',$service)->exists()) {
-            $managed = app(MachineFailoverManagedDns::class);
-            $binding = $managed->find($service);
-            if ($binding && ($binding->payload['pin']['set_id'] ?? null) === $setId) {
-                // These slots belong to the anchor. Peers must match their independent ledger first.
-                $records = $managed->applyIdentity($binding,$set,$records);
-            }
-        }
+        $report = $context['publications'] !== null
+            ? MachineMemberAInspection::compare($context['publications'], $context['slots'][0], $context['members'], $addresses, $tasks, $records)
+            : ['rows' => $this->inspector->compare($set, $context['slots'], $context['members'], $addresses, $records)];
         return ['schema' => 1, 'read_only' => true, 'dns_writes' => 0, 'cloud_writes' => 0, 'service_id' => $service, 'service_revision' => $revision,
             'set_id' => $setId, 'set_revision' => $setRevision, 'credential_id' => $set['credential_id'], 'credential_revision' => $set['credential_revision'],
-            'hostname' => $set['hostname'], 'provider' => $set['provider'], 'checked_at' => time(),
-            'rows' => $this->inspector->compare($set, $context['slots'], $context['members'], $addresses, $records)];
+            'hostname' => $set['hostname'], 'provider' => $set['provider'], 'checked_at' => time()] + $report;
     }
 
     private function scope(int $service, int $revision, int $setId, int $setRevision, int $admin): array
@@ -75,10 +69,15 @@ final class MachineFailoverDnsInspection
                 || !preg_match('/^keli-set-[a-f0-9]{48}$/D', $slot->marker)) throw new CloudException('invalid_dns_members');
         }
         $ids = $slots->pluck('member_id')->unique()->all();
+        $publications = MachineMemberAInspection::scope($set);
+        if ($publications !== null) {
+            if ($slots->count() !== 1) throw new CloudException('member_dns_scope_changed');
+            $ids = array_merge($ids, array_keys($publications['peers']));
+        }
         $members = MachineFailoverMember::query()->where('service_id', $service)->whereIn('id', $ids)->orderBy('id')->get();
         if ($members->count() !== count($ids) || $members->count() > 10) throw new CloudException('invalid_dns_members');
         return [['set' => $set->only(['id', 'revision', 'provider', 'credential_id', 'credential_revision', 'zone', 'zone_name', 'hostname', 'ttl']),
-            'members' => $members->keyBy('id')->map(fn ($m) => $m->only(['id', 'policy_id', 'policy_revision', 'machine_id', 'enabled']))->all(),
+            'publications' => $publications, 'members' => $members->keyBy('id')->map(fn ($m) => $m->only(['id', 'policy_id', 'policy_revision', 'machine_id', 'enabled']))->all(),
             'slots' => $slots->map(fn ($s) => $s->only(['id', 'member_id', 'type', 'line', 'marker']))->all()], $credential];
     }
 
@@ -90,8 +89,8 @@ final class MachineFailoverDnsInspection
             $policy = MachineFailoverPolicy::query()->find($member['policy_id']);
             if (!$policy || $policy->revision !== $member['policy_revision'] || $policy->machine_id !== $member['machine_id'] || !is_string($policy->machine_authority)) continue;
             try {
-                [$identity, $ips] = MachineFailoverExistingSource::isDraft($policy)
-                    ? [$policy->slot, app(MachineFailoverExistingSource::class)->dnsInspectionAddresses($policy)]
+                [$identity, $ips, $task] = MachineFailoverExistingSource::isDraft($policy)
+                    ? [$policy->slot, app(MachineFailoverExistingSource::class)->dnsInspectionAddresses($policy), null]
                     : $this->ownedAddresses($policy);
             } catch (CloudException) {
                 continue;
@@ -101,29 +100,38 @@ final class MachineFailoverDnsInspection
                 $familyIps = array_values(array_unique(array_filter($ips, fn ($ip) => str_contains($ip, ':') === ($family === 'AAAA'))));
                 if (count($familyIps) === 1) $families[$family] = $familyIps[0];
             }
-            if ($families) $result[$member['id']] = ['identity' => $identity, 'addresses' => $families];
+            if ($families) $result[$member['id']] = ['identity' => $identity, 'addresses' => $families, 'task' => $task];
         }
         return $result;
     }
 
     private function ownedAddresses(MachineFailoverPolicy $policy): array
     {
-        if (!Schema::hasTable('v2_machine_owned_instance')) return [null, []];
+        if (!Schema::hasTable('v2_machine_owned_instance')) return [null, [], null];
         $instances = MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->limit(2)->get();
-        if ($instances->count() !== 1) return [null, []];
+        if ($instances->count() !== 1 || $instances->first()->status !== 'active') return [null, [], null];
         $instance = $instances->first();
         $pin = app(MachineNativeDnsAdmission::class)->sourcePin($policy, $instance);
         $machine = ServerMachine::query()->find($policy->machine_id);
-        if (!$machine?->is_active || !hash_equals($policy->machine_authority, hash('sha256', (string) $machine->token))) return [null, []];
+        if (!$machine?->is_active || !hash_equals($policy->machine_authority, hash('sha256', (string) $machine->token))) return [null, [], null];
         $now = time();
         $reports = $this->addresses->snapshots([$machine])[$machine->id] ?? [];
         $fresh = array_filter($reports, fn ($r) => ($r['at'] ?? 0) >= $now - 180);
+        if (count($fresh) > 1) {
+            // Exclude only authenticated, active installations belonging to this machine's sibling policies.
+            $siblings = app(MachineInstanceOwnership::class)->siblings($machine, $policy->id)->where('status', 'active');
+            if ($siblings->contains('installation_id', $instance->installation_id)) return [null, [], null];
+            foreach ($siblings as $sibling) {
+                $id = $sibling->installation_id;
+                if (($fresh[$id]['installation_id'] ?? null) === $id) unset($fresh[$id]);
+            }
+        }
         $report = $fresh[$instance->installation_id] ?? null;
-        if (count($fresh) !== 1 || !$report || $report['at'] > $now + 30 || ($report['installation_id'] ?? null) !== $instance->installation_id) return [null, []];
+        if (count($fresh) !== 1 || !$report || $report['at'] > $now + 30 || ($report['installation_id'] ?? null) !== $instance->installation_id) return [null, [], null];
         $reported = [];
         foreach ($report['ips'] ?? [] as $row) {
             if (($row['observed'] ?? true) === false && ($ip = MachineEntryProbe::publicIp($row['ip'] ?? null))) $reported[] = $ip;
         }
-        return [hash('sha256', json_encode($pin, JSON_THROW_ON_ERROR)), array_values(array_intersect($pin['addresses'], $reported))];
+        return [hash('sha256', json_encode($pin, JSON_THROW_ON_ERROR)), array_values(array_intersect($pin['addresses'], $reported)), $instance->task_id];
     }
 }

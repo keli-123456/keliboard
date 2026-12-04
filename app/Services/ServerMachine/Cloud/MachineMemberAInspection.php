@@ -1,0 +1,79 @@
+<?php
+
+namespace App\Services\ServerMachine\Cloud;
+
+use App\Models\MachineFailoverDnsSet;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+/** Read model for independently published A records. Never creates editable DNS slots. */
+final class MachineMemberAInspection
+{
+    public static function memberIds(MachineFailoverDnsSet $set): array
+    {
+        // A stale publication must block inspection, not prevent opening/editing the saved configuration.
+        try { return array_keys(self::scope($set)['peers'] ?? []); }
+        catch (CloudException) { return []; }
+    }
+
+    public static function scope(MachineFailoverDnsSet $set): ?array
+    {
+        if ($set->provider !== 'aliyun' || !Schema::hasTable(MachineFailoverMemberDns::TABLE)) return null;
+        $pin = app(MachineFailoverManagedDns::class)->find($set->service_id)?->payload['pin'] ?? [];
+        if (($pin['set_id'] ?? null) !== $set->id) return null;
+        $rows = DB::table(MachineFailoverMemberDns::TABLE)->where('service_id', $set->service_id)->orderBy('member_id')->limit(11)->get();
+        if ($rows->isEmpty()) return null;
+        if ($rows->count() > 9 || $pin['set_revision'] !== $set->revision || $pin['credential_id'] !== $set->credential_id
+            || $pin['credential_revision'] !== $set->credential_revision || $pin['hostname'] !== $set->hostname || $pin['ttl'] !== $set->ttl)
+            throw new CloudException('member_dns_scope_changed');
+        $hash = MachineFailoverHandoverEvidence::hash(MachineFailoverMemberDns::scope($pin));
+        $peers = [];
+        foreach ($rows as $row) {
+            if ($row->scope_hash !== $hash || (int)$row->member_id === $pin['member_id']) throw new CloudException('member_dns_scope_changed');
+            $peers[(int)$row->member_id] = ['id' => $row->record_id, 'task' => $row->task_id, 'ip' => $row->published_ip,
+                'verified' => $row->verified_at > 0 && $row->published_ip !== null && $row->published_ip === $row->desired_ip];
+        }
+        return ['pin' => $pin, 'peers' => $peers];
+    }
+
+    public static function compare(array $scope, array $slot, array $members, array $addresses, array $tasks, array $records): array
+    {
+        $pin = $scope['pin']; $anchor = $pin['member_id'];
+        if ($slot['member_id'] !== $anchor || $slot['type'] !== 'A' || $slot['line'] !== 'default' || $slot['marker'] !== $pin['slot_marker'])
+            throw new CloudException('member_dns_scope_changed');
+        $owners = [$anchor => ['id' => $pin['id']]] + $scope['peers'];
+        $ids = array_count_values(array_filter(array_column($owners, 'id'), 'is_string'));
+        $alias = in_array('CNAME', array_column($records, 'type'), true);
+        $ips = array_count_values(array_column(array_filter($records, fn ($r) => $r['type'] === 'A' && $r['line'] === 'default'), 'content'));
+        $expected = array_count_values(array_column($addresses, 'A'));
+        $rows = [];
+        foreach ($owners as $member => $owner) {
+            $id = $owner['id'];
+            $claims = $id === null ? [] : array_values(array_filter($records, fn ($r) => $r['id'] === $id));
+            $r = $claims[0] ?? null;
+            $ip = $addresses[$member]['A'] ?? null;
+            $remark = $r && ($member === $anchor ? hash_equals($pin['remark_hash'], hash('sha256', $r['marker'])) : $r['marker'] === '');
+            [$state, $reason] = match (true) {
+                !$members[$member]['enabled'] => ['unconfirmed', 'member_disabled'],
+                $alias => ['conflict', 'alias_conflict'],
+                $id === null => ['unconfirmed', 'ownership_unconfirmed'],
+                count($claims) > 1 || $ids[$id] !== 1 => ['conflict', 'duplicate_marker'],
+                !$r => ['unconfirmed', 'missing_record'],
+                $r['hostname'] !== $pin['hostname'] || $r['type'] !== 'A' || $r['line'] !== 'default' => ['conflict', 'routing_changed'],
+                !$remark => ['conflict', 'foreign_record'],
+                $r['locked'] || $r['proxied'] => ['conflict', 'record_protected'],
+                $r['ttl'] !== $pin['ttl'] => ['conflict', 'ttl_mismatch'],
+                ($ips[$r['content']] ?? 0) > 1 || ($expected[$ip] ?? 0) > 1 => ['conflict', 'shared_address'],
+                $ip === null => ['unconfirmed', 'address_unconfirmed'],
+                $r['content'] !== $ip => ['conflict', 'address_mismatch'],
+                $member !== $anchor && (!$owner['verified'] || $owner['ip'] !== $ip || ($tasks[$member] ?? null) !== $owner['task']) => ['unconfirmed', 'ownership_unconfirmed'],
+                default => ['match', 'exact_match'],
+            };
+            $rows[] = ['slot_id' => $member === $anchor ? $slot['id'] : null, 'member_id' => $member, 'type' => 'A', 'line' => 'default',
+                'state' => $state, 'reason' => $reason, 'panel_marker' => (bool)$remark, 'expected_ip' => $ip,
+                'observed_ips' => array_slice(array_values(array_unique(array_column(array_filter($claims, fn ($r) => $r['type'] === 'A'), 'content'))), 0, 8),
+                'record_count' => count($claims)];
+        }
+        return ['rows' => $rows, 'unassigned_records' => count(array_filter($records, fn ($r) => !isset($ids[$r['id']])))];
+    }
+}

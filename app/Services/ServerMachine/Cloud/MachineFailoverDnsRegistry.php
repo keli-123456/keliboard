@@ -37,7 +37,8 @@ class MachineFailoverDnsRegistry
             'members' => Member::query()->where('service_id', $service)->orderBy('priority')->orderBy('id')->get()->toArray(),
             'credentials' => MachineDnsCredential::query()->whereIn('provider', ['cloudflare', 'aliyun'])->orderBy('id')
                 ->limit(100)->get(['id', 'name', 'provider', 'revision'])->toArray(),
-            'sets' => DnsSet::query()->where('service_id', $service)->orderBy('id')->get()->map(fn ($set) => $this->present($set))->all(),
+            'sets' => DnsSet::query()->where('service_id', $service)->orderBy('id')->get()->map(fn ($set) => $this->present($set)
+                + ['publication_member_ids' => MachineMemberAInspection::memberIds($set)])->all(),
             'inspection_available' => true, 'ttl_policy_available' => true, 'propagation_available' => true, 'scenarios' => MachineFailoverDnsSimulation::SCENARIOS];
     }
 

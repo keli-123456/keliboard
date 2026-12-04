@@ -222,6 +222,79 @@ class MachineFailoverDnsSetsTest extends TestCase
         $this->code('config_changed', fn () => $this->inspect($view)); Http::assertSentCount(1); Bus::assertNothingDispatched();
     }
 
+    public function test_shared_machine_inspection_includes_scoped_publications_without_creating_slots(): void
+    {
+        foreach (['2026_12_03_230000_scope_failover_members_to_independent_policies', '2026_12_01_000000_create_machine_failover_managed_records',
+            '2026_12_04_120000_create_failover_member_a_publications'] as $name) (require base_path("database/migrations/$name.php"))->up();
+        $input = $this->input('aliyun');
+        $input['members'] = [['member_id' => $this->service['members'][0]['id'], 'types' => ['A'], 'lines' => ['default']]];
+        $view = $this->dns->save($input, $this->admin->id);
+        $set = $view['sets'][0]; $slot = Slot::query()->sole();
+        $members = Member::query()->orderBy('id')->get(); [$a, $b] = $members->all();
+        $machine = ServerMachine::findOrFail($a->machine_id);
+        $b->update(['machine_id' => $machine->id]);
+        $instances = []; $reports = []; $rows = [];
+        foreach ($members as $index => $m) {
+            $p = Policy::findOrFail($m->policy_id);
+            $p->update(['machine_id' => $machine->id, 'machine_authority' => hash('sha256', $machine->token)]);
+            $id = str_repeat((string)($index + 1), 32); $ip = ['8.8.4.4','9.9.9.9'][$index];
+            $instances[$p->id] = \App\Models\MachineOwnedInstance::create(['policy_id' => $p->id, 'policy_revision' => $p->revision,
+                'active_policy_id' => $p->id, 'status' => 'active', 'task_id' => "task-$id", 'ip' => $ip, 'release_id' => 1,
+                'version' => '1', 'binary_sha256' => str_repeat('c', 64), 'installation_id' => $id]);
+            $reports[$id] = ['installation_id' => $id, 'at' => time(), 'ips' => [['ip' => $ip, 'observed' => false]]];
+            $rows[] = ['id' => (string)(500 + $index), 'hostname' => $set['hostname'], 'type' => 'A', 'line' => 'default',
+                'ttl' => 600, 'content' => $ip, 'marker' => $index ? '' : 'original', 'proxied' => false, 'locked' => false];
+        }
+        $pin = ['id'=>'500','member_id'=>$a->id,'set_id'=>$set['id'],'set_revision'=>$set['revision'],'credential_id'=>$this->ali->id,
+            'credential_revision'=>1,'ttl'=>600,'hostname'=>$set['hostname'],'slot_marker'=>$slot->marker,'remark_hash'=>hash('sha256','original')];
+        \App\Models\MachineFailoverManagedRecord::create(['id'=>(string)\Illuminate\Support\Str::uuid(),'service_id'=>$a->service_id,
+            'active_service_id'=>$a->service_id,'service_revision'=>$view['service_revision'],'admin_id'=>$this->admin->id,'enrolled_at'=>time(),
+            'proof_hash'=>str_repeat('c',64),'context_hash'=>str_repeat('d',64),'payload'=>['pin'=>$pin]]);
+        $ledger = DB::table(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::TABLE);
+        $ledger->insert(['member_id'=>$b->id,'service_id'=>$b->service_id,'record_id'=>'501','task_id'=>$instances[$b->policy_id]->task_id,
+            'published_ip'=>'9.9.9.9','desired_ip'=>'9.9.9.9','verified_at'=>time(),
+            'scope_hash'=>\App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence::hash(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::scope($pin))]);
+        $owned = $this->createMock(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class);
+        $owned->method('siblings')->willReturnCallback(fn ($machine, $pid) => collect($instances)->except([$pid])->values());
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class, $owned);
+        $pinReader = $this->createMock(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class);
+        $pinReader->method('sourcePin')->willReturnCallback(fn ($p, $i) => ['installation' => $i->installation_id, 'task' => $i->task_id, 'addresses' => ['A'=>$i->ip]]);
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class, $pinReader);
+        $inventory = $this->createMock(MachineAddressInventory::class);
+        $inventory->method('snapshots')->willReturnCallback(function () use ($machine, &$reports) { return [$machine->id=>$reports]; });
+        app()->instance(MachineAddressInventory::class,$inventory);
+        $provider = $this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
+        $provider->expects(self::never())->method('publishMemberA');
+        $provider->method('inspectRecordSet')->willReturnCallback(function () use (&$rows) { return $rows; });
+        app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$provider);
+        $summary = $this->dns->overview($a->service_id,$view['service_revision'],$this->admin->id)['sets'][0];
+        self::assertSame([$b->id],$summary['publication_member_ids']); self::assertCount(1,$summary['slots']);
+        $states = fn () => array_column($this->inspect($view)['rows'],'reason');
+        self::assertSame(['exact_match','exact_match'],$states());
+        $rows[1]['id'] = '503';
+        $report = $this->inspect($view);
+        self::assertSame(1,$report['unassigned_records']); self::assertSame('missing_record',$report['rows'][1]['reason']);
+        self::assertSame([], $report['rows'][1]['observed_ips']); self::assertNull($report['rows'][1]['slot_id']);
+        $rows[1]['id'] = '501'; $rows[1]['ttl'] = 1;
+        self::assertSame(['exact_match','ttl_mismatch'],$states());
+        $rows[1]['ttl'] = 600;
+        $reports['unknown'] = ['installation_id'=>'unknown','at'=>time()];
+        self::assertSame(['address_unconfirmed','address_unconfirmed'],$states());
+        unset($reports['unknown']); $reports[$instances[$b->policy_id]->installation_id]['at'] = time()-181;
+        self::assertSame(['exact_match','address_unconfirmed'],$states());
+        $reports[$instances[$b->policy_id]->installation_id]['at'] = time();
+        $ledger->update(['task_id'=>'previous-task']);
+        self::assertSame(['exact_match','ownership_unconfirmed'],$states());
+        $ledger->update(['record_id'=>null]);
+        $lost = $this->inspect($view);
+        self::assertSame('ownership_unconfirmed',$lost['rows'][1]['reason']);
+        self::assertSame([], $lost['rows'][1]['observed_ips']); self::assertSame(1,$lost['unassigned_records']);
+        $ledger->update(['scope_hash'=>str_repeat('0',64)]);
+        $this->code('member_dns_scope_changed',fn () => $this->inspect($view));
+        self::assertSame([], $this->dns->overview($a->service_id,$view['service_revision'],$this->admin->id)['sets'][0]['publication_member_ids']);
+        self::assertSame(1,Slot::count()); Bus::assertNothingDispatched();
+    }
+
     public function test_aliyun_low_ttl_requires_a_fresh_verified_minimum_for_the_exact_domain_on_save(): void
     {
         $response = ['DomainName' => 'example.test', 'MinTtl' => 1];
