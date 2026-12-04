@@ -95,12 +95,13 @@ final class MachineFailoverChildReplacement
             || !$source->resource_id || $source->status !== 'active' || $source->policy_id !== $policy->id || $source->policy_revision !== $policy->revision
             || $policy->dns_credential_id || $policy->dns_credential_revision || $policy->dns_hostname || $policy->dns_scope || !$policy->failure_threshold
             || !MachineProvisionProviders::templateSupported($policy->provider, $policy->region, $policy->size, $policy->image)
-            || (Schema::hasTable('v2_machine_failover_dns_slot') && DB::table('v2_machine_failover_dns_slot')->where('member_id',$member->id)->exists())
             || (Schema::hasTable('v2_machine_owned_dns') && DB::table('v2_machine_owned_dns')->where('policy_id',$policy->id)->exists()))
             throw new CloudException('initial_source_scope_changed');
         $registry = app(MachineFailoverServiceRegistry::class);
         $registry->actor($pin['admin']);
-        if (!hash_equals((string) $auto->context_hash, $registry->fingerprint($registry->snapshot($svc->id, $svc->revision))))
+        $snapshot = $registry->snapshot($svc->id, $svc->revision);
+        if (!MachineMemberDnsExecutionScope::allowsChild($snapshot,$member)) throw new CloudException('initial_source_scope_changed');
+        if (!hash_equals((string) $auto->context_hash, $registry->fingerprint($snapshot)))
             throw new CloudException('config_changed');
         return [$policy, $member, $source, $auto, $svc];
     }

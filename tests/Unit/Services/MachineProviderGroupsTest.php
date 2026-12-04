@@ -227,10 +227,11 @@ class MachineProviderGroupsTest extends TestCase
         self::assertNull($after['pending_members']); self::assertSame($a['members'], $after['members']); Bus::assertNothingDispatched();
     }
 
-    public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set']]; }
+    public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set'],
+        'rotate inherited member with explicit dual-stack slots'=>['member_a_set',true]]; }
 
     #[DataProvider('firstScans')]
-    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario): void
+    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false): void
     {
         if ($scenario === 'member_a_set')
             (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
@@ -457,7 +458,29 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame($scope,$registry->snapshot($sid,$a['revision']));
             $checked = []; $tick(); self::assertEqualsCanonicalizing([$policy->id,$accepted->policy_id],$checked);
             if ($scenario === 'member_a_set') $this->enableMemberASet($sid,$scope,$owned,$release);
-            $this->exerciseNoDnsRotation($sid,$accepted->fresh(),$task,$owned,$report,$tick);
+            $afterPublish = function () use ($sid,$scope,$accepted,$auto,$registry) {
+                $set = $scope['dns_sets'][0]; $anchor = $set['slots'][0]['member_id'];
+                self::assertSame('501', DB::table(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::TABLE)->sole()->record_id);
+                DB::table('v2_machine_failover_dns_set')->where('id',$set['id'])->update(['revision'=>$set['revision']+1,'ttl'=>1]);
+                $saved = \App\Models\MachineFailoverDnsSet::query()->findOrFail($set['id']);
+                DB::table(\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::SETTINGS)->insert([
+                    'set_id'=>$saved->id,'enabled'=>true,'generation'=>1,'admin_id'=>$this->admin->id,
+                    'scope_hash'=>\App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence::hash(
+                        $saved->only(['id','service_id','revision','credential_id','credential_revision','provider','zone','hostname','ttl']))]);
+                foreach ([[$anchor,'AAAA'],[$accepted->id,'A'],[$accepted->id,'AAAA']] as [$owner,$type])
+                    \App\Models\MachineFailoverDnsSlot::create(['set_id'=>$set['id'],'member_id'=>$owner,'line'=>'default','type'=>$type,'marker'=>'keli-set-'.bin2hex(random_bytes(24))]);
+                $auth = $registry->latestSnapshot($sid);
+                self::assertSame('501',$auth['member_dns_scope']['owners'][$accepted->id]);
+                $allow = config('machine_failover.member_a_sets');
+                config(['machine_failover.member_a_sets'=>[]]);
+                self::assertFalse(\App\Services\ServerMachine\Cloud\MachineMemberDnsExecutionScope::allowsChild($auth,$accepted));
+                config(['machine_failover.member_a_sets'=>$allow]);
+                self::assertTrue(\App\Services\ServerMachine\Cloud\MachineMemberDnsExecutionScope::allowsChild($auth,$accepted));
+                $hash = $registry->fingerprint($auth);
+                DB::table('v2_machine_failover_managed_record')->where('service_id',$sid)->update(['context_hash'=>$hash]);
+                $auto->update(['context_hash'=>$hash]);
+            };
+            $this->exerciseNoDnsRotation($sid,$accepted->fresh(),$task,$owned,$report,$tick,$paired ? $afterPublish : null);
             if ($scenario === 'member_a_set') {
                 $publication = DB::table(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::TABLE)->sole();
                 self::assertSame($accepted->id,(int)$publication->member_id);
@@ -465,9 +488,9 @@ class MachineProviderGroupsTest extends TestCase
                 self::assertSame(\App\Models\MachineOwnedInstance::query()->where('active_policy_id',$accepted->policy_id)->sole()->ip,$publication->published_ip);
             }
             $accepted->fresh()->update(['enabled'=>false]);
-            $this->code('ownership_mismatch', fn () => $join('789'));
+            $this->code($paired ? 'member_dns_scope_changed' : 'ownership_mismatch', fn () => $join('789'));
         }
-        self::assertSame($scope, $registry->snapshot($sid, $a['revision']));
+        if (!$paired) self::assertSame($scope, $registry->snapshot($sid, $a['revision']));
         self::assertSame($oldOwned, $owned->fresh()->getRawOriginal()); self::assertSame($original, $resource->fresh()->getRawOriginal());
         app(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class)->assertExclusive($policy);
         self::assertNull(\App\Models\MachineFailoverService::query()->findOrFail($sid)->pending_members);
@@ -508,7 +531,7 @@ class MachineProviderGroupsTest extends TestCase
         app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$client);
     }
 
-    private function exerciseNoDnsRotation($service,$member,$seed,$sibling,array $report,callable $scan): void
+    private function exerciseNoDnsRotation($service,$member,$seed,$sibling,array $report,callable $scan,?callable $afterPublish=null): void
     {
         (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
         $this->bindTestSettings(['app_url' => 'https://panel.example.test', 'server_entry_probe_enable' => true,
@@ -572,6 +595,7 @@ class MachineProviderGroupsTest extends TestCase
         $publish($packet($source->installation_id,$source->ip,$now-20,false));
         self::assertArrayHasKey($source->installation_id,$private); $scan(); $scan();
         self::assertNull($member->fresh()->auto_task_id); self::assertSame(0,$creates);
+        if ($afterPublish) $afterPublish();
         $publish($packet($source->installation_id,$source->ip,$now-14,false));
         $dns=DB::table('v2_machine_failover_dns_slot')->get()->toArray(); $scan();
         self::assertSame(1,$creates, json_encode([DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->value('blocker'),

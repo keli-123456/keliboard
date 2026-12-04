@@ -410,8 +410,11 @@ class MachineFailoverDnsSetsTest extends TestCase
         app()->instance(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class, $owned);
         $pinReader = $this->createMock(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class);
         $v6 = '2606:4700::1112';
-        $pinReader->method('sourcePin')->willReturnCallback(fn ($p, $i) => ['installation' => $i->installation_id, 'task' => $i->task_id,
-            'addresses' => ['A'=>$i->ip] + ($checkIpv6 && $p->id === $b->policy_id ? ['AAAA'=>$v6] : [])]);
+        $v6ByPolicy = $checkIpv6 ? [$b->policy_id=>$v6] : [];
+        $pinReader->method('sourcePin')->willReturnCallback(function ($p,$i) use (&$v6ByPolicy) {
+            return ['installation'=>$i->installation_id,'task'=>$i->task_id,'addresses'=>['A'=>$i->ip]
+                + (isset($v6ByPolicy[$p->id]) ? ['AAAA'=>$v6ByPolicy[$p->id]] : [])];
+        });
         app()->instance(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class, $pinReader);
         $inventory = $this->createMock(MachineAddressInventory::class);
         $inventory->method('snapshots')->willReturnCallback(function () use ($machine, &$reports) { return [$machine->id=>$reports]; });
@@ -451,11 +454,16 @@ class MachineFailoverDnsSetsTest extends TestCase
                 array_pop($reports[$install]['ips']); array_pop($rows);
             }
             $change = fn ($on,$gen,$proof=null) => $sync->configure($this->admin->id,$a->service_id,$view['service_revision'],$set['id'],$set['revision'],$gen,$on,$proof);
-            $provider->method('publishMemberIpv6')->willReturnCallback(function ($cred,$wire,$action,$publisher) use (&$rows) {
+            $writes = [];
+            $provider->method('publishMemberIpv6')->willReturnCallback(function ($cred,$wire,$action,$publisher) use (&$rows,&$writes) {
                 $publisher->consume($cred,$wire,$action);
-                if ($action['kind'] === 'delete') { self::assertSame('502',$action['before']['id']); array_pop($rows); }
-                else { self::assertSame('create',$action['kind']); $rows[] = ['id'=>'502','marker'=>''] + $action['after']; }
-                return '502';
+                $id = $action['before']['id'] ?? (string)(500+count($rows));
+                $index = $action['kind'] === 'create' ? count($rows) : array_search($id,array_column($rows,'id'),true);
+                self::assertNotFalse($index);
+                if ($action['kind'] === 'delete') array_splice($rows,$index,1);
+                else $rows[$index] = ['id'=>$id,'marker'=>''] + $action['after'];
+                $writes[] = [$action['kind'],$id];
+                return $id;
             });
             $change(true,0,$change(true,0)['proof']);
             config(['machine_failover.operator_enabled'=>true,'queue.connections.redis_failover'=>['driver'=>'redis','retry_after'=>90,'block_for'=>null]]);
@@ -473,13 +481,38 @@ class MachineFailoverDnsSetsTest extends TestCase
                 $published = collect($inspected['rows'])->where('member_id',$b->id)->firstWhere('type','AAAA');
                 self::assertSame(collect($set['slots'])->where('member_id',$b->id)->firstWhere('type','AAAA')['id'],$published['slot_id']);
                 self::assertSame('exact_match',$published['reason']); self::assertSame([$v6],$published['observed_ips']);
+                $v6ByPolicy[$a->policy_id] = '2606:4700::1113';
+                $reports[$instances[$a->policy_id]->installation_id]['ips'][] = ['ip'=>'2606:4700::1113','observed'=>false];
+                $tick(1); $tick(1);
+                self::assertCount(4,$rows);
+                foreach ([[$a,0,3,'9.9.9.10','2606:4700::2223'],[$b,1,2,'8.8.8.9','2606:4700::2222']] as [$owner,$index,$v6index,$ip,$ipv6]) {
+                    $before = $rows; $writes = [];
+                    $instance = $instances[$owner->policy_id];
+                    $instance->update(['ip'=>$ip]);
+                    $v6ByPolicy[$owner->policy_id] = $ipv6;
+                    $reports[$instance->installation_id]['ips'] = [['ip'=>$ip,'observed'=>false],['ip'=>$ipv6,'observed'=>false]];
+                    // Acceptance alone is insufficient: until this member's new A matches, keep both AAAAs.
+                    $tick(1); $tick(1); self::assertSame([], $writes);
+                    $rows[$index]['content'] = $ip;
+                    if ($owner->id === $b->id) $ledger->update(['published_ip'=>$ip,'desired_ip'=>$ip]);
+                    $tick(1); $tick(1); $tick(1); $tick(1);
+                    self::assertSame([['update',$before[$v6index]['id']]],$writes);
+                    $before[$index]['content'] = $ip; $before[$v6index]['content'] = $ipv6;
+                    self::assertSame($before,$rows);
+                }
+                $memberDns = \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::class;
+                self::assertSame(['500'],array_column($memberDns::anchorRows($a->service_id,$pin,$rows),'id'));
+                $changed = $rows; $changed[2]['marker'] = 'other-owner';
+                $this->code('ipv6_ownership_unconfirmed',fn () => $memberDns::anchorRows($a->service_id,$pin,$changed));
+                $this->code('ipv6_ownership_unconfirmed',fn () => $memberDns::anchorRows($a->service_id,$pin,array_slice($rows,0,3)));
             } else {
                 self::assertSame([$b->id],array_column($inspected['ipv6_rows'],'member_id'));
                 self::assertSame('exact_match',$inspected['ipv6_rows'][0]['reason']);
             }
             $change(false,1,$change(false,1)['proof']);
-            $tick(1); self::assertCount(3,$rows);
-            $tick(2); self::assertSame(['8.8.4.4','9.9.9.9'],array_column($rows,'content'));
+            $tick(1); self::assertCount($paired ? 4 : 3,$rows);
+            $tick(2); if ($paired) $tick(2);
+            self::assertSame($paired ? ['9.9.9.10','8.8.8.9'] : ['8.8.4.4','9.9.9.9'],array_column($rows,'content'));
             if ($paired) { self::assertSame([600,600],array_column($rows,'ttl')); return; }
             $rows[] = ['id'=>'599','type'=>'AAAA','content'=>'2606:4700::1115','marker'=>'manual']+$rows[0];
             $anchor = \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::anchorRows($a->service_id,$pin,$rows);

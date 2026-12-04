@@ -49,10 +49,10 @@ class MachineFailoverMemberDnsTest extends TestCase
         $this->publisher = new Publisher($client);
     }
 
-    private function publish(int $member, string $address): void
+    private function publish(int $member, string $address, ?string $requiredRecordId = null): void
     {
         (new \ReflectionMethod(Publisher::class,'publish'))->invoke($this->publisher,9,$member,'task-'.$address,$address,
-            MachineFailoverHandoverEvidence::hash(Publisher::scope($this->pin)),$this->credential,$this->set,$this->pin,'1.1.1.1');
+            MachineFailoverHandoverEvidence::hash(Publisher::scope($this->pin)),$this->credential,$this->set,$this->pin,'1.1.1.1',$requiredRecordId);
     }
 
     private function denied(string $code, callable $work): void
@@ -86,6 +86,16 @@ class MachineFailoverMemberDnsTest extends TestCase
         unset($this->rows[101]);
         $this->denied('dns_ownership_changed',fn () => $this->publish(22,'9.9.9.10'));
         self::assertCount(3,$this->actions);
+    }
+
+    public function test_existing_slot_cannot_fall_back_to_creating_or_using_a_different_record(): void
+    {
+        $this->denied('dns_ownership_changed',fn () => $this->publish(21,'8.8.8.8','101'));
+        self::assertSame([],$this->actions);
+        $this->publish(21,'8.8.8.8');
+        $this->denied('dns_ownership_changed',fn () => $this->publish(21,'8.8.4.4','102'));
+        self::assertSame('8.8.8.8',$this->rows[101]['content']);
+        self::assertCount(1,$this->actions);
     }
 
     public function test_lost_add_response_is_not_replayed_or_adopted_by_ip(): void

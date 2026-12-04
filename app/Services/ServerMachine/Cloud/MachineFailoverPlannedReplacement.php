@@ -95,7 +95,7 @@ final class MachineFailoverPlannedReplacement
         $deadline = microtime(true) + 10;
         $result = [];
         foreach ($sets as $set) {
-            $current = $registry->snapshot($set['id'], $snapshot['service']['revision'], $set['revision']);
+            $current = $registry->snapshot($set['id'], $snapshot['service']['revision'], $set['revision'], native: $managed !== null);
             $credential = MachineDnsCredential::query()->useWritePdo()->find($set['credential_id']);
             if (!$credential || $credential->revision !== $set['credential_revision'] || $credential->provider !== $set['provider'])
                 throw new CloudException('dns_credential_changed');

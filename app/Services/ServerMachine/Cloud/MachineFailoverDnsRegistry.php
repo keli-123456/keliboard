@@ -152,20 +152,32 @@ class MachineFailoverDnsRegistry
         }));
     }
 
-    public function snapshot(int $id, int $serviceRevision, int $revision): array
+    public function snapshot(int $id, int $serviceRevision, int $revision, bool $native = false): array
     {
         $this->storage(); $set = DnsSet::query()->findOrFail($id); $service = $this->service($set->service_id, $serviceRevision);
-        if ($set->revision !== $revision) throw new CloudException('config_changed');
+        if (!$native && $set->revision !== $revision) throw new CloudException('config_changed');
         $credential = MachineDnsCredential::query()->find($set->credential_id);
         if (!$credential || $credential->revision !== $set->credential_revision || $credential->provider !== $set->provider) throw new CloudException('dns_credential_changed');
         $members = Member::query()->where('service_id', $set->service_id)->orderBy('id')->get();
         foreach ($members as $member) if (Policy::query()->whereKey($member->policy_id)->value('revision') !== $member->policy_revision) throw new CloudException('member_policy_changed');
         $slots = Slot::query()->where('set_id', $id)->orderBy('id')->get();
         if ($slots->isEmpty() || $slots->count() > 120 || $slots->whereNotIn('member_id', $members->pluck('id'))->isNotEmpty()) throw new CloudException('invalid_dns_members');
-        return ['service_context' => $this->registry->snapshot($service->id, $service->revision),
+        $snapshot = ['service_context' => $this->registry->snapshot($service->id, $service->revision),
             'set' => $set->only(['id', 'revision', 'service_id', 'credential_id', 'credential_revision', 'provider', 'zone', 'zone_name', 'hostname', 'ttl']),
             'members' => $members->map(fn ($row) => $row->only(['id', 'policy_id', 'policy_revision', 'name', 'enabled']))->all(),
             'slots' => $slots->map(fn ($row) => $row->only(['id', 'member_id', 'type', 'line', 'marker']))->all()];
+        if ($native && isset($snapshot['service_context']['member_dns_scope'])) {
+            $context = $snapshot['service_context'];
+            $saved = $context['member_dns_scope']['saved_set'];
+            $enrolled = $context['dns_sets'][0];
+            if ($enrolled['revision'] !== $revision || !MachineIntentJson::same($saved,array_diff_key($snapshot['set'],['service_id'=>true]) + ['slots'=>$snapshot['slots']]))
+                throw new CloudException('dns_context_changed');
+            $snapshot['set']['revision'] = $revision;
+            $snapshot['set']['ttl'] = $enrolled['ttl'];
+            $snapshot['slots'] = $enrolled['slots'];
+            $snapshot['members'] = array_values(array_filter($snapshot['members'],fn ($m) => $m['id'] === $snapshot['slots'][0]['member_id']));
+        } elseif ($set->revision !== $revision) throw new CloudException('config_changed');
+        return $snapshot;
     }
 
     public function service(int $id, int $revision): Service

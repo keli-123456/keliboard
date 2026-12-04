@@ -227,6 +227,8 @@ final class MachineFailoverManagedDns
         if ((bool)($policy['create_ipv6'] ?? true)) unset($policy['create_ipv6']);
         // Compare all other fields, including new ones, the physical source and the exact DNS slots.
         foreach (['revision', 'daily_limit', 'cooldown_seconds', 'updated_by', 'updated_at', 'catalog_checked_at'] as $field) unset($policy[$field]);
+        // This historical digest binds the original A only. Review and execution separately pin the entire saved layout.
+        unset($snapshot['member_dns_scope']);
         unset($source['instance']['policy_revision'], $snapshot['service']['revision'], $snapshot['service']['attempt_limit'],
             $snapshot['members'][0]['policy_revision'], $snapshot['members'][0]['attempt_limit'], $snapshot['members'][0]['policy']['daily_limit']);
         return MachineFailoverHandoverEvidence::hash([$snapshot, $policy, $source]);
@@ -340,6 +342,11 @@ final class MachineFailoverManagedDns
     public function assertUpdate(Binding $binding, array $set, array $action, ?string $knownId = null): void
     {
         $pin = $binding->payload['pin'];
+        $address = $action['after']['content'] ?? null;
+        if (is_string($address) && Schema::hasTable(MachineFailoverMemberDns::TABLE)
+            && DB::table(MachineFailoverMemberDns::TABLE)->useWritePdo()->where('service_id',$binding->service_id)
+                ->where(fn ($q) => $q->where('published_ip',$address)->orWhere('desired_ip',$address))->exists())
+            throw new CloudException('dns_shared_address');
         if (($action['kind'] ?? null) !== 'update' || $set['provider'] !== 'aliyun' || $set['id'] !== $pin['set_id']
             || ($knownId !== null && $knownId !== $pin['id'])
             || $set['revision'] !== $pin['set_revision'] || $set['credential_id'] !== $pin['credential_id']

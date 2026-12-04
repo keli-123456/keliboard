@@ -69,12 +69,14 @@ final class MachineFailoverMemberDns
                 $child = Member::query()->useWritePdo()->where('service_id',$child->service_id)->where('enabled',true)
                     ->whereNotNull('auto_joined_at')->find($child->id);
                 if (!$child) throw new CloudException('member_dns_scope_changed');
+                if (isset($snapshot['member_dns_scope']) && !isset($snapshot['member_dns_scope']['owners'][$child->id]))
+                    throw new CloudException('member_dns_scope_changed');
                 $policy = Policy::query()->findOrFail($child->policy_id);
                 $instance = Instance::query()->where('active_policy_id',$policy->id)->where('status','active')->first();
                 if (!$instance || $child->id === $pin['member_id'] || $policy->machine_id !== $child->machine_id
                     || $policy->revision !== $child->policy_revision || $policy->revision !== $instance->policy_revision
                     || $policy->dns_hostname || $policy->dns_credential_id
-                    || DB::table('v2_machine_failover_dns_slot')->where('member_id',$child->id)->exists())
+                    || !MachineMemberDnsExecutionScope::allowsChild($snapshot,$child))
                     throw new CloudException('member_dns_scope_changed');
                 $source = app(MachineNativeDnsAdmission::class)->sourcePin($policy,$instance);
                 $task = Task::query()->findOrFail($instance->task_id);
@@ -88,7 +90,8 @@ final class MachineFailoverMemberDns
                     || !is_string($ip) || $ip !== $instance->ip || !filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4)
                     || \App\Services\ServerMachine\MachineEntryProbe::publicIp($ip) !== $ip) throw new CloudException('member_dns_acceptance_unverified');
                 $credential = MachineDnsCredential::query()->findOrFail($set['credential_id']);
-                $this->publish($child->service_id,$child->id,$task->id,$ip,$hash,$credential,$set,$pin,$anchor['addresses']['A']);
+                $this->publish($child->service_id,$child->id,$task->id,$ip,$hash,$credential,$set,$pin,$anchor['addresses']['A'],
+                    $snapshot['member_dns_scope']['owners'][$child->id] ?? null);
             })));
     }
 
@@ -108,11 +111,15 @@ final class MachineFailoverMemberDns
         $rows = self::aInventory($rows,$pin);
         if (!Schema::hasTable(self::TABLE)) return $rows;
         $hash = MachineFailoverHandoverEvidence::hash(self::scope($pin));
+        $addresses = [];
         foreach (DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get() as $peer) {
-            if ($peer->scope_hash !== $hash || !$peer->record_id || $peer->published_ip !== $peer->desired_ip)
+            if ($peer->scope_hash !== $hash || !$peer->record_id || !$peer->verified_at || !$peer->published_ip || $peer->published_ip !== $peer->desired_ip)
                 throw new CloudException('member_dns_unconfirmed');
+            if (isset($addresses[$peer->published_ip])) throw new CloudException('dns_shared_address');
+            $addresses[$peer->published_ip] = true;
             $rows = self::removePeer($rows,$peer,$pin);
         }
+        foreach ($rows as $record) if ($record['type'] === 'A' && isset($addresses[$record['content']])) throw new CloudException('dns_shared_address');
         return array_values($rows);
     }
 
@@ -130,7 +137,7 @@ final class MachineFailoverMemberDns
     }
 
     private function publish(int $service, int $member, string $task, string $ip, string $hash, MachineDnsCredential $credential,
-        array $set, array $pin, string $anchorIp): void
+        array $set, array $pin, string $anchorIp, ?string $requiredRecordId = null): void
     {
         if (DB::transactionLevel() !== 0) throw new CloudException('member_dns_unconfirmed');
         $all = $this->provider->inspectRecordSet($credential,$set);
@@ -144,6 +151,7 @@ final class MachineFailoverMemberDns
             if ($peer->published_ip === $ip) throw new CloudException('dns_shared_address');
             $rows = self::removePeer($rows,$peer,$pin);
         }
+        if ($requiredRecordId !== null && ($self->record_id ?? null) !== $requiredRecordId) throw new CloudException('dns_ownership_changed');
         if ($anchorIp === $ip) throw new CloudException('dns_shared_address');
         $anchor = array_values(array_filter($rows,fn ($r) => $r['id'] === $pin['id']));
         if (count($anchor) !== 1 || $anchor[0]['content'] !== $anchorIp || $anchor[0]['type'] !== 'A' || $anchor[0]['line'] !== 'default'
@@ -207,7 +215,8 @@ final class MachineFailoverMemberDns
     // The pinned A writer never claims AAAA. CNAMEs and foreign A records still block it.
     private static function aInventory(array $rows,array $pin): array
     {
-        if (!in_array('AAAA',array_column($rows,'type'),true) || !MachineMemberIpv6Sync::independentOfA($pin)) return $rows;
-        return array_values(array_filter($rows, static fn ($row) => $row['type'] !== 'AAAA'));
+        if (MachineMemberIpv6Sync::independentOfA($pin))
+            return array_values(array_filter($rows, static fn ($row) => $row['type'] !== 'AAAA'));
+        return app(MachineMemberIpv6Sync::class)->withoutOwnedIpv6($pin,$rows);
     }
 }

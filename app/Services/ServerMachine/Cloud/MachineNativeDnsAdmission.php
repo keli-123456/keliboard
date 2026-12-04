@@ -141,7 +141,7 @@ class MachineNativeDnsAdmission
         if (count($members) !== 1) throw new CloudException('native_dns_topology_invalid');
         $this->families($snapshot, $members[0]['id']);
         foreach ($snapshot['dns_sets'] as $set) if (in_array($members[0]['id'], array_column($set['slots'], 'member_id'), true))
-            app(MachineFailoverDnsRegistry::class)->snapshot($set['id'], $snapshot['service']['revision'], $set['revision']);
+            app(MachineFailoverDnsRegistry::class)->snapshot($set['id'], $snapshot['service']['revision'], $set['revision'], native: true);
         // Only a registered service scope supersedes legacy single-record DNS checks; it grants no execution authority.
         $superseded = ['dns_not_configured', 'dns_credential_missing', 'dns_credential_changed', 'owned_dns_unsupported', 'dns_record_conflict'];
         if (MachineFailoverAgentOnly::eligible($policy, $snapshot, $workflow ?? MachineFailoverWorkflow::configured())) $superseded[] = 'node_group_empty';
@@ -176,7 +176,7 @@ class MachineNativeDnsAdmission
         $baseline = $planned->storedBaseline(Member::query()->findOrFail($attempt->execution_member_id));
         foreach ($sets as $set) {
             if (isset($links[$set['id']])) continue;
-            $snapshot = app(MachineFailoverDnsRegistry::class)->snapshot($set['id'], $parent->service_revision, $set['revision']);
+            $snapshot = app(MachineFailoverDnsRegistry::class)->snapshot($set['id'], $parent->service_revision, $set['revision'], native: true);
             $records = app(MachineDnsRecordSetHttpTransport::class)->inventory($parent->id, $snapshot['set']);
             $addresses = array_map(fn ($source) => $source['addresses'], $sources);
             $planner = app(MachineDnsRecordSetPlanner::class);

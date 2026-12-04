@@ -495,6 +495,7 @@ class MachineFailoverServiceRegistry
             $result['dns_sets'] = $sets->map(fn ($set) => $set->only(['id', 'revision', 'credential_id', 'credential_revision', 'provider', 'zone', 'zone_name', 'hostname', 'ttl'])
                 + ['slots' => \App\Models\MachineFailoverDnsSlot::query()->where('set_id', $set->id)->orderBy('id')->get()
                     ->map(fn ($slot) => $slot->only(['id', 'member_id', 'type', 'line', 'marker']))->all()])->all();
+            if ($sets->count() === 1) $result = MachineMemberDnsExecutionScope::project($result,$sets->first());
         }
         return $result;
     }

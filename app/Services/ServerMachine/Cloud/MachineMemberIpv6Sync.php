@@ -41,6 +41,35 @@ final class MachineMemberIpv6Sync
             && $set->ttl === $pin['ttl'] && $s->scope_hash === self::scope($set);
     }
 
+    public static function ownsSavedScope(DnsSet $set): bool
+    {
+        return Schema::hasTable(self::SETTINGS) && Schema::hasTable(self::RECORDS)
+            && self::settings($set->id)->value('scope_hash') === self::scope($set);
+    }
+
+    /** A different saved revision may only hide individually verified sibling records from the A planner. */
+    public function withoutOwnedIpv6(array $pin, array $rows): array
+    {
+        if (!Schema::hasTable(self::SETTINGS) || !Schema::hasTable(self::RECORDS)) return $rows;
+        $set = DnsSet::query()->useWritePdo()->find($pin['set_id']);
+        if (!$set || $set->revision === $pin['set_revision']) return $rows;
+        $scope = MachineMemberAInspection::scope($set);
+        if (empty($scope['explicit']) || !MachineIntentJson::same($scope['pin'],$pin)) return $rows;
+        $records = self::records($set->id)->get();
+        if ($records->isEmpty()) return $rows;
+        if (self::settings($set->id)->value('scope_hash') !== self::scope($set)) throw new CloudException('ipv6_ownership_unconfirmed');
+        $ids = array_count_values(array_column($rows,'id'));
+        $owned = [];
+        foreach ($records as $record) {
+            $id = $record->record_id;
+            if ($record->state !== 'verified' || !$id || ($ids[$id] ?? 0) !== 1 || isset($owned[$id])
+                || !isset($scope['explicit'][(int)$record->member_id]['AAAA']) || !$this->exact($set,$record,$rows))
+                throw new CloudException('ipv6_ownership_unconfirmed');
+            $owned[$id] = true;
+        }
+        return array_values(array_filter($rows, fn ($row) => !isset($owned[$row['id']])));
+    }
+
     public static function view(DnsSet $set): ?array
     {
         if (!Schema::hasTable(self::SETTINGS)) return null;

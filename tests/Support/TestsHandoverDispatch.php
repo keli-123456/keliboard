@@ -673,11 +673,12 @@ trait TestsHandoverDispatch
     public static function automaticCases(): array
     {
         return ['follow successor' => [false, false], 'disable committed run' => [true, false],
-            'automatic member limit' => [false, true]];
+            'automatic member limit' => [false, true], 'enrolled anchor with inherited dual-stack peer' => [false,false,true],
+            'dual-stack peer address collision' => [false,false,true,true]];
     }
 
     #[DataProvider('automaticCases')]
-    public function test_service_auto_requires_fresh_failures_and_tracks_the_accepted_successor(bool $disableInFlight, bool $dailyLimit): void
+    public function test_service_auto_requires_fresh_failures_and_tracks_the_accepted_successor(bool $disableInFlight, bool $dailyLimit, bool $paired=false, bool $collision=false): void
     {
         $base = time() - 31;
         $this->fixtures = [$this->fixture(2, sampleAge: 48)];
@@ -748,6 +749,21 @@ trait TestsHandoverDispatch
         $sample(18, false);
         $this->operatorConsumer(true);
         self::assertTrue($set(2, true)['enabled']);
+        if ($paired) {
+            $untouched = $this->addPublishedDualStackPeer($service,$source,$member,$collision ? '8.8.4.4' : '9.9.9.11');
+            $snap = app(MachineFailoverServiceRegistry::class)->latestSnapshot($service['id']);
+            self::assertArrayHasKey('member_dns_scope',$snap);
+            $binding = (clone $prefs)->first()->binding_id;
+            $this->records['70003']['Remark'] = 'another-owner'; $tick();
+            $blocked = (clone $prefs)->first();
+            self::assertSame('ipv6_ownership_unconfirmed',$blocked->blocker,json_encode($blocked));
+            self::assertSame($binding,$blocked->binding_id); self::assertSame(3,(int)$blocked->generation);
+            self::assertSame(0,$this->dnsWrites); self::assertCount(0,$this->posts);
+            $this->records['70003'] = $untouched['70003'];
+            $tick();
+            self::assertSame(4,(int)$prefs->value('generation'),json_encode($prefs->first()));
+            self::assertSame(0,Execution::query()->count());
+        }
         config(['machine_failover.manual_record_enrollment_scopes' => []]);
         $sample(24, false);
         self::assertSame(0, Execution::query()->count());
@@ -759,7 +775,7 @@ trait TestsHandoverDispatch
         }
         self::assertSame(1, Execution::query()->count(), json_encode($prefs->first()));
         $run = Execution::query()->sole();
-        self::assertSame(3, $run->payload['automatic_generation']);
+        self::assertSame($paired ? 4 : 3, $run->payload['automatic_generation']);
         if ($disableInFlight) self::assertFalse($set(3, false)['enabled']);
         $tick();
         Bus::assertDispatchedTimes(MachineFailoverOperatorRunJob::class, 1);
@@ -776,8 +792,19 @@ trait TestsHandoverDispatch
         $this->operatorTick($target); self::assertSame(0, $this->dnsWrites);
         $this->report($source, $task, $ip, true, $base - 5, true, uptime: 105);
         for ($i = 0; $i < 14 && ($target['status'] ?? 'running') === 'running'; ++$i) $target = $this->operatorTick($target);
+        if ($collision) {
+            self::assertSame('dns_shared_address',$target['members'][0]['reason']);
+            self::assertSame(0,$this->dnsWrites);
+            self::assertSame($untouched,array_intersect_key($this->records,$untouched));
+            return;
+        }
         self::assertSame('completed', $target['status'], json_encode($target));
         self::assertSame(1, $this->dnsWrites); self::assertCount(1, $this->posts);
+        if ($paired) {
+            self::assertSame($untouched,array_intersect_key($this->records,$untouched));
+            self::assertSame($ip,$this->records[ManagedRecord::query()->whereNotNull('active_service_id')->sole()->payload['pin']['id']]['Value']);
+            return;
+        }
         if ($disableInFlight) {
             $stored = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $service['id'])->first();
             self::assertFalse((bool) $stored->enabled, json_encode($stored)); $tick();
@@ -791,6 +818,35 @@ trait TestsHandoverDispatch
         $set(3, false);
         $this->code('automatic_disabled', fn () => app(MachineFailoverNativeBridge::class)->startAutomatic($service['id'], 3, 1));
         self::assertSame(1, Execution::query()->count()); self::assertFalse(config('machine_failover.allow_rotation'));
+    }
+
+    private function addPublishedDualStackPeer(array $service,array $source,int $member,string $address): array
+    {
+        foreach (['2026_12_03_230000_scope_failover_members_to_independent_policies','2026_12_04_000001_add_failover_member_auto_enrollment',
+            '2026_12_04_120000_create_failover_member_a_publications','2026_12_04_180000_add_failover_member_ipv6'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $pin = ManagedRecord::query()->sole()->payload['pin'];
+        $dns = \App\Models\MachineFailoverDnsSet::findOrFail($pin['set_id']);
+        $dns->update(['ttl'=>1,'revision'=>$dns->revision+1]);
+        $p = $source['policy']->replicate(); $p->fill(['slot'=>'peer','dns_credential_id'=>null,'dns_scope'=>null,'dns_hostname'=>'']); $p->save();
+        $m = \App\Models\MachineFailoverMember::findOrFail($member)->replicate();
+        $m->forceFill(['policy_id'=>$p->id,'name'=>'peer','auto_joined_at'=>time()-60])->save();
+        foreach ([[$member,'AAAA'],[$m->id,'A'],[$m->id,'AAAA']] as [$owner,$family])
+            \App\Models\MachineFailoverDnsSlot::create(['set_id'=>$dns->id,'member_id'=>$owner,'line'=>'default','type'=>$family,'marker'=>'keli-set-'.bin2hex(random_bytes(24))]);
+        $a = \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::class;
+        DB::table($a::TABLE)->insert(['service_id'=>$service['id'],'member_id'=>$m->id,'record_id'=>'70001','task_id'=>'peer',
+            'published_ip'=>$address,'desired_ip'=>$address,'verified_at'=>time(),'scope_hash'=>MachineFailoverHandoverEvidence::hash($a::scope($pin))]);
+        $v6 = \App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::class;
+        DB::table($v6::SETTINGS)->insert(['set_id'=>$dns->id,'enabled'=>true,'generation'=>1,'admin_id'=>$this->admin->id,
+            'scope_hash'=>MachineFailoverHandoverEvidence::hash($dns->only(['id','service_id','revision','credential_id','credential_revision','provider','zone','hostname','ttl']))]);
+        $base = $this->records[$pin['id']];
+        $this->records['70001'] = array_replace($base,['RecordId'=>'70001','Remark'=>'','Value'=>$address]);
+        foreach ([[$member,'70002','2606:4700::1112'],[$m->id,'70003','2606:4700::1113']] as [$owner,$id,$ip]) {
+            DB::table($v6::RECORDS)->insert(['set_id'=>$dns->id,'member_id'=>$owner,'record_id'=>$id,'address'=>$ip,'state'=>'verified']);
+            $this->records[$id] = array_replace($base,['RecordId'=>$id,'Type'=>'AAAA','TTL'=>1,'Value'=>$ip,'Remark'=>'']);
+        }
+        \App\Models\MachineFailoverService::whereKey($service['id'])->increment('revision');
+        return array_intersect_key($this->records,array_flip(['70001','70002','70003']));
     }
 
     public function test_enabled_service_follows_saved_settings_but_does_not_inherit_changed_dns_authority(): void

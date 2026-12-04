@@ -1,0 +1,60 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\ServerMachine\Cloud;
+
+use App\Models\MachineFailoverDnsSet;
+use App\Models\MachineFailoverDnsSlot;
+use App\Models\MachineFailoverMember;
+use Illuminate\Support\Facades\Schema;
+
+/** Separate an enrolled A writer's view from the saved multi-member DNS inventory. */
+final class MachineMemberDnsExecutionScope
+{
+    public static function project(array $snapshot, MachineFailoverDnsSet $set): array
+    {
+        $wire = $snapshot['dns_sets'][0];
+        if ($set->provider !== 'aliyun' || count($wire['slots']) < 2 || count($snapshot['members']) !== 1
+            || $snapshot['service']['max_parallel'] !== 1 || !Schema::hasColumn('v2_machine_failover_member','auto_joined_at')) return $snapshot;
+        $scope = MachineMemberAInspection::scope($set);
+        if (empty($scope['explicit']) || !MachineMemberIpv6Sync::ownsSavedScope($set)) return $snapshot;
+        $pin = $scope['pin'];
+        $anchor = $snapshot['members'][0];
+        if (!is_string($pin['id']) || $pin['id'] === '' || $anchor['id'] !== $pin['member_id']
+            || MachineMemberAInspection::pairedSlots($pin,array_keys($scope['peers']),$wire['slots']) !== $scope['explicit'])
+            throw new CloudException('member_dns_scope_changed');
+        $owners = [$anchor['id'] => $pin['id']];
+        $members = MachineFailoverMember::query()->useWritePdo()->where('service_id',$set->service_id)
+            ->where('enabled',true)->whereNotNull('auto_joined_at')->whereIn('id',array_keys($scope['peers']))->get()->keyBy('id');
+        $policies = [];
+        foreach ($scope['peers'] as $member => $peer) {
+            if (!$members->has($member) || !is_string($peer['id']) || $peer['id'] === ''
+                || in_array($peer['id'],$owners,true)) throw new CloudException('member_dns_scope_changed');
+            $owners[$member] = $peer['id'];
+            $policies[$member] = $members[$member]->only(['policy_id','policy_revision','machine_id']);
+        }
+        // Keep the entire saved layout in the run fingerprint. Only the enrolled A is executable here.
+        $snapshot['member_dns_scope'] = ['saved_set'=>$wire,'owners'=>$owners,'peer_policies'=>$policies];
+        $wire['revision'] = $pin['set_revision'];
+        $wire['ttl'] = $pin['ttl'];
+        $wire['slots'] = array_values(array_filter($wire['slots'], fn ($s) => $s['id'] === $scope['explicit'][$anchor['id']]['A']));
+        $snapshot['dns_sets'][0] = $wire;
+        return $snapshot;
+    }
+
+    public static function allowsChild(array $snapshot, MachineFailoverMember $member): bool
+    {
+        if (!Schema::hasTable('v2_machine_failover_dns_slot')) return true;
+        $ids = MachineFailoverDnsSlot::query()->where('member_id',$member->id)->orderBy('id')->pluck('id')->all();
+        $scope = $snapshot['member_dns_scope'] ?? [];
+        if (!$ids) return !isset($scope['owners'][$member->id]);
+        $set = $scope['saved_set'] ?? [];
+        if (!isset($scope['owners'][$member->id]) || $member->id === $snapshot['members'][0]['id']
+            || $member->service_id !== $snapshot['service']['id']) return false;
+        $pin = app(MachineFailoverManagedDns::class)->find($member->service_id)?->payload['pin'] ?? [];
+        $allowed = config('machine_failover.member_a_sets')[$member->service_id] ?? null;
+        if (!$pin || !is_array($allowed) || !MachineIntentJson::same(MachineFailoverMemberDns::scope($pin),$allowed)) return false;
+        return $ids === array_column(array_filter($set['slots'], fn ($s) => $s['member_id'] === $member->id),'id');
+    }
+}

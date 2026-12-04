@@ -178,7 +178,7 @@ class MachineDnsRecordSetExecution
             \App\Models\MachineFailoverService::query()->whereKey($run->service_id)->lockForUpdate()->firstOrFail();
             \App\Models\MachineFailoverDnsSet::query()->whereKey($run->set_id)->lockForUpdate()->firstOrFail();
         }
-        $snapshot = $this->dns->snapshot($run->set_id, $run->service_revision, $run->set_revision);
+        $snapshot = $this->dns->snapshot($run->set_id, $run->service_revision, $run->set_revision, native: $this->runtime($run->id)->mode === 'native');
         if (!hash_equals($run->context_hash, $this->hash($snapshot))) throw new CloudException('dns_context_changed');
         if ($run->payload['deadline_at'] <= $this->clock($this->runtime($run->id))) throw new CloudException('dns_intent_expired');
         if ($this->runtime($run->id)->mode === 'native')
