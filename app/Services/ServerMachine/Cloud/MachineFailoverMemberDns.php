@@ -1,0 +1,205 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\ServerMachine\Cloud;
+
+use App\Models\MachineDnsCredential;
+use App\Models\MachineFailoverExecution;
+use App\Models\MachineFailoverHandoverGrant;
+use App\Models\MachineFailoverMember as Member;
+use App\Models\MachineFailoverPolicy as Policy;
+use App\Models\MachineOwnedInstance as Instance;
+use App\Models\MachineProvisionTask as Task;
+use App\Services\ServerMachine\Dns\DnsProviderClient;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+final class MachineFailoverMemberDns
+{
+    public const TABLE = 'v2_failover_member_a';
+    private ?array $dispatch = null;
+
+    public function __construct(private DnsProviderClient $provider) {}
+
+    public static function scope(array $pin): array
+    {
+        return array_intersect_key($pin, array_flip(['set_id','set_revision','credential_id','credential_revision','hostname','ttl','id','member_id']));
+    }
+
+    public function sync(Member $child, object $scan): void
+    {
+        $allowed = config('machine_failover.member_a_sets')[$child->service_id] ?? null;
+        if ($allowed === null) return;
+        if (!is_array($allowed) || !Schema::hasTable(self::TABLE)) throw new CloudException('member_dns_scope_changed');
+        MachineFailoverOperatorPermit::requireEnabled();
+        $managed = app(MachineFailoverManagedDns::class);
+        $binding = $managed->find($child->service_id);
+        $pin = $binding?->payload['pin'] ?? [];
+        if (!$binding || !MachineIntentJson::same(self::scope($pin), $allowed)) throw new CloudException('member_dns_scope_changed');
+        $hash = MachineFailoverHandoverEvidence::hash(self::scope($pin));
+        $instance = Instance::query()->useWritePdo()->where('active_policy_id',$child->policy_id)->where('status','active')->first();
+        $row = DB::table(self::TABLE)->useWritePdo()->where('member_id',$child->id)->first();
+        if ($instance && $row && $row->scope_hash === $hash && $row->record_id !== null && $row->task_id === $instance->task_id
+            && $row->desired_ip === $instance->ip && $row->published_ip === $instance->ip
+            && $row->verified_at > time() - max(60,$pin['ttl'])) return;
+
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $registry->locked(fn () => Cache::lock('machine-dns:hostname:' . hash('sha256',$pin['hostname']),120)->block(2,
+            fn () => Cache::lock('machine-dns:credential:' . $pin['credential_id'],120)->block(2,
+            function () use ($registry,$managed,$binding,$pin,$hash,$child,$scan) {
+                $current = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id',$child->service_id)->first();
+                if (!$current || !$current->enabled || (int)$current->generation !== (int)$scan->generation
+                    || $managed->find($child->service_id)?->id !== $binding->id) throw new CloudException('member_dns_scope_changed');
+                $snapshot = $registry->snapshot($child->service_id,(int)$current->service_revision);
+                $registry->actor((int)$current->admin_id);
+                if (!hash_equals($current->context_hash,$registry->fingerprint($snapshot))) throw new CloudException('config_changed');
+                $managed->assertCurrent($binding,$snapshot,(int)$current->admin_id,$pin['member_id']);
+                if (MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()
+                    || MachineFailoverExecution::query()->where('service_id',$child->service_id)->where('status','running')->exists())
+                    throw new CloudException('run_active');
+                $set = $snapshot['dns_sets'][0];
+                $anchor = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$pin['member_id']];
+                if ($set['id'] !== $pin['set_id'] || $set['revision'] !== $pin['set_revision'] || $set['hostname'] !== $pin['hostname']
+                    || $set['credential_id'] !== $pin['credential_id'] || $set['credential_revision'] !== $pin['credential_revision']
+                    || $set['ttl'] !== $pin['ttl'] || $set['provider'] !== 'aliyun'
+                    || !Instance::query()->whereKey($anchor['instance']['id'])->where('status','active')->exists())
+                    throw new CloudException('member_dns_scope_changed');
+                $child = Member::query()->useWritePdo()->where('service_id',$child->service_id)->where('enabled',true)
+                    ->whereNotNull('auto_joined_at')->find($child->id);
+                if (!$child) throw new CloudException('member_dns_scope_changed');
+                $policy = Policy::query()->findOrFail($child->policy_id);
+                $instance = Instance::query()->where('active_policy_id',$policy->id)->where('status','active')->first();
+                if (!$instance || $child->id === $pin['member_id'] || $policy->machine_id !== $child->machine_id
+                    || $policy->revision !== $child->policy_revision || $policy->revision !== $instance->policy_revision
+                    || $policy->dns_hostname || $policy->dns_credential_id
+                    || DB::table('v2_machine_failover_dns_slot')->where('member_id',$child->id)->exists())
+                    throw new CloudException('member_dns_scope_changed');
+                $source = app(MachineNativeDnsAdmission::class)->sourcePin($policy,$instance);
+                $task = Task::query()->findOrFail($instance->task_id);
+                $identity = $task->payload['pending_source'] ?? [];
+                $ip = $source['addresses']['A'] ?? null;
+                if (($identity['service'] ?? null) !== $child->service_id || !isset($identity['id'])
+                    || (isset($identity['member']) && $identity['member'] !== $child->id)
+                    || $policy->slot !== MachineFailoverPendingSource::slot($identity)
+                    || $task->bootstrap_state !== 'succeeded' || ($task->evidence['first_resource_id'] ?? null) !== $instance->resource_id
+                    || !self::accepted($task->evidence ?? [], (int)$task->dispatched_at,(int)$task->finished_at)
+                    || !is_string($ip) || $ip !== $instance->ip || !filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4)
+                    || \App\Services\ServerMachine\MachineEntryProbe::publicIp($ip) !== $ip) throw new CloudException('member_dns_acceptance_unverified');
+                $credential = MachineDnsCredential::query()->findOrFail($set['credential_id']);
+                $this->publish($child->service_id,$child->id,$task->id,$ip,$hash,$credential,$set,$pin,$anchor['addresses']['A']);
+            })));
+    }
+
+    public static function accepted(array $e, int $start, int $finish): bool
+    {
+        $times = $e['first_report_times'] ?? null;
+        $probe = $e['first_ipv4_checked_at'] ?? null;
+        return ($e['ipv4_probe'] ?? null) === 'reachable' && ($e['reports']['ready'] ?? null) === true
+            && is_array($times) && array_is_list($times) && count($times) === 3 && count(array_filter($times,'is_int')) === 3
+            && $start > 0 && $start < $times[0] && $times[0] < $times[1] && $times[1] < $times[2] && $times[2] <= $finish
+            && is_int($probe) && $start < $probe && $probe <= $finish;
+    }
+
+    /** Remove only independently recorded, unchanged peers from the legacy single-record view. */
+    public static function anchorRows(int $service, array $pin, array $rows): array
+    {
+        if (!Schema::hasTable(self::TABLE)) return $rows;
+        $hash = MachineFailoverHandoverEvidence::hash(self::scope($pin));
+        foreach (DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get() as $peer) {
+            if ($peer->scope_hash !== $hash || !$peer->record_id || $peer->published_ip !== $peer->desired_ip)
+                throw new CloudException('member_dns_unconfirmed');
+            $rows = self::removePeer($rows,$peer,$pin);
+        }
+        return array_values($rows);
+    }
+
+    private static function removePeer(array $rows, object $peer, array $pin): array
+    {
+        foreach ($rows as $i => $row) {
+            if ($row['id'] !== $peer->record_id) continue;
+            if ($row['id'] === $pin['id'] || $row['hostname'] !== $pin['hostname'] || $row['type'] !== 'A' || $row['line'] !== 'default'
+                || $row['ttl'] !== $pin['ttl'] || $row['marker'] !== '' || $row['locked'] || $row['proxied']
+                || $row['content'] !== $peer->published_ip) throw new CloudException('dns_ownership_changed');
+            unset($rows[$i]);
+            return $rows;
+        }
+        throw new CloudException('dns_ownership_changed');
+    }
+
+    private function publish(int $service, int $member, string $task, string $ip, string $hash, MachineDnsCredential $credential,
+        array $set, array $pin, string $anchorIp): void
+    {
+        if (DB::transactionLevel() !== 0) throw new CloudException('member_dns_unconfirmed');
+        $all = $this->provider->inspectRecordSet($credential,$set);
+        $peers = DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get();
+        $self = null;
+        $rows = $all;
+        foreach ($peers as $peer) {
+            if ($peer->scope_hash !== $hash) throw new CloudException('member_dns_scope_changed');
+            if ((int)$peer->member_id === $member) { $self = $peer; continue; }
+            if (!$peer->record_id || $peer->published_ip !== $peer->desired_ip) throw new CloudException('member_dns_unconfirmed');
+            if ($peer->published_ip === $ip) throw new CloudException('dns_shared_address');
+            $rows = self::removePeer($rows,$peer,$pin);
+        }
+        if ($anchorIp === $ip) throw new CloudException('dns_shared_address');
+        $anchor = array_values(array_filter($rows,fn ($r) => $r['id'] === $pin['id']));
+        if (count($anchor) !== 1 || $anchor[0]['content'] !== $anchorIp || $anchor[0]['type'] !== 'A' || $anchor[0]['line'] !== 'default'
+            || $anchor[0]['hostname'] !== $set['hostname'] || $anchor[0]['ttl'] !== $set['ttl'] || $anchor[0]['locked'] || $anchor[0]['proxied']
+            || !hash_equals($pin['remark_hash'],hash('sha256',$anchor[0]['marker']))) throw new CloudException('managed_dns_identity_changed');
+        $rows = array_values(array_filter($rows,fn ($r) => $r['id'] !== $pin['id']));
+        $table = DB::table(self::TABLE)->where('service_id',$service)->where('member_id',$member)->where('scope_hash',$hash);
+        $before = null;
+        if ($self) {
+            // A lost AddDomainRecord reply cannot establish ownership, even if the IP appears.
+            if (!$self->record_id) throw new CloudException('member_dns_unconfirmed');
+            $before = $rows[0] ?? null;
+            if (count($rows) !== 1 || $before['id'] !== $self->record_id) throw new CloudException('dns_ownership_changed');
+            $observed = clone $self;
+            $observed->published_ip = $self->desired_ip;
+            if ($before['content'] === $self->desired_ip) {
+                self::removePeer($rows,$observed,$pin);
+                if ($ip === $self->desired_ip) {
+                    $table->update(['published_ip'=>$ip,'task_id'=>$task,'verified_at'=>time()]);
+                    return;
+                }
+                $table->update(['published_ip'=>$self->desired_ip]);
+            } else {
+                if ($self->desired_ip !== $self->published_ip) throw new CloudException('member_dns_unconfirmed');
+                self::removePeer($rows,$self,$pin);
+            }
+        } elseif ($rows) throw new CloudException('dns_foreign_record');
+
+        // Commit intent before the only outbound mutation. Even a process death must not replay it.
+        $claimed = $self
+            ? (clone $table)->where('record_id',$self->record_id)->where('desired_ip',$self->desired_ip)
+                ->where('published_ip',$self->desired_ip)->where('task_id',$self->task_id)->update(['desired_ip'=>$ip,'task_id'=>$task])
+            : DB::table(self::TABLE)->insertOrIgnore(['service_id'=>$service,'member_id'=>$member,'scope_hash'=>$hash,'desired_ip'=>$ip,'task_id'=>$task]);
+        if ($claimed !== 1) throw new CloudException('member_dns_unconfirmed');
+        $after = ['hostname'=>$set['hostname'],'type'=>'A','line'=>'default','ttl'=>$set['ttl'],'content'=>$ip,
+            // The wire codec requires a slot identifier; Aliyun Add/Update do not transmit a remark.
+            'marker'=>'keli-set-'.substr(hash('sha256',$hash.':'.$member),0,48),'locked'=>false,'proxied'=>false];
+        $action = ['kind'=>$self ? 'update' : 'create','before'=>$before,'after'=>$after];
+        $this->dispatch = [$credential->id,$credential->revision,$set,$action];
+        try { $id = $this->provider->publishMemberA($credential,$set,$action,$this); }
+        finally { $this->dispatch = null; }
+        if (($self && $id !== $self->record_id) || (!$self && in_array($id,array_column($all,'id'),true))) throw new CloudException('dns_ownership_changed');
+        $table->where('task_id',$task)->where('desired_ip',$ip);
+        if (!$self && (clone $table)->whereNull('record_id')->update(['record_id'=>$id]) !== 1) throw new CloudException('member_dns_unconfirmed');
+        // Read back the entire set: no missing, replaced, or newly introduced peer is a success.
+        $verified = $this->provider->inspectRecordSet($credential,$set);
+        $verified = self::removePeer($verified,(object)['record_id'=>$id,'published_ip'=>$ip],$pin);
+        $unchanged = array_filter($all,fn ($r) => $r['id'] !== $id);
+        if (!MachineIntentJson::same(array_column($verified,null,'id'),array_column($unchanged,null,'id')))
+            throw new CloudException('dns_ownership_changed');
+        if ($table->where('record_id',$id)->update(['published_ip'=>$ip,'verified_at'=>time()]) !== 1)
+            throw new CloudException('member_dns_unconfirmed');
+    }
+
+    public function consume(MachineDnsCredential $credential, array $set, array $action): void
+    {
+        if ($this->dispatch !== [$credential->id,$credential->revision,$set,$action]) throw new CloudException('orchestration_disabled');
+        $this->dispatch = null;
+    }
+}

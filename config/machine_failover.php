@@ -12,6 +12,8 @@ return [
     'operator_failure_directory' => env('MACHINE_FAILOVER_OPERATOR_FAILURE_DIRECTORY'),
     // Exact administrator, service revision, member, release and RecordId for manual-only DNS enrollment.
     'manual_record_enrollment_scopes' => [],
+    // Separate from the original single-RecordId grant. Each key is a service ID.
+    'member_a_sets' => json_decode((string) env('MACHINE_FAILOVER_MEMBER_A_SETS', '{}'), true) ?: [],
     // Recovers existing native intents only; the separate hard gate still rejects all execution.
     'runner_enabled' => false,
     // Internal, revision-pinned admission only; the execution gate still rejects it.

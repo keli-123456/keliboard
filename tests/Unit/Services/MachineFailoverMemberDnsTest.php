@@ -1,0 +1,176 @@
+<?php
+
+namespace Tests\Unit\Services;
+
+use App\Models\MachineDnsCredential;
+use App\Services\ServerMachine\Cloud\CloudException;
+use App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence;
+use App\Services\ServerMachine\Cloud\MachineFailoverMemberDns as Publisher;
+use App\Services\ServerMachine\Dns\DnsProviderClient;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Tests\Support\InteractsWithInMemoryDatabase;
+use Tests\TestCase;
+
+class MachineFailoverMemberDnsTest extends TestCase
+{
+    use InteractsWithInMemoryDatabase;
+    private array $rows, $actions = [], $set, $pin;
+    private Publisher $publisher;
+    private MachineDnsCredential $credential;
+    private bool $lose = false, $anchorDrift = false;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->setUpInMemoryDatabase();
+        app()->instance('encrypter',new \Illuminate\Encryption\Encrypter(str_repeat('p',32),'AES-256-CBC'));
+        (require base_path('database/migrations/2026_12_04_120000_create_failover_member_a_publications.php'))->up();
+        $this->credential = new MachineDnsCredential(['provider'=>'aliyun','revision'=>2]);
+        $this->credential->id = 3;
+        $this->set = ['id'=>4,'revision'=>5,'provider'=>'aliyun','zone'=>'example.test','hostname'=>'edge.example.test',
+            'credential_id'=>3,'credential_revision'=>2,'ttl'=>600];
+        $this->pin = ['id'=>'100','set_id'=>4,'set_revision'=>5,'credential_id'=>3,'credential_revision'=>2,'hostname'=>'edge.example.test',
+            'member_id'=>17,'ttl'=>600,'remark_hash'=>hash('sha256','keep'),'slot_marker'=>'keli-set-'.str_repeat('a',48)];
+        $this->rows = ['100'=>['id'=>'100','hostname'=>'edge.example.test','type'=>'A','line'=>'default','ttl'=>600,
+            'marker'=>'keep','locked'=>false,'proxied'=>false,'content'=>'1.1.1.1']];
+        $client = $this->createMock(DnsProviderClient::class);
+        $client->method('inspectRecordSet')->willReturnCallback(fn () => array_reverse(array_values($this->rows)));
+        $client->method('publishMemberA')->willReturnCallback(function ($credential,$set,$a,$publisher) {
+            $publisher->consume($credential,$set,$a);
+            $wire = (new \App\Services\ServerMachine\Dns\MachineDnsRecordSetProvider())->mutation($set,$a);
+            $this->actions[] = $wire;
+            $id = $a['before']['id'] ?? (string)(100 + count($this->rows));
+            $this->rows[$id] = ['id'=>$id,'marker'=>''] + $a['after'];
+            if ($this->anchorDrift) $this->rows[100]['marker'] = 'changed elsewhere';
+            if ($this->lose) throw new CloudException('dns_outcome_unknown');
+            return $id;
+        });
+        $this->publisher = new Publisher($client);
+    }
+
+    private function publish(int $member, string $address): void
+    {
+        (new \ReflectionMethod(Publisher::class,'publish'))->invoke($this->publisher,9,$member,'task-'.$address,$address,
+            MachineFailoverHandoverEvidence::hash(Publisher::scope($this->pin)),$this->credential,$this->set,$this->pin,'1.1.1.1');
+    }
+
+    private function denied(string $code, callable $work): void
+    {
+        try { $work(); self::fail('Expected '.$code); }
+        catch (CloudException $e) { self::assertSame($code,$e->getMessage()); }
+    }
+
+    public function test_join_and_subsequent_replacement_preserve_all_peer_records_and_ids(): void
+    {
+        $anchor = $this->rows[100];
+        $this->publish(21,'8.8.8.8');
+        $this->publish(21,'8.8.8.8');
+        $this->publish(22,'9.9.9.9');
+        $other = $this->rows[102];
+        $this->publish(21,'8.8.4.4');
+        self::assertSame(['AddDomainRecord','AddDomainRecord','UpdateDomainRecord'],array_column($this->actions,'action'));
+        self::assertSame('101',$this->actions[2]['parameters']['RecordId']);
+        self::assertSame([$anchor,$other],[$this->rows[100],$this->rows[102]]);
+        self::assertSame('8.8.4.4',$this->rows[101]['content']);
+        self::assertSame([$anchor],Publisher::anchorRows(9,$this->pin,array_values($this->rows)));
+        $binding = new \App\Models\MachineFailoverManagedRecord(['service_id'=>9,'payload'=>['pin'=>$this->pin]]);
+        $managed = app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class);
+        $primary = $managed->applyIdentity($binding,$this->set,array_values($this->rows));
+        self::assertSame('100',$primary[0]['id']);
+        self::assertSame($this->pin['slot_marker'],$primary[0]['marker']);
+        $this->denied('managed_dns_identity_changed',fn () => $managed->assertUpdate($binding,$this->set,
+            ['kind'=>'update','member_id'=>17,'before'=>$this->rows[101],'after'=>$primary[0]]));
+        self::assertSame(['A','A','A'],array_column($this->rows,'type'));
+        $this->denied('dns_shared_address',fn () => $this->publish(22,'8.8.4.4'));
+        unset($this->rows[101]);
+        $this->denied('dns_ownership_changed',fn () => $this->publish(22,'9.9.9.10'));
+        self::assertCount(3,$this->actions);
+    }
+
+    public function test_lost_add_response_is_not_replayed_or_adopted_by_ip(): void
+    {
+        $this->lose = true;
+        $this->denied('dns_outcome_unknown',fn () => $this->publish(21,'8.8.8.8'));
+        $this->denied('member_dns_unconfirmed',fn () => $this->publish(21,'8.8.8.8'));
+        self::assertCount(1,$this->actions);
+        self::assertNull(DB::table(Publisher::TABLE)->first()->record_id);
+    }
+
+    public function test_real_client_emits_only_scoped_aliyun_a_mutations_and_verifies_both_values(): void
+    {
+        $this->credential->credentials = ['access_key_id'=>'fixture','access_key_secret'=>'fixture'];
+        $this->publisher = new Publisher(new DnsProviderClient());
+        $rows = [['RecordId'=>'100','DomainName'=>'example.test','RR'=>'edge','Type'=>'A','Line'=>'default',
+            'Value'=>'1.1.1.1','Remark'=>'keep','TTL'=>600,'Status'=>'ENABLE']];
+        $calls = [];
+        Http::swap(new \Illuminate\Http\Client\Factory());
+        Http::preventStrayRequests();
+        Http::fake(function ($request) use (&$rows,&$calls) {
+            self::assertSame('https://alidns.aliyuncs.com/',$request->url());
+            $p = $request->data();
+            $calls[] = $p['Action'];
+            if ($p['Action'] === 'DescribeSubDomainRecords') {
+                self::assertSame('edge.example.test',$p['SubDomain']);
+                return Http::response(['TotalCount'=>count($rows),'PageNumber'=>1,'PageSize'=>50,'DomainRecords'=>['Record'=>$rows]]);
+            }
+            self::assertSame(['edge','A','default',600],[$p['RR'],$p['Type'],$p['Line'],(int)$p['TTL']]);
+            self::assertArrayNotHasKey('Remark',$p);
+            if ($p['Action'] === 'AddDomainRecord') {
+                self::assertSame('example.test',$p['DomainName']); self::assertCount(1,$rows);
+                $rows[] = ['RecordId'=>'101','Remark'=>'','Value'=>$p['Value']] + $rows[0];
+            } else {
+                self::assertSame('UpdateDomainRecord',$p['Action']); self::assertSame('101',$p['RecordId']);
+                $rows[1]['Value'] = $p['Value'];
+            }
+            return Http::response(['RequestId'=>'fixture','RecordId'=>'101']);
+        });
+        try {
+            $this->publish(21,'8.8.8.8'); $this->publish(21,'8.8.4.4');
+            self::assertSame(['DescribeSubDomainRecords','AddDomainRecord','DescribeSubDomainRecords',
+                'DescribeSubDomainRecords','UpdateDomainRecord','DescribeSubDomainRecords'],$calls);
+            self::assertSame(['1.1.1.1','8.8.4.4'],array_column($rows,'Value'));
+        } finally { Http::clearResolvedInstance(\Illuminate\Http\Client\Factory::class); }
+    }
+
+    public function test_lost_update_response_recovers_by_id_and_exact_readback_without_a_write(): void
+    {
+        $this->publish(21,'8.8.8.8');
+        $this->lose = true;
+        $this->denied('dns_outcome_unknown',fn () => $this->publish(21,'8.8.4.4'));
+        $this->publish(21,'8.8.4.4');
+        self::assertCount(2,$this->actions);
+        self::assertSame('8.8.4.4',DB::table(Publisher::TABLE)->value('published_ip'));
+    }
+
+    public function test_write_receipt_is_not_success_when_anchor_changes_before_readback(): void
+    {
+        $this->anchorDrift = true;
+        $this->denied('dns_ownership_changed',fn () => $this->publish(21,'8.8.8.8'));
+        $row = DB::table(Publisher::TABLE)->sole();
+        self::assertSame('101',$row->record_id);
+        self::assertNull($row->published_ip);
+        $this->denied('managed_dns_identity_changed',fn () => $this->publish(21,'8.8.8.8'));
+        self::assertCount(1,$this->actions);
+        self::assertSame('changed elsewhere',$this->rows[100]['marker']);
+    }
+
+    public function test_foreign_records_anchor_drift_and_missing_acceptance_fail_closed(): void
+    {
+        $this->rows[102] = ['id'=>'102','content'=>'8.8.8.8'] + $this->rows[100];
+        $this->denied('dns_foreign_record',fn () => $this->publish(21,'8.8.8.8'));
+        unset($this->rows[102]);
+        $this->rows[100]['ttl'] = 60;
+        $this->denied('managed_dns_identity_changed',fn () => $this->publish(21,'8.8.8.8'));
+        $this->denied('orchestration_disabled',fn () => $this->publisher->consume($this->credential,$this->set,[]));
+        self::assertSame([],$this->actions);
+        DB::beginTransaction();
+        try { $this->denied('member_dns_unconfirmed',fn () => $this->publish(21,'8.8.8.8')); }
+        finally { DB::rollBack(); }
+        $e = ['reports'=>['ready'=>true],'ipv4_probe'=>'reachable','first_report_times'=>[11,14,19],'first_ipv4_checked_at'=>19];
+        self::assertTrue(Publisher::accepted($e,10,20));
+        foreach ([['ipv4_probe'=>'unreachable'],['first_report_times'=>[11,11,19]],['first_report_times'=>[11,19]],
+            ['first_ipv4_checked_at'=>9],['first_report_times'=>[11,14,21]]] as $bad)
+            self::assertFalse(Publisher::accepted($bad+$e,10,20));
+    }
+}

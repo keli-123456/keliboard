@@ -35,6 +35,29 @@ class MachineDnsPropagationTest extends TestCase
         $r = (new Check())->evaluate($p, $this->observations(), self::NOW);
         $this->assertSame('waiting_ttl', $r['state']); $this->assertSame(540, $r['remaining_seconds']);
     }
+    public function test_every_members_current_a_must_be_present_on_each_resolver_regardless_of_order(): void
+    {
+        $p = $this->plan();
+        $p['expected'] = ['A' => ['192.0.2.2', '192.0.2.3']];
+        $rows = array_values(array_filter($this->observations(), fn ($row) => $row['type'] === 'A'));
+        $peer = array_replace($rows[0]['body']['Answer'][0], ['data' => '192.0.2.3']);
+        $rows[0]['body']['Answer'][] = $peer;
+        array_unshift($rows[1]['body']['Answer'], $peer);
+        $check = new Check();
+        $this->assertSame('converged', $check->evaluate($p, $rows, self::NOW)['state']);
+
+        $partial = $rows;
+        array_shift($partial[1]['body']['Answer']);
+        $this->assertFalse($check->evaluate($p, $partial, self::NOW)['selected_resolvers_match']);
+
+        // The answer count is still two, but a retired address cannot stand in for the missing member.
+        $rows[1]['body']['Answer'][0]['data'] = '192.0.2.99';
+        $stale = $check->evaluate($p, $rows, self::NOW);
+        $this->assertFalse($stale['selected_resolvers_match']);
+        $this->assertSame('mismatch', $stale['rows'][1]['state']);
+        $this->assertSame('waiting_ttl', $stale['state']);
+    }
+
     public function test_line_and_missing_baseline_limits_cannot_be_hidden_by_matching_answers(): void
     {
         $p = $this->plan(); $p['lines'] = ['default', 'telecom', 'unicom'];

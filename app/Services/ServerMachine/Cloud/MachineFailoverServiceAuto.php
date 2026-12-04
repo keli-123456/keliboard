@@ -141,6 +141,14 @@ final class MachineFailoverServiceAuto
                     } catch (CloudException $error) {
                         $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
                     }
+                    try { app(MachineFailoverMemberDns::class)->sync($child, $row); }
+                    catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
+                        $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'member_dns_unconfirmed';
+                    } catch (\Illuminate\Contracts\Cache\LockTimeoutException) { $reason ??= 'dns_writer_busy'; }
+                    catch (\Exception) {
+                        // Do not leak provider/DB details or skip the remaining members' observations.
+                        $reason ??= 'member_dns_unconfirmed';
+                    }
                 }
             }
             foreach ($snapshot['members'] as $member) {

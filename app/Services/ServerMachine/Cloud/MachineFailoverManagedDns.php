@@ -43,6 +43,8 @@ final class MachineFailoverManagedDns
         try {
             $rows = $this->provider->inspectRecordSet($credential, $set);
         } catch (DnsException) { throw new CloudException('dns_inventory_unconfirmed'); }
+        $binding = $this->find($scope['service_id']);
+        if ($binding) $rows = MachineFailoverMemberDns::anchorRows($scope['service_id'], $binding->payload['pin'], $rows);
         $record = $this->singleRecord($rows);
         $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member];
         if ($record['ttl'] !== $set['ttl'] || $record['content'] !== $source['addresses']['A']
@@ -323,7 +325,7 @@ final class MachineFailoverManagedDns
     public function applyIdentity(Binding $binding, array $set, array $rows): array
     {
         $pin = $binding->payload['pin'];
-        $record = $this->singleRecord($rows);
+        $record = $this->singleRecord(MachineFailoverMemberDns::anchorRows($binding->service_id, $pin, $rows));
         if ($set['provider'] !== 'aliyun' || $set['id'] !== $pin['set_id'] || $set['revision'] !== $pin['set_revision']
             || $set['credential_id'] !== $pin['credential_id'] || $set['credential_revision'] !== $pin['credential_revision']
             || $record['hostname'] !== $pin['hostname'] || $record['ttl'] !== $pin['ttl'] || $record['id'] !== $pin['id']

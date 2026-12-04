@@ -79,6 +79,18 @@ class DnsProviderClient
     public function recordSetWrite(MachineDnsCredential $credential, array $set, array $action, ?string $knownId = null): string
     {
         app(\App\Services\ServerMachine\Cloud\MachineFailoverExecutionGate::class)->assertAllowed('dns_set_write');
+        return $this->writeRecordSet($credential, $set, $action, $knownId);
+    }
+
+    public function publishMemberA(MachineDnsCredential $credential, array $set, array $action,
+        \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns $publisher): string
+    {
+        $publisher->consume($credential, $set, $action);
+        return $this->writeRecordSet($credential, $set, $action, null);
+    }
+
+    private function writeRecordSet(MachineDnsCredential $credential, array $set, array $action, ?string $knownId): string
+    {
         $this->recordSetScope($credential, $set);
         $contract = app(MachineDnsRecordSetProvider::class); $wire = $contract->mutation($set, $action, $knownId);
         $json = $credential->provider === 'cloudflare'

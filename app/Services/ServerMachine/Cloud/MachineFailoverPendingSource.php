@@ -270,7 +270,7 @@ final class MachineFailoverPendingSource
         if (!$snapshot || $snapshot['external_id'] !== $task->external_id || $snapshot['provider_created_at'] !== $task->provider_created_at
             || $snapshot['status'] !== 'running' || !$task->public_ips || array_diff($snapshot['public_ips'], $task->public_ips)
             || array_diff($task->public_ips, $snapshot['public_ips'])) throw new CloudException('identity_changed');
-        DB::transaction(function () use ($task, $pin, $review) {
+        $promote = fn () => DB::transaction(function () use ($task, $pin, $review) {
             Service::query()->whereKey($pin['service'])->lockForUpdate()->firstOrFail();
             $row = Task::query()->lockForUpdate()->findOrFail($task->id);
             if ($row->status === 'accepted') return;
@@ -334,6 +334,11 @@ final class MachineFailoverPendingSource
                     'reports' => ['ready' => true, 'agent' => 'fresh', 'nodes' => ($acceptance['mode'] ?? null) === 'agent_only' ? 'not_bound' : 'fresh']])])->save();
             DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $row->id, 'state' => 'accepted', 'reason' => '', 'created_at' => time()]);
         });
+        // Do not change the active instance under an in-flight child DNS publication.
+        if (isset(config('machine_failover.member_a_sets')[$pin['service']])) {
+            try { app(MachineFailoverServiceRegistry::class)->locked($promote); }
+            catch (\Illuminate\Contracts\Cache\LockTimeoutException) { throw new CloudException('dns_writer_busy'); }
+        } else $promote();
     }
 
     // Only ignore installations issued to another child of this very service, never arbitrary traffic on this machine.

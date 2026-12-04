@@ -41,6 +41,15 @@ final class MachineFailoverDnsInspection
             }
         }
         $set = $context['set'];
+        if (Schema::hasTable(MachineFailoverMemberDns::TABLE)
+            && \Illuminate\Support\Facades\DB::table(MachineFailoverMemberDns::TABLE)->where('service_id',$service)->exists()) {
+            $managed = app(MachineFailoverManagedDns::class);
+            $binding = $managed->find($service);
+            if ($binding && ($binding->payload['pin']['set_id'] ?? null) === $setId) {
+                // These slots belong to the anchor. Peers must match their independent ledger first.
+                $records = $managed->applyIdentity($binding,$set,$records);
+            }
+        }
         return ['schema' => 1, 'read_only' => true, 'dns_writes' => 0, 'cloud_writes' => 0, 'service_id' => $service, 'service_revision' => $revision,
             'set_id' => $setId, 'set_revision' => $setRevision, 'credential_id' => $set['credential_id'], 'credential_revision' => $set['credential_revision'],
             'hostname' => $set['hostname'], 'provider' => $set['provider'], 'checked_at' => time(),

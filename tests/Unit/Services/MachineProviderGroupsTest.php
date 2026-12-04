@@ -227,7 +227,7 @@ class MachineProviderGroupsTest extends TestCase
         self::assertNull($after['pending_members']); self::assertSame($a['members'], $after['members']); Bus::assertNothingDispatched();
     }
 
-    public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review']]; }
+    public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set']]; }
 
     #[DataProvider('firstScans')]
     public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario): void
@@ -331,7 +331,7 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame(1, Task::query()->count()); self::assertSame($scope, $registry->snapshot($sid, $a['revision']));
         self::assertSame($original, $resource->fresh()->getRawOriginal()); Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
         self::assertFalse(config('machine_provision.allow_live')); self::assertFalse(config('machine_acceptance.allow_dns'));
-        if (!in_array($scenario, ['ready','receipt_review'], true)) return;
+        if (!in_array($scenario, ['ready','receipt_review','member_a_set'], true)) return;
         // The existing source and the new child use one panel machine but independent installation IDs and credentials.
         $policy = Policy::query()->findOrFail($a['members'][0]['policy_id']);
         $source = $this->history($policy, $this->linode, 'accepted');
@@ -449,7 +449,14 @@ class MachineProviderGroupsTest extends TestCase
             $join('789'); self::assertSame($joined,$accepted->fresh()->getRawOriginal());
             self::assertSame($scope,$registry->snapshot($sid,$a['revision']));
             $checked = []; $tick(); self::assertEqualsCanonicalizing([$policy->id,$accepted->policy_id],$checked);
+            if ($scenario === 'member_a_set') $this->enableMemberASet($sid,$scope,$owned,$release);
             $this->exerciseNoDnsRotation($sid,$accepted->fresh(),$task,$owned,$report,$tick);
+            if ($scenario === 'member_a_set') {
+                $publication = DB::table(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::TABLE)->sole();
+                self::assertSame($accepted->id,(int)$publication->member_id);
+                self::assertSame('501',$publication->record_id);
+                self::assertSame(\App\Models\MachineOwnedInstance::query()->where('active_policy_id',$accepted->policy_id)->sole()->ip,$publication->published_ip);
+            }
             $accepted->fresh()->update(['enabled'=>false]);
             $this->code('ownership_mismatch', fn () => $join('789'));
         }
@@ -458,6 +465,40 @@ class MachineProviderGroupsTest extends TestCase
         app(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class)->assertExclusive($policy);
         self::assertNull(\App\Models\MachineFailoverService::query()->findOrFail($sid)->pending_members);
         self::assertSame(0, DB::table('v2_machine_owned_dns')->count()); Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
+    }
+
+    private function enableMemberASet($sid,$scope,$anchor,$release): void
+    {
+        foreach (['2026_12_01_000000_create_machine_failover_managed_records','2026_12_04_120000_create_failover_member_a_publications',
+            '2026_11_07_180000_create_machine_failover_native_journal'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $set = $scope['dns_sets'][0];
+        DB::table('v2_machine_dns_credential')->insert(['id'=>99,'name'=>'synthetic','provider'=>'aliyun','credentials'=>'unused',
+            'revision'=>1,'created_at'=>time(),'updated_at'=>time()]);
+        $pin = ['id'=>'500','set_id'=>$set['id'],'set_revision'=>$set['revision'],'member_id'=>$set['slots'][0]['member_id'],
+            'hostname'=>$set['hostname'],'credential_id'=>99,'credential_revision'=>1,'ttl'=>600,
+            'remark_hash'=>hash('sha256','original'),'slot_marker'=>$set['slots'][0]['marker']];
+        \App\Models\MachineFailoverManagedRecord::query()->create(['id'=>(string)Str::uuid(),'service_id'=>$sid,'active_service_id'=>$sid,
+            'service_revision'=>$scope['service']['revision'],'admin_id'=>$this->admin->id,'enrolled_at'=>time(),
+            'context_hash'=>app(MachineFailoverServiceRegistry::class)->fingerprint($scope),'proof_hash'=>str_repeat('c',64),
+            'payload'=>['pin'=>$pin,'release'=>$release->fresh()->only(['id','version','sha256','binary_sha256'])]]);
+        config(['machine_failover.member_a_sets'=>[$sid=>\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::scope($pin)]]);
+        $admission = $this->getMockBuilder(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class)
+            ->setConstructorArgs([app(\App\Services\ServerMachine\Cloud\MachineFailoverExecutionGate::class)])->onlyMethods(['pinSources'])->getMock();
+        $admission->method('pinSources')->willReturn([$pin['member_id']=>['instance'=>['id'=>$anchor->id],'addresses'=>['A'=>$anchor->ip]]]);
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class,$admission);
+        $rows = [['id'=>'500','hostname'=>$set['hostname'],'type'=>'A','line'=>'default','ttl'=>600,'marker'=>'original',
+            'content'=>$anchor->ip,'proxied'=>false,'locked'=>false]];
+        $client = $this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
+        $client->method('inspectRecordSet')->willReturnCallback(function () use (&$rows) { return $rows; });
+        $client->expects(self::exactly(2))->method('publishMemberA')->willReturnCallback(function ($c,$s,$a,$publisher) use (&$rows) {
+            $publisher->consume($c,$s,$a);
+            self::assertSame(isset($rows[1]) ? 'update' : 'create',$a['kind']);
+            if (isset($rows[1])) self::assertSame('501',$a['before']['id']);
+            $rows[1] = ['id'=>'501','marker'=>''] + $a['after'];
+            return '501';
+        });
+        app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$client);
     }
 
     private function exerciseNoDnsRotation($service,$member,$seed,$sibling,array $report,callable $scan): void
