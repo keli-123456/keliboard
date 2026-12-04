@@ -754,6 +754,42 @@ trait TestsHandoverDispatch
             $snap = app(MachineFailoverServiceRegistry::class)->latestSnapshot($service['id']);
             self::assertArrayHasKey('member_dns_scope',$snap);
             $binding = (clone $prefs)->first()->binding_id;
+            $managed = app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class);
+            $active = $managed->find($service['id']);
+            $pin = $active->payload['pin'];
+            config(['machine_failover.manual_record_enrollment_scopes'=>[], 'machine_failover.member_a_sets'=>[]]);
+            $review = fn ($generation) => $managed->reviewSettingsChange($active, $snap, $this->admin->id, $member, $generation);
+            $this->code('managed_dns_scope_changed', fn () => $review(3));
+            config(['machine_failover.member_a_sets'=>[$service['id']=>\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::scope($pin)]]);
+            $this->code('managed_dns_scope_changed', fn () => $review(null));
+            $this->code('managed_dns_scope_changed', fn () => $review(2));
+            $prefs->update(['enabled'=>false]);
+            $this->code('managed_dns_scope_changed', fn () => $review(3));
+            $prefs->update(['enabled'=>true]);
+            $prefs->update(['binding_id'=>null]);
+            $this->code('managed_dns_scope_changed', fn () => $review(3));
+            $prefs->update(['binding_id'=>$binding]);
+            self::assertNull($managed->manualReview($snap, $member, $this->admin->id));
+            $checked = $review(3);
+            self::assertSame($pin, $checked['pin']);
+            $prefs->update(['generation'=>4]);
+            $this->code('managed_dns_scope_changed', fn () => DB::transaction(fn () =>
+                $managed->bindingForStart($active, $snap, $this->admin->id, $member, $checked, 3)));
+            self::assertSame($binding, $managed->find($service['id'])->id);
+            $prefs->update(['generation'=>3]);
+            foreach (['admin_id'=>99999, 'service_revision'=>999, 'context_hash'=>str_repeat('a',64)] as $field=>$bad) {
+                $old = (clone $prefs)->value($field);
+                $prefs->update([$field=>$bad]);
+                $this->code('managed_dns_scope_changed', fn () => $review(3));
+                $prefs->update([$field=>$old]);
+            }
+            $payload = $active->payload;
+            $active->payload = array_replace($payload,['authority_sha256'=>str_repeat('b',64)]);
+            $this->code('managed_dns_scope_changed', fn () => $review(3));
+            $active->payload = $payload;
+            config(['machine_failover.manual_record_enrollment_scopes'=>[$service['id']=>['record_id'=>'unrelated']]]);
+            $this->code('managed_dns_scope_changed', fn () => $review(3));
+            config(['machine_failover.manual_record_enrollment_scopes'=>[]]);
             $this->records['70003']['Remark'] = 'another-owner'; $tick();
             $blocked = (clone $prefs)->first();
             self::assertSame('ipv6_ownership_unconfirmed',$blocked->blocker,json_encode($blocked));

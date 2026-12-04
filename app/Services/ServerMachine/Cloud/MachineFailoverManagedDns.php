@@ -168,7 +168,7 @@ final class MachineFailoverManagedDns
         return is_array($policy) ? $policy : null;
     }
 
-    public function assertCurrent(Binding $binding, array $snapshot, int $admin, int $member, bool $initiating = false, bool $settingsOnly = false): void
+    public function assertCurrent(Binding $binding, array $snapshot, int $admin, int $member, bool $initiating = false, bool $settingsOnly = false, ?int $automaticGeneration = null): void
     {
         if ($binding->admin_id !== $admin || $binding->active_service_id !== $snapshot['service']['id']
             || ($binding->payload['pin']['member_id'] ?? null) !== $member)
@@ -179,7 +179,10 @@ final class MachineFailoverManagedDns
             : !$this->exactContext($binding, $snapshot))
             throw new CloudException('managed_dns_scope_changed');
         $this->assertNoLegacyWriter($this->oneA($snapshot, $member)['hostname']);
-        if ($initiating && isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) {
+        if ($automaticGeneration !== null) {
+            if (!$anchored || !isset($snapshot['member_dns_scope']) || !app()->runningInConsole()) throw new CloudException('managed_dns_scope_changed');
+            $this->assertAutomationOwnsBinding($binding, $admin, $automaticGeneration);
+        } elseif ($initiating && isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) {
             $policy = $this->manualPolicy($binding->service_id);
             if ($policy === null
                 || !hash_equals($binding->payload['authority_sha256'], MachineFailoverHandoverEvidence::hash($policy)))
@@ -189,6 +192,38 @@ final class MachineFailoverManagedDns
         $current = ServerMachineRelease::query()->useWritePdo()->find($release['id'] ?? null);
         if (!$current || $current->status !== ServerMachineRelease::STATUS_ACTIVE
             || !MachineIntentJson::same($current->only(array_keys($release)), $release)) throw new CloudException('release_changed');
+    }
+
+    private function assertAutomationOwnsBinding(Binding $binding, int $admin, int $generation): void
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $this->registry->actor($admin);
+        $pin = $binding->payload['pin'];
+        $allowed = config('machine_failover.member_a_sets')[$binding->service_id] ?? null;
+        if (!is_array($allowed) || !MachineIntentJson::same($allowed, MachineFailoverMemberDns::scope($pin)))
+            throw new CloudException('managed_dns_scope_changed');
+        $row = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $binding->service_id)->first();
+        if (!$row || !$row->enabled || $generation < 1 || (int)$row->generation !== $generation || (int)$row->admin_id !== $admin
+            || $row->binding_id !== $binding->id || (int)$row->service_revision !== $binding->service_revision
+            || !hash_equals($binding->context_hash, (string)$row->context_hash)) throw new CloudException('managed_dns_scope_changed');
+
+        // Settings continuity retains the original manual receipt, even when the active binding is a successor.
+        $receipt = $binding->payload['stop_receipt']['manual_attestation_sha256'];
+        if (!is_string($receipt) || !preg_match('/^[a-f0-9]{64}$/D', $receipt)) throw new CloudException('managed_dns_scope_changed');
+        $origins = Binding::query()->useWritePdo()->where('service_id', $binding->service_id)->where('admin_id', $admin)
+            ->where('proof_hash', $receipt)->limit(2)->get();
+        $origin = $origins->count() === 1 ? $origins->first() : null;
+        if (!$origin || ($origin->payload['stop_receipt']['manual_attestation_sha256'] ?? null) !== $receipt
+            || !MachineIntentJson::same($origin->payload['pin'], $pin)
+            || !MachineIntentJson::same($origin->payload['release'], $binding->payload['release'])) throw new CloudException('managed_dns_scope_changed');
+        $authority = ['admin_id' => $admin, 'member_id' => $pin['member_id'], 'service_revision' => $origin->service_revision,
+            'release_id' => $binding->payload['release']['id'], 'hostname' => $pin['hostname'], 'record_id' => $pin['id']];
+        $digest = MachineFailoverHandoverEvidence::hash($authority);
+        if (($origin->payload['authority_sha256'] ?? null) !== $digest || ($binding->payload['authority_sha256'] ?? null) !== $digest)
+            throw new CloudException('managed_dns_scope_changed');
+        if (env('MACHINE_FAILOVER_MANUAL_RECORD_ENROLLMENT') !== null || config('machine_failover.manual_record_enrollment_scopes', []) !== []) {
+            if (!MachineIntentJson::same($this->manualPolicy($binding->service_id), $authority)) throw new CloudException('managed_dns_scope_changed');
+        }
     }
 
     private function exactContext(Binding $binding, array $snapshot): bool
@@ -265,20 +300,20 @@ final class MachineFailoverManagedDns
         $binding->fill(['payload' => array_replace($binding->payload, ['settings_scope' => $scope])])->save();
     }
 
-    public function reviewSettingsChange(Binding $binding, array $snapshot, int $admin, int $member): ?array
+    public function reviewSettingsChange(Binding $binding, array $snapshot, int $admin, int $member, ?int $automaticGeneration = null): ?array
     {
         if ($this->exactContext($binding, $snapshot)) return null;
-        $this->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true);
+        $this->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true, automaticGeneration: $automaticGeneration);
         $context = $this->registry->fingerprint($snapshot);
         return ['context' => $context] + $this->review(['service_id' => $binding->service_id,
             'service_revision' => $snapshot['service']['revision'], 'context_hash' => $context], $member);
     }
 
     /** No provider I/O in the transaction. Bind the readback to this exact snapshot and A record. */
-    public function bindingForStart(Binding $binding, array $snapshot, int $admin, int $member, ?array $review): Binding
+    public function bindingForStart(Binding $binding, array $snapshot, int $admin, int $member, ?array $review, ?int $automaticGeneration = null): Binding
     {
         if (DB::transactionLevel() < 1) throw new CloudException('operator_scope_changed');
-        $this->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true);
+        $this->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true, automaticGeneration: $automaticGeneration);
         if (!isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) return $binding;
         if ($this->exactContext($binding, $snapshot)) {
             if (!isset($binding->payload['settings_scope']))

@@ -209,12 +209,13 @@ final class MachineFailoverServiceAuto
         $binding = $dns->find($id);
         if ((bool) $binding !== (bool) $claim->binding_id) throw new CloudException('handover_scope_changed');
         $review = null;
+        $continuation = isset($snapshot['member_dns_scope']) ? (int)$claim->generation : null;
         if ($binding && ($binding->service_revision !== $revision || !hash_equals($binding->context_hash, $hash))) {
             if ($binding->id !== $claim->binding_id) throw new CloudException('managed_dns_scope_changed');
             // Same-record settings continuity requires provider readback outside the transaction.
-            $review = $dns->reviewSettingsChange($binding, $snapshot, $admin, $binding->payload['pin']['member_id']);
+            $review = $dns->reviewSettingsChange($binding, $snapshot, $admin, $binding->payload['pin']['member_id'], $continuation);
         }
-        $this->registry->locked(fn () => DB::transaction(function () use ($id, $admin, $claim, $revision, $hash, $dns, $binding, $review, $observationIssue) {
+        $this->registry->locked(fn () => DB::transaction(function () use ($id, $admin, $claim, $revision, $hash, $dns, $binding, $review, $observationIssue, $continuation) {
             MachineFailoverOperatorPermit::requireEnabled();
             MachineFailoverOperatorPermit::requireConsumer();
             $this->registry->actor($admin);
@@ -238,8 +239,8 @@ final class MachineFailoverServiceAuto
                 if (MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()) throw new CloudException('run_active');
                 app(MachineFailoverHandover::class)->assertSettledForManaged($id);
                 $member = $active->payload['pin']['member_id'];
-                if ($review !== null) $active = $dns->bindingForStart($active, $latest, $admin, $member, $review);
-                $dns->assertCurrent($active, $latest, $admin, $member, initiating: true);
+                if ($review !== null) $active = $dns->bindingForStart($active, $latest, $admin, $member, $review, $continuation);
+                $dns->assertCurrent($active, $latest, $admin, $member, initiating: $continuation === null || $review === null);
             } else {
                 // Lookup only: never issue a grant or substitute a new writer on a scan.
                 app(MachineFailoverOperator::class)->grant($id, $revision, $admin, $hash);
