@@ -401,7 +401,20 @@ class MachineFailoverDnsSetsTest extends TestCase
                     Slot::create(['set_id'=>$set['id'],'member_id'=>$m->id,'type'=>$type,'line'=>'default','marker'=>'keli-set-'.bin2hex(random_bytes(24))]);
                 $view=$this->dns->overview($a->service_id,$view['service_revision'],$this->admin->id);
                 $set=$view['sets'][0]; self::assertFalse($set['ipv6_sync']['enabled']);
-                self::assertSame(['exact_match','exact_match'],array_column($this->inspect($view)['rows'],'reason'));
+                self::assertSame([], $set['publication_member_ids']);
+                $report = $this->inspect($view);
+                self::assertSame(['exact_match','exact_match','missing_record','missing_record'],array_column($report['rows'],'reason'));
+                self::assertEqualsCanonicalizing(array_column($set['slots'],'id'), array_column($report['rows'],'slot_id'));
+                self::assertSame([], $report['ipv6_rows'] ?? []);
+                $install = $instances[$b->policy_id]->installation_id;
+                $reports[$install]['ips'][] = ['ip'=>$v6,'observed'=>false];
+                $rows[] = ['id'=>'599','type'=>'AAAA','content'=>$v6,'marker'=>'manual']+$rows[0];
+                $manual = $this->inspect($view);
+                $v6row = collect($manual['rows'])->where('member_id',$b->id)->firstWhere('type','AAAA');
+                self::assertSame('ownership_unconfirmed',$v6row['reason']);
+                self::assertFalse($v6row['panel_marker']); self::assertSame([$v6],$v6row['observed_ips']);
+                self::assertSame(1,$manual['unassigned_records']); self::assertSame(0,$manual['dns_writes']);
+                array_pop($reports[$install]['ips']); array_pop($rows);
             }
             $change = fn ($on,$gen,$proof=null) => $sync->configure($this->admin->id,$a->service_id,$view['service_revision'],$set['id'],$set['revision'],$gen,$on,$proof);
             $provider->method('publishMemberIpv6')->willReturnCallback(function ($cred,$wire,$action,$publisher) use (&$rows) {
@@ -421,8 +434,15 @@ class MachineFailoverDnsSetsTest extends TestCase
             self::assertSame($b->id,(int)DB::table($sync::RECORDS)->sole()->member_id);
             $inspected = $this->inspect($view);
             self::assertSame(0,$inspected['unassigned_records']);
-            self::assertSame([$b->id],array_column($inspected['ipv6_rows'],'member_id'));
-            self::assertSame('exact_match',$inspected['ipv6_rows'][0]['reason']);
+            if ($paired) {
+                self::assertCount(4,$inspected['rows']); self::assertSame([], $inspected['ipv6_rows'] ?? []);
+                $published = collect($inspected['rows'])->where('member_id',$b->id)->firstWhere('type','AAAA');
+                self::assertSame(collect($set['slots'])->where('member_id',$b->id)->firstWhere('type','AAAA')['id'],$published['slot_id']);
+                self::assertSame('exact_match',$published['reason']); self::assertSame([$v6],$published['observed_ips']);
+            } else {
+                self::assertSame([$b->id],array_column($inspected['ipv6_rows'],'member_id'));
+                self::assertSame('exact_match',$inspected['ipv6_rows'][0]['reason']);
+            }
             $change(false,1,$change(false,1)['proof']);
             $tick(1); self::assertCount(3,$rows);
             $tick(2); self::assertSame(['8.8.4.4','9.9.9.9'],array_column($rows,'content'));

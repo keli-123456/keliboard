@@ -46,9 +46,39 @@ final class MachineFailoverDnsInspection
             ? MachineMemberAInspection::compare($context['publications'], $context['slots'][0], $context['members'], $addresses, $tasks, $records)
             : ['rows' => $this->inspector->compare($set, $context['slots'], $context['members'], $addresses, $records)];
         app(MachineMemberIpv6Sync::class)->inspectRecords($setId,$context['members'],$addresses,$records,$report);
+        if (!empty($context['publications']['explicit'])) {
+            $this->includeConfiguredIpv6($report, $context, $addresses, $records);
+        }
         return ['schema' => 1, 'read_only' => true, 'dns_writes' => 0, 'cloud_writes' => 0, 'service_id' => $service, 'service_revision' => $revision,
             'set_id' => $setId, 'set_revision' => $setRevision, 'credential_id' => $set['credential_id'], 'credential_revision' => $set['credential_revision'],
             'hostname' => $set['hostname'], 'provider' => $set['provider'], 'checked_at' => time()] + $report;
+    }
+
+    private function includeConfiguredIpv6(array &$report, array $context, array $addresses, array $records): void
+    {
+        // An explicit slot belongs in rows even before first publication. Only the ledger proves ownership.
+        $ledger = array_column($report['ipv6_rows'] ?? [], null, 'member_id');
+        unset($report['ipv6_rows']);
+        foreach ($context['slots'] as $slot) {
+            if ($slot['type'] !== 'AAAA') continue;
+            $member = $slot['member_id'];
+            if (isset($ledger[$member])) {
+                $report['rows'][] = ['slot_id' => $slot['id']] + $ledger[$member];
+                continue;
+            }
+            $ip = $addresses[$member]['AAAA'] ?? null;
+            $family = array_filter($records, fn ($r) => $r['type'] === 'AAAA' && $r['line'] === $slot['line']);
+            $matches = array_filter($family, fn ($r) => $r['content'] === $ip);
+            $reason = match (true) {
+                !$context['members'][$member]['enabled'] => 'member_disabled',
+                !$family => 'missing_record',
+                $ip === null => 'address_unconfirmed',
+                default => 'ownership_unconfirmed',
+            };
+            $report['rows'][] = ['slot_id' => $slot['id'], 'member_id' => $member, 'type' => 'AAAA', 'line' => $slot['line'],
+                'state' => 'unconfirmed', 'reason' => $reason, 'panel_marker' => false, 'expected_ip' => $ip,
+                'observed_ips' => $matches ? [$ip] : [], 'record_count' => count($matches)];
+        }
     }
 
     private function scope(int $service, int $revision, int $setId, int $setRevision, int $admin): array
