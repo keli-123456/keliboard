@@ -3,6 +3,7 @@
 namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineFailoverDnsSet;
+use App\Models\MachineFailoverDnsSlot;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -23,8 +24,8 @@ final class MachineMemberAInspection
         if (($pin['set_id'] ?? null) !== $set->id) return null;
         $rows = DB::table(MachineFailoverMemberDns::TABLE)->where('service_id', $set->service_id)->orderBy('member_id')->limit(11)->get();
         if ($rows->isEmpty() && !MachineMemberIpv6Sync::independentOfA($pin)) return null;
-        if ($rows->count() > 9 || $pin['set_revision'] !== $set->revision || $pin['credential_id'] !== $set->credential_id
-            || $pin['credential_revision'] !== $set->credential_revision || $pin['hostname'] !== $set->hostname || $pin['ttl'] !== $set->ttl)
+        if ($rows->count() > 9 || $pin['credential_id'] !== $set->credential_id
+            || $pin['credential_revision'] !== $set->credential_revision || $pin['hostname'] !== $set->hostname)
             throw new CloudException('member_dns_scope_changed');
         $hash = MachineFailoverHandoverEvidence::hash(MachineFailoverMemberDns::scope($pin));
         $peers = [];
@@ -33,7 +34,29 @@ final class MachineMemberAInspection
             $peers[(int)$row->member_id] = ['id' => $row->record_id, 'task' => $row->task_id, 'ip' => $row->published_ip,
                 'verified' => $row->verified_at > 0 && $row->published_ip !== null && $row->published_ip === $row->desired_ip];
         }
-        return ['pin' => $pin, 'peers' => $peers];
+        $explicit = [];
+        if ($pin['set_revision'] !== $set->revision || $pin['ttl'] !== $set->ttl) {
+            // Read old A ownership against its recorded TTL. The newly saved TTL applies only to new AAAA.
+            if ($set->revision <= $pin['set_revision']) throw new CloudException('member_dns_scope_changed');
+            $fields = ['id','member_id','type','line','marker'];
+            $explicit = self::pairedSlots($pin, array_keys($peers), MachineFailoverDnsSlot::where('set_id',$set->id)
+                ->orderBy('id')->limit(21)->get($fields)->map(fn ($slot) => $slot->only($fields))->all());
+            if (!$explicit) throw new CloudException('member_dns_scope_changed');
+        }
+        return ['pin' => $pin, 'peers' => $peers] + ($explicit ? ['explicit'=>$explicit] : []);
+    }
+
+    public static function pairedSlots(array $pin, array $peers, array $slots): array
+    {
+        $owners = [$pin['member_id'], ...$peers]; $pairs = [];
+        if (count($slots) !== 2 * count($owners) || count($owners) > 10) return [];
+        foreach ($slots as $slot) {
+            $id = $slot['member_id']; $family = $slot['type'];
+            if (!in_array($id,$owners,true) || !in_array($family,['A','AAAA'],true) || $slot['line'] !== 'default'
+                || isset($pairs[$id][$family]) || ($id === $pin['member_id'] && $family === 'A' && ($slot['marker'] ?? null) !== $pin['slot_marker'])) return [];
+            $pairs[$id][$family] = $slot['id'];
+        }
+        return $pairs;
     }
 
     public static function compare(array $scope, array $slot, array $members, array $addresses, array $tasks, array $records): array
@@ -69,7 +92,7 @@ final class MachineMemberAInspection
                 $member !== $anchor && (!$owner['verified'] || $owner['ip'] !== $ip || ($tasks[$member] ?? null) !== $owner['task']) => ['unconfirmed', 'ownership_unconfirmed'],
                 default => ['match', 'exact_match'],
             };
-            $rows[] = ['slot_id' => $member === $anchor ? $slot['id'] : null, 'member_id' => $member, 'type' => 'A', 'line' => 'default',
+            $rows[] = ['slot_id' => $scope['explicit'][$member]['A'] ?? ($member === $anchor ? $slot['id'] : null), 'member_id' => $member, 'type' => 'A', 'line' => 'default',
                 'state' => $state, 'reason' => $reason, 'panel_marker' => (bool)$remark, 'expected_ip' => $ip,
                 'observed_ips' => array_slice(array_values(array_unique(array_column(array_filter($claims, fn ($r) => $r['type'] === 'A'), 'content'))), 0, 8),
                 'record_count' => count($claims)];

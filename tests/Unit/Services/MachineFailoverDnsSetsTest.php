@@ -110,6 +110,20 @@ class MachineFailoverDnsSetsTest extends TestCase
         $this->assertFalse(config('machine_provision.allow_live')); $this->assertFalse(config('machine_failover.allow_rotation')); $this->assertFalse(config('machine_acceptance.allow_dns'));
     }
 
+    public function test_paired_slots_only_extend_the_read_view_for_the_exact_existing_a_owners(): void
+    {
+        $pin = ['member_id'=>1,'slot_marker'=>'anchor'];
+        $slots = [];
+        foreach ([2,1] as $id) foreach (['AAAA','A'] as $type) $slots[] = ['id'=>count($slots)+1,'member_id'=>$id,
+            'type'=>$type,'line'=>'default','marker'=>$id===1 && $type==='A' ? 'anchor' : 'peer'];
+        $read = fn ($v) => \App\Services\ServerMachine\Cloud\MachineMemberAInspection::pairedSlots($pin,[2],$v);
+        self::assertSame([2=>['AAAA'=>1,'A'=>2],1=>['AAAA'=>3,'A'=>4]],$read($slots));
+        foreach ([['member_id'=>3],['line'=>'telecom'],['type'=>'AAAA'],['marker'=>'foreign']] as $change) {
+            $bad=$slots; $bad[3]=array_replace($bad[3],$change); self::assertSame([],$read($bad));
+        }
+        self::assertSame([],$read(array_slice($slots,1)));
+    }
+
     public function test_optional_ipv6_publications_preview_and_withdraw_only_verified_ids(): void
     {
         (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
@@ -322,10 +336,10 @@ class MachineFailoverDnsSetsTest extends TestCase
         $this->code('config_changed', fn () => $this->inspect($view)); Http::assertSentCount(1); Bus::assertNothingDispatched();
     }
 
-    public static function sharedInspectionModes(): array { return [[false],[true]]; }
+    public static function sharedInspectionModes(): array { return [[false,false],[true,false],[true,true]]; }
 
     #[DataProvider('sharedInspectionModes')]
-    public function test_shared_machine_inspection_includes_scoped_publications_without_creating_slots(bool $checkIpv6): void
+    public function test_shared_machine_inspection_includes_scoped_publications_without_creating_slots(bool $checkIpv6,bool $paired): void
     {
         foreach (['2026_12_03_230000_scope_failover_members_to_independent_policies', '2026_12_01_000000_create_machine_failover_managed_records',
             '2026_12_04_120000_create_failover_member_a_publications'] as $name) (require base_path("database/migrations/$name.php"))->up();
@@ -381,6 +395,14 @@ class MachineFailoverDnsSetsTest extends TestCase
                 '2026_11_18_010000_add_machine_failover_handover_receipts','2026_12_04_180000_add_failover_member_ipv6'] as $name)
                 (require base_path("database/migrations/$name.php"))->up();
             $sync = app(\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::class);
+            if ($paired) {
+                DnsSet::whereKey($set['id'])->update(['ttl'=>1,'revision'=>$set['revision']+1]);
+                foreach ([[$a,'AAAA'],[$b,'A'],[$b,'AAAA']] as [$m,$type])
+                    Slot::create(['set_id'=>$set['id'],'member_id'=>$m->id,'type'=>$type,'line'=>'default','marker'=>'keli-set-'.bin2hex(random_bytes(24))]);
+                $view=$this->dns->overview($a->service_id,$view['service_revision'],$this->admin->id);
+                $set=$view['sets'][0]; self::assertFalse($set['ipv6_sync']['enabled']);
+                self::assertSame(['exact_match','exact_match'],array_column($this->inspect($view)['rows'],'reason'));
+            }
             $change = fn ($on,$gen,$proof=null) => $sync->configure($this->admin->id,$a->service_id,$view['service_revision'],$set['id'],$set['revision'],$gen,$on,$proof);
             $provider->method('publishMemberIpv6')->willReturnCallback(function ($cred,$wire,$action,$publisher) use (&$rows) {
                 $publisher->consume($cred,$wire,$action);
@@ -404,6 +426,7 @@ class MachineFailoverDnsSetsTest extends TestCase
             $change(false,1,$change(false,1)['proof']);
             $tick(1); self::assertCount(3,$rows);
             $tick(2); self::assertSame(['8.8.4.4','9.9.9.9'],array_column($rows,'content'));
+            if ($paired) { self::assertSame([600,600],array_column($rows,'ttl')); return; }
             $rows[] = ['id'=>'599','type'=>'AAAA','content'=>'2606:4700::1115','marker'=>'manual']+$rows[0];
             $anchor = \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::anchorRows($a->service_id,$pin,$rows);
             self::assertSame([$pin['id']],array_column($anchor,'id'));

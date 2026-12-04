@@ -46,7 +46,10 @@ final class MachineMemberIpv6Sync
         if (!Schema::hasTable(self::SETTINGS)) return null;
         $s = self::settings($set->id)->first();
         $slots = Slot::query()->where('set_id',$set->id)->get();
-        if ((!$s || !$s->enabled && !self::records($set->id)->exists()) && ($slots->isEmpty() || !$slots->every(fn ($r) => $r->type === 'A' && $r->line === 'default'))) return null;
+        if ((!$s || !$s->enabled && !self::records($set->id)->exists()) && ($slots->isEmpty() || !$slots->every(fn ($r) => $r->type === 'A' && $r->line === 'default'))) {
+            try { if (empty(MachineMemberAInspection::scope($set)['explicit'])) return null; }
+            catch (CloudException) { return null; }
+        }
         return ['enabled'=>(bool)($s->enabled ?? false),'generation'=>(int)($s->generation ?? 0),
             'withdrawing'=>$s && !$s->enabled && self::records($set->id)->whereIn('state',['withdraw','deleting'])->exists(),
             'unresolved'=>$s && !$s->enabled && self::records($set->id)->where('state','review')->exists(),

@@ -428,6 +428,9 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame([], $reader::forObservation($policy->id, $read));
             self::assertSame([$next=>$packet], $reader::forObservation($accepted->policy_id, $read));
             self::assertSame($old[$origin],$private[$origin]);
+            self::assertSame([$next=>$packet], $reader::forDnsObservation($accepted->policy_id, $read));
+            self::assertSame([], $reader::forDnsObservation($policy->id, $read));
+            self::assertNull($reader::reading());
             $bad = $packet; $bad['runtime']['binary_sha256'] = str_repeat('0',64); $publish($bad);
             self::assertSame([$next=>$packet], $reader::forObservation($accepted->policy_id, $read));
             $conflict::observe($redis,$this->machine->id,180,[$origin,$next,str_repeat('f',32)]);

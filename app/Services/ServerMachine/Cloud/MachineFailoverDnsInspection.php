@@ -72,8 +72,11 @@ final class MachineFailoverDnsInspection
         $ids = $slots->pluck('member_id')->unique()->all();
         $publications = MachineMemberAInspection::scope($set);
         if ($publications !== null) {
-            if ($slots->count() !== 1) throw new CloudException('member_dns_scope_changed');
-            $ids = array_merge($ids, array_keys($publications['peers']));
+            if ($slots->count() !== 1 && empty($publications['explicit'])) throw new CloudException('member_dns_scope_changed');
+            $anchor = $slots->first(fn ($s) => $s->member_id === $publications['pin']['member_id'] && $s->type === 'A' && $s->line === 'default');
+            if (!$anchor) throw new CloudException('member_dns_scope_changed');
+            $slots = $slots->reject(fn ($s) => $s->id === $anchor->id)->prepend($anchor)->values();
+            $ids = array_values(array_unique(array_merge($ids, array_keys($publications['peers']))));
         }
         $members = MachineFailoverMember::query()->where('service_id', $service)->whereIn('id', $ids)->orderBy('id')->get();
         if ($members->count() !== count($ids) || $members->count() > 10) throw new CloudException('invalid_dns_members');
@@ -107,6 +110,13 @@ final class MachineFailoverDnsInspection
     }
 
     public function ownedAddresses(MachineFailoverPolicy $policy): array
+    {
+        if (app()->runningInConsole() && MachineFailoverAcceptedReports::reading() === null)
+            return MachineFailoverAcceptedReports::forDnsObservation($policy->id, fn () => $this->readOwnedAddresses($policy));
+        return $this->readOwnedAddresses($policy);
+    }
+
+    private function readOwnedAddresses(MachineFailoverPolicy $policy): array
     {
         if (!Schema::hasTable('v2_machine_owned_instance')) return [null, [], null];
         $instances = MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->limit(2)->get();

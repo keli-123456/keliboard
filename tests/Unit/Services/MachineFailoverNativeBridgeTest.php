@@ -247,6 +247,10 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $payload = Attempt::query()->firstOrFail()->payload;
         $this->assertArrayHasKey('readiness_receipt', $payload); $this->assertArrayHasKey('dns_receipt', $payload);
         $this->assertArrayNotHasKey('forwarding_receipt', $payload);
+        $member = \App\Models\MachineFailoverMember::findOrFail(Member::firstOrFail()->member_id);
+        $admission = app(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class);
+        $task = $this->task(); $instance->refresh();
+        $this->assertNull($admission->acceptedReportSince($member,$instance,$task));
     }
 
     public static function unboundDnsCases(): array { return [[false], [true]]; }
@@ -573,6 +577,13 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $this->assertSame($revision, $instance->fresh()->revision); $this->assertSame($writes, $this->dnsWrites);
         $this->assertSame($proofs, \App\Models\MachineNativeAddressProof::query()->orderBy('family')->get()->toArray());
         $this->assertTrue(app(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class)->completionCurrent(Attempt::query()->firstOrFail(), $this->task()));
+        $attempt = Attempt::firstOrFail(); $payload=$attempt->payload;
+        $member = \App\Models\MachineFailoverMember::findOrFail(Member::firstOrFail()->member_id);
+        $admission = app(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class);
+        $this->assertIsInt($payload['native_completion']['completed_at']);
+        $this->assertSame($payload['native_completion']['completed_at'],$admission->acceptedReportSince($member,$instance->fresh(),$this->task()));
+        $payload['native_completion']['completed_at']--; $attempt->update(['payload'=>$payload]);
+        $this->assertNull($admission->acceptedReportSince($member,$instance->fresh(),$this->task()));
     }
 
     public static function readinessPublicationConflicts(): array

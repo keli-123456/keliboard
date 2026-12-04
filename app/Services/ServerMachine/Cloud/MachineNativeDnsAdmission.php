@@ -322,6 +322,29 @@ class MachineNativeDnsAdmission
         });
         $task = Task::query()->findOrFail($attempt->task_id); if ($task->replacement_id) app(MachineReplacementService::class)->sync($task);
     }
+    /** Authenticate a completed promotion, without issuing a new permit or relying on today's DNS settings. */
+    public function acceptedReportSince(\App\Models\MachineFailoverMember $m, Instance $i, Task $task): ?int
+    {
+        if (!$m->enabled || $i->status !== 'active' || $i->policy_id !== $m->policy_id || $i->active_policy_id !== $m->policy_id
+            || $i->policy_revision !== $m->policy_revision || $task->id !== $i->task_id || $task->machine_id !== $m->machine_id
+            || $task->status !== 'accepted' || ($task->evidence['acceptance_instance_id'] ?? null) !== $i->id
+            || ($task->evidence['readiness_verified'] ?? false) !== true || ($task->evidence['ipv4_probe'] ?? null) !== 'reachable') return null;
+        $attempts = Attempt::where('task_id',$task->id)->limit(2)->get();
+        if ($attempts->count() !== 1 || ($a = $attempts->first())->status !== 'completed') return null;
+        $em = Member::find($a->execution_member_id);
+        $er = $em ? Execution::find($em->execution_id) : null;
+        $r = $a->payload['native_completion'] ?? [];
+        $seal = $r['seal'] ?? null;
+        if (!$em || $em->member_id !== $m->id || $em->phase !== 'completed' || !$er || $er->status !== 'completed'
+            || $er->service_id !== $m->service_id || ($r['execution_id'] ?? null) !== $er->id || ($r['attempt_id'] ?? null) !== $a->id
+            || !is_int($r['completed_at'] ?? null) || $r['completed_at'] <= 0 || !is_string($seal)
+            || ($task->evidence['native_dns_completion'] ?? null) !== $seal || !hash_equals($this->seal(array_diff_key($r,['seal'=>true])),$seal)) return null;
+        $policy = Policy::find($m->policy_id);
+        try {
+            return $policy && MachineIntentJson::same($this->sourcePin($policy,$i),$r['published_pin'] ?? []) ? $r['completed_at'] : null;
+        } catch (CloudException) { return null; }
+    }
+
     public function completionCurrent(Attempt $attempt, Task $task): bool
     {
         try {

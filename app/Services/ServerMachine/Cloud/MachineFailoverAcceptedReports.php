@@ -16,6 +16,15 @@ use Illuminate\Support\Facades\Schema;
 final class MachineFailoverAcceptedReports
 {
     private static ?int $reading = null;
+    private static bool $dnsRead = false;
+
+    public static function forDnsObservation(int $policy, callable $read): mixed
+    {
+        return self::forObservation($policy, static function () use ($read) {
+            self::$dnsRead = true;
+            try { return $read(); } finally { self::$dnsRead = false; }
+        });
+    }
 
     public static function forObservation(int $policy, callable $read): mixed
     {
@@ -93,14 +102,19 @@ final class MachineFailoverAcceptedReports
         $i = $publisher !== null ? $owned->firstWhere('installation_id', $publisher) : $owned->firstWhere('policy_id', self::$reading);
         if (!$i instanceof MachineOwnedInstance || !in_array($i->installation_id,$ids,true)) return [];
         $member = $members->firstWhere('policy_id', $i->policy_id);
-        if (!$member || !$member->enabled || !$member->auto_joined_at || $member->policy_revision !== $i->policy_revision) return [];
+        if (!$member || !$member->enabled || $member->policy_revision !== $i->policy_revision) return [];
         $task = MachineProvisionTask::query()->useWritePdo()->find($i->task_id);
         $pin = $task?->payload['pending_source'] ?? [];
-        if (!$task || $task->status !== 'accepted' || ($pin['service'] ?? null) !== $service || !is_string($pin['id'] ?? null)
-            || $task->slot !== MachineFailoverPendingSource::slot($pin) || ($task->evidence['first_resource_id'] ?? null) !== $i->resource_id
-            || ($task->evidence['ipv4_probe'] ?? null) !== 'reachable') return [];
+        if (!$task || $task->status !== 'accepted' || ($task->evidence['ipv4_probe'] ?? null) !== 'reachable') return [];
+        $since = $member->auto_joined_at;
+        if (!$since) {
+            if ($publisher === null && !self::$dnsRead) return [];
+            $since = app(MachineNativeDnsAdmission::class)->acceptedReportSince($member,$i,$task);
+            if (!$since) return [];
+        } elseif (($pin['service'] ?? null) !== $service || !is_string($pin['id'] ?? null)
+            || $task->slot !== MachineFailoverPendingSource::slot($pin) || ($task->evidence['first_resource_id'] ?? null) !== $i->resource_id) return [];
         $id = $i->installation_id; $row = $read()[$id] ?? [];
-        if (($row['installation_id'] ?? null) !== $id || !is_int($row['at'] ?? null) || $row['at'] < $member->auto_joined_at
+        if (($row['installation_id'] ?? null) !== $id || !is_int($row['at'] ?? null) || $row['at'] < $since
             || $row['at'] > time() + 3 || ($row['runtime']['version'] ?? null) !== $i->version
             || !$i->binary_sha256 || !$i->version || ($row['runtime']['binary_sha256'] ?? null) !== $i->binary_sha256
             || !in_array($i->ip, array_column(array_filter($row['ips'] ?? [], fn ($ip) => ($ip['observed'] ?? null) === false), 'ip'), true)) return [];
