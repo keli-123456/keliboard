@@ -49,10 +49,10 @@ class MachineFailoverMemberDnsTest extends TestCase
         $this->publisher = new Publisher($client);
     }
 
-    private function publish(int $member, string $address, ?string $requiredRecordId = null): void
+    private function publish(int $member, string $address, ?string $requiredRecordId = null, bool $inherited=false): void
     {
         (new \ReflectionMethod(Publisher::class,'publish'))->invoke($this->publisher,9,$member,'task-'.$address,$address,
-            MachineFailoverHandoverEvidence::hash(Publisher::scope($this->pin)),$this->credential,$this->set,$this->pin,'1.1.1.1',$requiredRecordId);
+            MachineFailoverHandoverEvidence::hash(Publisher::scope($this->pin)),$this->credential,$this->set,$this->pin,'1.1.1.1',$requiredRecordId,$inherited);
     }
 
     private function denied(string $code, callable $work): void
@@ -105,6 +105,21 @@ class MachineFailoverMemberDnsTest extends TestCase
         $this->denied('member_dns_unconfirmed',fn () => $this->publish(21,'8.8.8.8'));
         self::assertCount(1,$this->actions);
         self::assertNull(DB::table(Publisher::TABLE)->first()->record_id);
+    }
+
+    public function test_lost_inherited_add_never_adopts_an_address_or_overwrites_a_manual_record(): void
+    {
+        (require base_path('database/migrations/2026_12_04_233000_track_inherited_member_a.php'))->up();
+        $this->rows[150] = ['id'=>'150','content'=>'9.9.9.9','marker'=>'manual'] + $this->rows[100];
+        $original = $this->rows;
+        $this->lose = true;
+        $add = fn () => $this->publish(21,'8.8.8.8',inherited:true);
+        $this->denied('dns_outcome_unknown',$add);
+        $this->denied('member_dns_unconfirmed',$add);
+        self::assertCount(1,$this->actions);
+        self::assertSame($original,array_intersect_key($this->rows,$original));
+        $intent=DB::table(Publisher::TABLE)->sole();
+        self::assertEquals(1,$intent->inherited); self::assertNull($intent->record_id);
     }
 
     public function test_real_client_emits_only_scoped_aliyun_a_mutations_and_verifies_both_values(): void

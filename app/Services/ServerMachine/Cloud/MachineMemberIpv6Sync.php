@@ -24,7 +24,7 @@ final class MachineMemberIpv6Sync
 
     private static function settings(int $id) { return DB::table(self::SETTINGS)->useWritePdo()->where('set_id',$id); }
     private static function records(int $id) { return DB::table(self::RECORDS)->useWritePdo()->where('set_id',$id); }
-    private static function scope(DnsSet $set): string
+    public static function scope(DnsSet $set): string
     {
         return MachineFailoverHandoverEvidence::hash($set->only(['id','service_id','revision','credential_id','credential_revision','provider','zone','hostname','ttl']));
     }
@@ -62,8 +62,11 @@ final class MachineMemberIpv6Sync
         $owned = [];
         foreach ($records as $record) {
             $id = $record->record_id;
+            $member = (int)$record->member_id;
+            $peer = $scope['peers'][$member] ?? [];
+            $derived = !isset($scope['explicit'][$member]) && !empty($peer['inherited']) && $peer['id'] && $peer['ip'];
             if ($record->state !== 'verified' || !$id || ($ids[$id] ?? 0) !== 1 || isset($owned[$id])
-                || !isset($scope['explicit'][(int)$record->member_id]['AAAA']) || !$this->exact($set,$record,$rows))
+                || (!isset($scope['explicit'][$member]['AAAA']) && !$derived) || !$this->exact($set,$record,$rows))
                 throw new CloudException('ipv6_ownership_unconfirmed');
             $owned[$id] = true;
         }

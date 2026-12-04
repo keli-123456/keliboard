@@ -23,7 +23,7 @@ final class MachineMemberAInspection
         $pin = app(MachineFailoverManagedDns::class)->find($set->service_id)?->payload['pin'] ?? [];
         if (($pin['set_id'] ?? null) !== $set->id) return null;
         $rows = DB::table(MachineFailoverMemberDns::TABLE)->where('service_id', $set->service_id)->orderBy('member_id')->limit(11)->get();
-        if ($rows->isEmpty() && !MachineMemberIpv6Sync::independentOfA($pin)) return null;
+        if ($rows->isEmpty() && !MachineMemberIpv6Sync::independentOfA($pin) && !MachineMemberIpv6Sync::ownsSavedScope($set)) return null;
         if ($rows->count() > 9 || $pin['credential_id'] !== $set->credential_id
             || $pin['credential_revision'] !== $set->credential_revision || $pin['hostname'] !== $set->hostname)
             throw new CloudException('member_dns_scope_changed');
@@ -32,18 +32,27 @@ final class MachineMemberAInspection
         foreach ($rows as $row) {
             if ($row->scope_hash !== $hash || (int)$row->member_id === $pin['member_id']) throw new CloudException('member_dns_scope_changed');
             $peers[(int)$row->member_id] = ['id' => $row->record_id, 'task' => $row->task_id, 'ip' => $row->published_ip,
-                'verified' => $row->verified_at > 0 && $row->published_ip !== null && $row->published_ip === $row->desired_ip];
+                'verified' => $row->verified_at > 0 && $row->published_ip !== null && $row->published_ip === $row->desired_ip]
+                + (!empty($row->inherited) ? ['inherited'=>true,'ttl'=>(int)$row->publication_ttl] : []);
         }
         $explicit = [];
         if ($pin['set_revision'] !== $set->revision || $pin['ttl'] !== $set->ttl) {
             // Read old A ownership against its recorded TTL. The newly saved TTL applies only to new AAAA.
             if ($set->revision <= $pin['set_revision']) throw new CloudException('member_dns_scope_changed');
             $fields = ['id','member_id','type','line','marker'];
-            $explicit = self::pairedSlots($pin, array_keys($peers), MachineFailoverDnsSlot::where('set_id',$set->id)
-                ->orderBy('id')->limit(21)->get($fields)->map(fn ($slot) => $slot->only($fields))->all());
+            $slots = MachineFailoverDnsSlot::where('set_id',$set->id)->orderBy('id')->limit(21)->get($fields)
+                ->map(fn ($slot) => $slot->only($fields))->all();
+            $explicit = self::pairedSlots($pin, array_keys(self::configuredPeers($peers,$slots)), $slots);
             if (!$explicit) throw new CloudException('member_dns_scope_changed');
         }
         return ['pin' => $pin, 'peers' => $peers] + ($explicit ? ['explicit'=>$explicit] : []);
+    }
+
+    // Implicit publications extend inventory, not the administrator's saved execution layout.
+    public static function configuredPeers(array $peers, array $slots): array
+    {
+        $configured = array_flip(array_column($slots,'member_id'));
+        return array_filter($peers, fn ($peer,$id) => empty($peer['inherited']) || isset($configured[$id]), ARRAY_FILTER_USE_BOTH);
     }
 
     public static function pairedSlots(array $pin, array $peers, array $slots): array
@@ -85,7 +94,7 @@ final class MachineMemberAInspection
                 $r['hostname'] !== $pin['hostname'] || $r['type'] !== 'A' || $r['line'] !== 'default' => ['conflict', 'routing_changed'],
                 !$remark => ['conflict', 'foreign_record'],
                 $r['locked'] || $r['proxied'] => ['conflict', 'record_protected'],
-                $r['ttl'] !== $pin['ttl'] => ['conflict', 'ttl_mismatch'],
+                $r['ttl'] !== ($owner['ttl'] ?? $pin['ttl']) => ['conflict', 'ttl_mismatch'],
                 ($ips[$r['content']] ?? 0) > 1 || ($expected[$ip] ?? 0) > 1 => ['conflict', 'shared_address'],
                 $ip === null => ['unconfirmed', 'address_unconfirmed'],
                 $r['content'] !== $ip => ['conflict', 'address_mismatch'],

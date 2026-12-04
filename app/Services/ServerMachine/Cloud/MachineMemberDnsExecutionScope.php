@@ -21,14 +21,15 @@ final class MachineMemberDnsExecutionScope
         if (empty($scope['explicit']) || !MachineMemberIpv6Sync::ownsSavedScope($set)) return $snapshot;
         $pin = $scope['pin'];
         $anchor = $snapshot['members'][0];
+        $peers = MachineMemberAInspection::configuredPeers($scope['peers'],$wire['slots']);
         if (!is_string($pin['id']) || $pin['id'] === '' || $anchor['id'] !== $pin['member_id']
-            || MachineMemberAInspection::pairedSlots($pin,array_keys($scope['peers']),$wire['slots']) !== $scope['explicit'])
+            || MachineMemberAInspection::pairedSlots($pin,array_keys($peers),$wire['slots']) !== $scope['explicit'])
             throw new CloudException('member_dns_scope_changed');
         $owners = [$anchor['id'] => $pin['id']];
         $members = MachineFailoverMember::query()->useWritePdo()->where('service_id',$set->service_id)
-            ->where('enabled',true)->whereNotNull('auto_joined_at')->whereIn('id',array_keys($scope['peers']))->get()->keyBy('id');
+            ->where('enabled',true)->whereNotNull('auto_joined_at')->whereIn('id',array_keys($peers))->get()->keyBy('id');
         $policies = [];
-        foreach ($scope['peers'] as $member => $peer) {
+        foreach ($peers as $member => $peer) {
             if (!$members->has($member) || !is_string($peer['id']) || $peer['id'] === ''
                 || in_array($peer['id'],$owners,true)) throw new CloudException('member_dns_scope_changed');
             $owners[$member] = $peer['id'];

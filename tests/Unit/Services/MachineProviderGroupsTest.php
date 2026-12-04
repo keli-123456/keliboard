@@ -228,10 +228,12 @@ class MachineProviderGroupsTest extends TestCase
     }
 
     public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set'],
-        'rotate inherited member with explicit dual-stack slots'=>['member_a_set',true]]; }
+        'rotate inherited member with explicit dual-stack slots'=>['member_a_set',true],
+        'first publication into existing dual-stack layout'=>['member_a_set',false,true],
+        'first publication with only the enrolled anchor'=>['member_a_set',false,true,true]]; }
 
     #[DataProvider('firstScans')]
-    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false): void
+    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false): void
     {
         if ($scenario === 'member_a_set')
             (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
@@ -256,7 +258,7 @@ class MachineProviderGroupsTest extends TestCase
             'credential_revision' => 1, 'provider' => 'aliyun', 'zone' => 'example.test', 'zone_name' => 'example.test',
             'hostname' => 'original.example.test', 'scope' => str_repeat('f',64), 'ttl' => 600, 'updated_by' => $this->admin->id]);
         DB::table('v2_machine_failover_dns_slot')->insert($time + ['set_id' => $set,'member_id' => $a['members'][0]['id'],
-            'type' => 'A', 'line' => 'default', 'marker' => 'original-record']);
+            'type' => 'A', 'line' => 'default', 'marker' => 'keli-set-'.str_repeat('c',48)]);
         $original = $resource->fresh()->getRawOriginal(); $scope = $registry->snapshot($sid, $a['revision']);
         self::assertCount(1, $scope['dns_sets'][0]['slots']);
         $this->fault = 'first_instance_catalog';
@@ -457,7 +459,13 @@ class MachineProviderGroupsTest extends TestCase
             $join('789'); self::assertSame($joined,$accepted->fresh()->getRawOriginal());
             self::assertSame($scope,$registry->snapshot($sid,$a['revision']));
             $checked = []; $tick(); self::assertEqualsCanonicalizing([$policy->id,$accepted->policy_id],$checked);
-            if ($scenario === 'member_a_set') $this->enableMemberASet($sid,$scope,$owned,$release);
+            if ($scenario === 'member_a_set') $this->enableMemberASet($sid,$scope,$owned,$release,$firstInLayout);
+            if ($firstInLayout) {
+                $this->exerciseFirstPublication($sid,$scope,$accepted,$task->fresh(),$owned,$tick,$report,$onlyAnchor);
+                self::assertSame($oldOwned,$owned->fresh()->getRawOriginal());
+                self::assertSame(1,$seen);
+                return;
+            }
             $afterPublish = function () use ($sid,$scope,$accepted,$auto,$registry) {
                 $set = $scope['dns_sets'][0]; $anchor = $set['slots'][0]['member_id'];
                 self::assertSame('501', DB::table(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::TABLE)->sole()->record_id);
@@ -497,7 +505,7 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame(0, DB::table('v2_machine_owned_dns')->count()); Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
     }
 
-    private function enableMemberASet($sid,$scope,$anchor,$release): void
+    private function enableMemberASet($sid,$scope,$anchor,$release,bool $customInventory=false): void
     {
         foreach (['2026_12_01_000000_create_machine_failover_managed_records','2026_12_04_120000_create_failover_member_a_publications',
             '2026_11_07_180000_create_machine_failover_native_journal'] as $name)
@@ -517,6 +525,7 @@ class MachineProviderGroupsTest extends TestCase
             ->setConstructorArgs([app(\App\Services\ServerMachine\Cloud\MachineFailoverExecutionGate::class)])->onlyMethods(['pinSources'])->getMock();
         $admission->method('pinSources')->willReturn([$pin['member_id']=>['instance'=>['id'=>$anchor->id],'addresses'=>['A'=>$anchor->ip]]]);
         app()->instance(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class,$admission);
+        if ($customInventory) return;
         $rows = [['id'=>'500','hostname'=>$set['hostname'],'type'=>'A','line'=>'default','ttl'=>600,'marker'=>'original',
             'content'=>$anchor->ip,'proxied'=>false,'locked'=>false]];
         $client = $this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
@@ -529,6 +538,100 @@ class MachineProviderGroupsTest extends TestCase
             return '501';
         });
         app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$client);
+    }
+
+    private function exerciseFirstPublication($sid,$scope,$child,$task,$anchor,callable $scan,array $report,bool $onlyAnchor): void
+    {
+        foreach (['2026_11_09_200000_create_machine_dns_set_runtime','2026_11_18_000000_create_machine_failover_handover_grants','2026_11_18_010000_add_machine_failover_handover_receipts',
+            '2026_12_04_233000_track_inherited_member_a'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $publisher = \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::class;
+        $ipv6 = \App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::class;
+        $set = \App\Models\MachineFailoverDnsSet::query()->sole();
+        $binding = \App\Models\MachineFailoverManagedRecord::query()->sole();
+        $pin = $binding->payload['pin'];
+        $ledger = DB::table($publisher::TABLE);
+        $slots=[[$pin['member_id'],'AAAA']];
+        if (!$onlyAnchor) {
+            $p = Policy::findOrFail($child->policy_id)->replicate(); $p->slot='existing-peer'; $p->save();
+            $peer = $child->fresh()->replicate(); $peer->policy_id=$p->id; $peer->save();
+            $ledger->insert(['member_id'=>$peer->id,'service_id'=>$sid,'record_id'=>'501','task_id'=>'previous-task','verified_at'=>time(),
+                'scope_hash'=>\App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence::hash($publisher::scope($pin)),
+                'published_ip'=>'9.9.9.9','desired_ip'=>'9.9.9.9']);
+            array_push($slots,[$peer->id,'A'],[$peer->id,'AAAA']);
+        } else {
+            $pin['ttl']=1; $binding->update(['payload'=>['pin'=>$pin]+$binding->payload]);
+            config(['machine_failover.member_a_sets'=>[$sid=>$publisher::scope($pin)]]);
+        }
+        foreach ($slots as [$owner,$type])
+            \App\Models\MachineFailoverDnsSlot::create(['set_id'=>$set->id,'member_id'=>$owner,'line'=>'default','type'=>$type,'marker'=>'keli-set-'.bin2hex(random_bytes(24))]);
+        $set->update(['ttl'=>1,'revision'=>$set->revision+1]);
+        $settings = DB::table($ipv6::SETTINGS)->where('set_id',$set->id);
+        $settings->insert(['set_id'=>$set->id,'scope_hash'=>$ipv6::scope($set),'enabled'=>false,'generation'=>1,'admin_id'=>$this->admin->id]);
+        $context = $registry->fingerprint($registry->latestSnapshot($sid));
+        $binding->update(['context_hash'=>$context]);
+        $auto=DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid);
+        $auto->update(['context_hash'=>$context,'binding_id'=>$binding->id]);
+        $base=['hostname'=>$set->hostname,'line'=>'default','type'=>'A','ttl'=>$pin['ttl'],'locked'=>false,'proxied'=>false,'marker'=>''];
+        $rows=[
+            ['id'=>'500','content'=>$anchor->ip,'marker'=>'original']+$base, ['id'=>'501','content'=>'9.9.9.9']+$base,
+            ['id'=>'502','content'=>'1.1.1.1','marker'=>'manual','ttl'=>900]+$base,
+            ['id'=>'503','type'=>'AAAA','content'=>'2606:4700::1112','marker'=>'manual']+$base,
+        ];
+        $original=$rows; $writes=[];
+        $provider=$this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
+        $provider->method('inspectRecordSet')->willReturnCallback(function () use (&$rows) { return $rows; });
+        $create=function ($c,$wire,$action,$writer) use (&$rows,&$writes) {
+            $writer->consume($c,$wire,$action);
+            self::assertSame(['create',null,1],[$action['kind'],$action['before'],$action['after']['ttl']]);
+            $request=app(\App\Services\ServerMachine\Dns\MachineDnsRecordSetProvider::class)->mutation($wire,$action);
+            self::assertSame('AddDomainRecord',$request['action']);
+            self::assertSame(['DomainName'=>$wire['zone'],'RR'=>substr($wire['hostname'],0,-strlen('.'.$wire['zone'])),
+                'Type'=>$action['after']['type'],'Value'=>$action['after']['content'],'TTL'=>1,'Line'=>'default'],$request['parameters']);
+            $id=(string)(510+count($writes)); $writes[]=$action['after']['type'];
+            $rows[]=['id'=>$id,'marker'=>'']+$action['after']; return $id;
+        };
+        $provider->method('publishMemberA')->willReturnCallback($create);
+        $provider->method('publishMemberIpv6')->willReturnCallback($create);
+        app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$provider);
+        $e=$task->evidence;
+        $task->update(['evidence'=>['first_report_times'=>array_slice($e['first_report_times'],0,2)]+$e]);
+        $scan(); self::assertSame([],$writes);
+        $task->update(['evidence'=>$e]);
+        $rows[]=['id'=>'504','content'=>$report['report_streak']['ipv4'],'marker'=>'manual']+$base;
+        $scan(); self::assertSame([],$writes); self::assertFalse((clone $ledger)->where('member_id',$child->id)->exists());
+        array_pop($rows);
+        $scan(); $scan();
+        self::assertSame(['A'],$writes,(string)$auto->value('blocker'));
+        self::assertSame($context,$registry->fingerprint($registry->latestSnapshot($sid)));
+        self::assertSame(1,(int)(clone $ledger)->where('member_id',$child->id)->value('inherited'));
+        $check=function () use ($settings,$ipv6,$set,$child) {
+            $settings->update(['cursor'=>$child->id-1]);
+            app($ipv6)->check($set->id,(int)(clone $settings)->value('generation'));
+        };
+        $check(); self::assertSame(['A'],$writes);
+        $settings->update(['enabled'=>true,'generation'=>2]); $check();
+        self::assertSame(['A'],$writes); // No assigned IPv6.
+        $v6='2606:4700::1113'; $ips=[$report['report_streak']['ipv4'],$v6];
+        $task->update(['public_ips'=>$ips]);
+        Resource::whereKey($task->evidence['first_resource_id'])->update(['public_ips'=>json_encode($ips)]);
+        $check(); self::assertSame(['A'],$writes); // Cloud address alone is not Agent evidence.
+        $report['ips'][]=['ip'=>$v6,'observed'=>false];
+        $inventory=$this->createMock(MachineAddressInventory::class);
+        $inventory->method('snapshots')->willReturn([$this->machine->id=>[$task->installation_id=>$report]]);
+        app()->instance(MachineAddressInventory::class,$inventory);
+        $settings->update(['enabled'=>false,'generation'=>3]); $check(); self::assertSame(['A'],$writes);
+        $settings->update(['enabled'=>true,'generation'=>4]);
+        $check(); $check();
+        (clone $ledger)->where('member_id',$child->id)->update(['verified_at'=>1]); $scan();
+        self::assertGreaterThan(1,(int)(clone $ledger)->where('member_id',$child->id)->value('verified_at'));
+        self::assertSame(['A','AAAA'],$writes,json_encode((clone $settings)->first()));
+        self::assertSame($original,array_slice($rows,0,4)); self::assertSame($ips,array_column(array_slice($rows,4),'content'));
+        $inspection=app(\App\Services\ServerMachine\Cloud\MachineFailoverDnsInspection::class)->inspect($sid,$scope['service']['revision'],$set->id,$set->revision,$this->admin->id);
+        self::assertCount($onlyAnchor ? 3 : 5,$inspection['rows']); self::assertCount(1,$inspection['ipv6_rows']);
+        self::assertSame(['A'=>'match','AAAA'=>'match'],collect([...$inspection['rows'],...$inspection['ipv6_rows']])
+            ->where('member_id',$child->id)->pluck('state','type')->all());
     }
 
     private function exerciseNoDnsRotation($service,$member,$seed,$sibling,array $report,callable $scan,?callable $afterPublish=null): void

@@ -64,6 +64,7 @@ final class MachineFailoverDnsInspection
             $member = $slot['member_id'];
             if (isset($ledger[$member])) {
                 $report['rows'][] = ['slot_id' => $slot['id']] + $ledger[$member];
+                unset($ledger[$member]);
                 continue;
             }
             $ip = $addresses[$member]['AAAA'] ?? null;
@@ -79,6 +80,7 @@ final class MachineFailoverDnsInspection
                 'state' => 'unconfirmed', 'reason' => $reason, 'panel_marker' => false, 'expected_ip' => $ip,
                 'observed_ips' => $matches ? [$ip] : [], 'record_count' => count($matches)];
         }
+        if ($ledger) $report['ipv6_rows'] = array_values($ledger);
     }
 
     private function scope(int $service, int $revision, int $setId, int $setRevision, int $admin): array

@@ -69,8 +69,15 @@ final class MachineFailoverMemberDns
                 $child = Member::query()->useWritePdo()->where('service_id',$child->service_id)->where('enabled',true)
                     ->whereNotNull('auto_joined_at')->find($child->id);
                 if (!$child) throw new CloudException('member_dns_scope_changed');
-                if (isset($snapshot['member_dns_scope']) && !isset($snapshot['member_dns_scope']['owners'][$child->id]))
-                    throw new CloudException('member_dns_scope_changed');
+                $layout = $snapshot['member_dns_scope'] ?? null;
+                $inherited = false;
+                if (!isset($layout['owners'][$child->id])) {
+                    if (Schema::hasColumns(self::TABLE,['inherited','publication_ttl'])) {
+                        $mode = DB::table(self::TABLE)->useWritePdo()->where('member_id',$child->id)->value('inherited');
+                        $inherited = $mode === null || (bool)$mode;
+                    } elseif ($layout !== null) throw new CloudException('migration_required');
+                    if ($layout !== null && !$inherited) throw new CloudException('member_dns_scope_changed');
+                }
                 $policy = Policy::query()->findOrFail($child->policy_id);
                 $instance = Instance::query()->where('active_policy_id',$policy->id)->where('status','active')->first();
                 if (!$instance || $child->id === $pin['member_id'] || $policy->machine_id !== $child->machine_id
@@ -91,7 +98,7 @@ final class MachineFailoverMemberDns
                     || \App\Services\ServerMachine\MachineEntryProbe::publicIp($ip) !== $ip) throw new CloudException('member_dns_acceptance_unverified');
                 $credential = MachineDnsCredential::query()->findOrFail($set['credential_id']);
                 $this->publish($child->service_id,$child->id,$task->id,$ip,$hash,$credential,$set,$pin,$anchor['addresses']['A'],
-                    $snapshot['member_dns_scope']['owners'][$child->id] ?? null);
+                    $layout['owners'][$child->id] ?? null,$inherited,$layout['saved_set']['ttl'] ?? $set['ttl']);
             })));
     }
 
@@ -128,7 +135,7 @@ final class MachineFailoverMemberDns
         foreach ($rows as $i => $row) {
             if ($row['id'] !== $peer->record_id) continue;
             if ($row['id'] === $pin['id'] || $row['hostname'] !== $pin['hostname'] || $row['type'] !== 'A' || $row['line'] !== 'default'
-                || $row['ttl'] !== $pin['ttl'] || $row['marker'] !== '' || $row['locked'] || $row['proxied']
+                || $row['ttl'] !== (int)($peer->publication_ttl ?? $pin['ttl']) || $row['marker'] !== '' || $row['locked'] || $row['proxied']
                 || $row['content'] !== $peer->published_ip) throw new CloudException('dns_ownership_changed');
             unset($rows[$i]);
             return $rows;
@@ -137,7 +144,7 @@ final class MachineFailoverMemberDns
     }
 
     private function publish(int $service, int $member, string $task, string $ip, string $hash, MachineDnsCredential $credential,
-        array $set, array $pin, string $anchorIp, ?string $requiredRecordId = null): void
+        array $set, array $pin, string $anchorIp, ?string $requiredRecordId = null, bool $inherited = false, ?int $savedTtl = null): void
     {
         if (DB::transactionLevel() !== 0) throw new CloudException('member_dns_unconfirmed');
         $all = $this->provider->inspectRecordSet($credential,$set);
@@ -151,18 +158,30 @@ final class MachineFailoverMemberDns
             if ($peer->published_ip === $ip) throw new CloudException('dns_shared_address');
             $rows = self::removePeer($rows,$peer,$pin);
         }
-        if ($requiredRecordId !== null && ($self->record_id ?? null) !== $requiredRecordId) throw new CloudException('dns_ownership_changed');
+        if ($requiredRecordId !== null && ($self->record_id ?? null) !== $requiredRecordId
+            || $inherited && $self && empty($self->inherited)) throw new CloudException('dns_ownership_changed');
+        // A lost AddDomainRecord reply cannot establish ownership, even if the IP appears.
+        if ($self && !$self->record_id) throw new CloudException('member_dns_unconfirmed');
+        if (!$self && $peers->count() >= 9) throw new CloudException('invalid_dns_members');
         if ($anchorIp === $ip) throw new CloudException('dns_shared_address');
         $anchor = array_values(array_filter($rows,fn ($r) => $r['id'] === $pin['id']));
         if (count($anchor) !== 1 || $anchor[0]['content'] !== $anchorIp || $anchor[0]['type'] !== 'A' || $anchor[0]['line'] !== 'default'
             || $anchor[0]['hostname'] !== $set['hostname'] || $anchor[0]['ttl'] !== $set['ttl'] || $anchor[0]['locked'] || $anchor[0]['proxied']
             || !hash_equals($pin['remark_hash'],hash('sha256',$anchor[0]['marker']))) throw new CloudException('managed_dns_identity_changed');
         $rows = array_values(array_filter($rows,fn ($r) => $r['id'] !== $pin['id']));
+        if ($inherited) {
+            // Unrelated records are read back unchanged; never adopt a matching address without our own returned ID.
+            $reserved = [$ip,$anchorIp,...$peers->pluck('published_ip')->all(),...$peers->pluck('desired_ip')->all()];
+            foreach ($rows as $record) {
+                if ($record['id'] === ($self->record_id ?? null)) continue;
+                if ($record['type'] === 'CNAME' || ($record['type'] === 'A' && $record['line'] === 'default'
+                    && in_array($record['content'],$reserved,true))) throw new CloudException('dns_foreign_record');
+            }
+            $rows = array_values(array_filter($rows,fn ($r) => $r['id'] === ($self->record_id ?? null)));
+        }
         $table = DB::table(self::TABLE)->where('service_id',$service)->where('member_id',$member)->where('scope_hash',$hash);
         $before = null;
         if ($self) {
-            // A lost AddDomainRecord reply cannot establish ownership, even if the IP appears.
-            if (!$self->record_id) throw new CloudException('member_dns_unconfirmed');
             $before = $rows[0] ?? null;
             if (count($rows) !== 1 || $before['id'] !== $self->record_id) throw new CloudException('dns_ownership_changed');
             $observed = clone $self;
@@ -181,10 +200,13 @@ final class MachineFailoverMemberDns
         } elseif ($rows) throw new CloudException('dns_foreign_record');
 
         // Commit intent before the only outbound mutation. Even a process death must not replay it.
+        // The anchor and existing peers keep their enrolled TTL. Only a new inherited ID uses the saved TTL.
+        $set['ttl'] = (int)($self->publication_ttl ?? ($inherited ? ($savedTtl ?? $set['ttl']) : $set['ttl']));
         $claimed = $self
             ? (clone $table)->where('record_id',$self->record_id)->where('desired_ip',$self->desired_ip)
                 ->where('published_ip',$self->desired_ip)->where('task_id',$self->task_id)->update(['desired_ip'=>$ip,'task_id'=>$task])
-            : DB::table(self::TABLE)->insertOrIgnore(['service_id'=>$service,'member_id'=>$member,'scope_hash'=>$hash,'desired_ip'=>$ip,'task_id'=>$task]);
+            : DB::table(self::TABLE)->insertOrIgnore(['service_id'=>$service,'member_id'=>$member,'scope_hash'=>$hash,'desired_ip'=>$ip,'task_id'=>$task]
+                + ($inherited ? ['inherited'=>true,'publication_ttl'=>$set['ttl']] : []));
         if ($claimed !== 1) throw new CloudException('member_dns_unconfirmed');
         $after = ['hostname'=>$set['hostname'],'type'=>'A','line'=>'default','ttl'=>$set['ttl'],'content'=>$ip,
             // The wire codec requires a slot identifier; Aliyun Add/Update do not transmit a remark.
@@ -198,7 +220,7 @@ final class MachineFailoverMemberDns
         if (!$self && (clone $table)->whereNull('record_id')->update(['record_id'=>$id]) !== 1) throw new CloudException('member_dns_unconfirmed');
         // Read back the entire set: no missing, replaced, or newly introduced peer is a success.
         $verified = $this->provider->inspectRecordSet($credential,$set);
-        $verified = self::removePeer($verified,(object)['record_id'=>$id,'published_ip'=>$ip],$pin);
+        $verified = self::removePeer($verified,(object)['record_id'=>$id,'published_ip'=>$ip,'publication_ttl'=>$set['ttl']],$pin);
         $unchanged = array_filter($all,fn ($r) => $r['id'] !== $id);
         if (!MachineIntentJson::same(array_column($verified,null,'id'),array_column($unchanged,null,'id')))
             throw new CloudException('dns_ownership_changed');
