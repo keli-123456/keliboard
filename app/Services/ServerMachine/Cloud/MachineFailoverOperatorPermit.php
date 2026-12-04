@@ -88,6 +88,10 @@ final class MachineFailoverOperatorPermit
 
     public static function requireConsumer(): void
     {
+        if (config('database.redis.'.MachineFailoverWorkerHeartbeat::CONNECTION.'.username') === MachineFailoverWorkerHeartbeat::ROLE) {
+            MachineFailoverWorkerHeartbeat::requireReady();
+            return;
+        }
         try { $ready = Cache::get(MachineFailoverQueue::OPERATOR_HEARTBEAT); }
         catch (\Throwable) { throw new CloudException('runner_disabled'); }
         if (!is_string($ready) || !preg_match('/^[a-f0-9]{32}$/D', $ready)) throw new CloudException('runner_disabled');

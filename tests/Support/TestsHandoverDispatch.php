@@ -46,6 +46,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 
 trait TestsHandoverDispatch
 {
+    use TestsWorkerHeartbeat;
     private function handoverSchema(): void
     {
         (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
@@ -750,6 +751,7 @@ trait TestsHandoverDispatch
         $this->operatorConsumer(true);
         self::assertTrue($set(2, true)['enabled']);
         if ($paired) {
+            $this->workerHeartbeat(str_repeat('b',32),12000);
             $untouched = $this->addPublishedDualStackPeer($service,$source,$member,$collision ? '8.8.4.4' : '9.9.9.11');
             $snap = app(MachineFailoverServiceRegistry::class)->latestSnapshot($service['id']);
             self::assertArrayHasKey('member_dns_scope',$snap);
@@ -938,6 +940,7 @@ trait TestsHandoverDispatch
         (clone $slots)->where('id', $extra)->delete();
         $serviceRow->update(['revision' => $rev + 3, 'name' => 'renamed']);
         $refresh = $next(24);
+        $this->workerHeartbeat(str_repeat('b',32),12000);
         $refresh->handle($auto); $refresh->handle($auto); $job->handle($auto);
         $row = $prefs->first();
         self::assertNull($row->blocker);

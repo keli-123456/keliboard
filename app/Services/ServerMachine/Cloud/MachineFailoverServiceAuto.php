@@ -217,7 +217,7 @@ final class MachineFailoverServiceAuto
         }
         $this->registry->locked(fn () => DB::transaction(function () use ($id, $admin, $claim, $revision, $hash, $dns, $binding, $review, $observationIssue, $continuation) {
             MachineFailoverOperatorPermit::requireEnabled();
-            MachineFailoverOperatorPermit::requireConsumer();
+            MachineFailoverWorkerHeartbeat::requireReady();
             $this->registry->actor($admin);
             $svc = MachineFailoverService::query()->lockForUpdate()->findOrFail($id);
             $prefs = DB::table(self::TABLE)->where('service_id', $id);
