@@ -223,6 +223,8 @@ final class MachineFailoverManagedDns
         $this->oneA($snapshot, $member);
         $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member];
         $policy = Policy::query()->useWritePdo()->findOrFail($snapshot['members'][0]['policy_id'])->getAttributes();
+        // A nullable migration must not invalidate previously enrolled A records.
+        if ((bool)($policy['create_ipv6'] ?? true)) unset($policy['create_ipv6']);
         // Compare all other fields, including new ones, the physical source and the exact DNS slots.
         foreach (['revision', 'daily_limit', 'cooldown_seconds', 'updated_by', 'updated_at', 'catalog_checked_at'] as $field) unset($policy[$field]);
         unset($source['instance']['policy_revision'], $snapshot['service']['revision'], $snapshot['service']['attempt_limit'],

@@ -7,7 +7,7 @@ final class ProvisionPlan
 {
     public static function normalize(array $input): array
     {
-        $allowed = ['account_id', 'machine_id', 'slot', 'panel_origin', 'region', 'size', 'image', 'authorized_keys', 'monthly_limit_usd', 'source_ref', 'provider', 'credential_pool'];
+        $allowed = ['account_id', 'machine_id', 'slot', 'panel_origin', 'region', 'size', 'image', 'authorized_keys', 'monthly_limit_usd', 'source_ref', 'provider', 'credential_pool', 'create_ipv6'];
         if (array_diff(array_keys($input), $allowed)) throw new CloudException('invalid_plan');
         if (!is_string($input['panel_origin'] ?? null)) throw new CloudException('invalid_panel_origin');
         foreach (['account_id', 'machine_id'] as $key) {
@@ -43,6 +43,10 @@ final class ProvisionPlan
                 || !is_string($pool['fingerprint'] ?? null) || !preg_match('/^[a-f0-9]{64}$/D', $pool['fingerprint'])) throw new CloudException('invalid_plan');
             $scope = ['provider' => $provider, 'credential_pool' => $pool];
         } elseif (isset($input['provider'])) $scope = ['provider' => $provider];
+        if (array_key_exists('create_ipv6', $input)) {
+            if ($provider === 'linode' || !is_bool($input['create_ipv6'])) throw new CloudException('invalid_plan');
+            $scope['create_ipv6'] = $input['create_ipv6'];
+        }
         return $scope + ['account_id' => $input['account_id'], 'machine_id' => $input['machine_id'], 'slot' => $input['slot'],
             'panel_origin' => app(ProvisionBootstrap::class)->origin((string) ($input['panel_origin'] ?? '')),
             'region' => $input['region'], 'size' => $input['size'], 'image' => $input['image'],

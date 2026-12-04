@@ -45,6 +45,7 @@ final class MachineFailoverDnsInspection
         $report = $context['publications'] !== null
             ? MachineMemberAInspection::compare($context['publications'], $context['slots'][0], $context['members'], $addresses, $tasks, $records)
             : ['rows' => $this->inspector->compare($set, $context['slots'], $context['members'], $addresses, $records)];
+        app(MachineMemberIpv6Sync::class)->inspectRecords($setId,$context['members'],$addresses,$records,$report);
         return ['schema' => 1, 'read_only' => true, 'dns_writes' => 0, 'cloud_writes' => 0, 'service_id' => $service, 'service_revision' => $revision,
             'set_id' => $setId, 'set_revision' => $setRevision, 'credential_id' => $set['credential_id'], 'credential_revision' => $set['credential_revision'],
             'hostname' => $set['hostname'], 'provider' => $set['provider'], 'checked_at' => time()] + $report;
@@ -105,7 +106,7 @@ final class MachineFailoverDnsInspection
         return $result;
     }
 
-    private function ownedAddresses(MachineFailoverPolicy $policy): array
+    public function ownedAddresses(MachineFailoverPolicy $policy): array
     {
         if (!Schema::hasTable('v2_machine_owned_instance')) return [null, [], null];
         $instances = MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->limit(2)->get();

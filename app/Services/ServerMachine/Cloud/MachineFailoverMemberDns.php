@@ -105,6 +105,7 @@ final class MachineFailoverMemberDns
     /** Remove only independently recorded, unchanged peers from the legacy single-record view. */
     public static function anchorRows(int $service, array $pin, array $rows): array
     {
+        $rows = self::aInventory($rows,$pin);
         if (!Schema::hasTable(self::TABLE)) return $rows;
         $hash = MachineFailoverHandoverEvidence::hash(self::scope($pin));
         foreach (DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get() as $peer) {
@@ -135,7 +136,7 @@ final class MachineFailoverMemberDns
         $all = $this->provider->inspectRecordSet($credential,$set);
         $peers = DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get();
         $self = null;
-        $rows = $all;
+        $rows = self::aInventory($all,$pin);
         foreach ($peers as $peer) {
             if ($peer->scope_hash !== $hash) throw new CloudException('member_dns_scope_changed');
             if ((int)$peer->member_id === $member) { $self = $peer; continue; }
@@ -201,5 +202,12 @@ final class MachineFailoverMemberDns
     {
         if ($this->dispatch !== [$credential->id,$credential->revision,$set,$action]) throw new CloudException('orchestration_disabled');
         $this->dispatch = null;
+    }
+
+    // The pinned A writer never claims AAAA. CNAMEs and foreign A records still block it.
+    private static function aInventory(array $rows,array $pin): array
+    {
+        if (!in_array('AAAA',array_column($rows,'type'),true) || !MachineMemberIpv6Sync::independentOfA($pin)) return $rows;
+        return array_values(array_filter($rows, static fn ($row) => $row['type'] !== 'AAAA'));
     }
 }

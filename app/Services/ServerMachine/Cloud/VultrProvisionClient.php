@@ -12,6 +12,6 @@ class VultrProvisionClient extends VultrClient implements ProvisionClient
         $label = 'keli-' . str_replace('-', '', $id);
         return ['label' => $label, 'hostname' => $label, 'region' => $plan['region'], 'plan' => $plan['size'], 'os_id' => (int) $plan['image'],
             'tags' => [$marker], 'backups' => 'disabled', 'ddos_protection' => false, 'activation_email' => false,
-            'enable_ipv6' => true, 'disable_public_ipv4' => false, 'user_data' => base64_encode(MachineProvisionProviders::cloudInit($plan, $bootstrap))];
+            'enable_ipv6' => $plan['create_ipv6'] ?? true, 'disable_public_ipv4' => false, 'user_data' => base64_encode(MachineProvisionProviders::cloudInit($plan, $bootstrap))];
     }
 }

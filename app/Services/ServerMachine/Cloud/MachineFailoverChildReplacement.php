@@ -132,6 +132,7 @@ final class MachineFailoverChildReplacement
             || $task->machine_id !== $policy->machine_id || $task->admin_id !== $pin['admin'] || !$task->installation_id
             || $task->installation_id === $source->installation_id || ($bind ? $member->auto_task_id !== null : $member->auto_task_id !== $task->id)
             || !app(MachineFailoverCredentials::class)->owns($policy,$task) || $plan['authorized_keys'] !== [] || $plan['source_ref'] !== []
+            || ($plan['create_ipv6'] ?? true) !== ($policy->create_ipv6 ?? true)
             || $plan['machine_id'] !== $policy->machine_id || $plan['slot'] !== $policy->slot
             || !MachineIntentJson::same(array_intersect_key($plan, $policy->only(['provider','region','size','image'])), $policy->only(['provider','region','size','image'])))
             throw new CloudException('initial_source_scope_changed');

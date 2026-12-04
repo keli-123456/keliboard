@@ -110,6 +110,106 @@ class MachineFailoverDnsSetsTest extends TestCase
         $this->assertFalse(config('machine_provision.allow_live')); $this->assertFalse(config('machine_failover.allow_rotation')); $this->assertFalse(config('machine_acceptance.allow_dns'));
     }
 
+    public function test_optional_ipv6_publications_preview_and_withdraw_only_verified_ids(): void
+    {
+        (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
+        $input = $this->input('aliyun');
+        foreach ($input['members'] as &$m) $m['types'] = ['A'];
+        unset($m);
+        $view = $this->dns->save($input,$this->admin->id);
+        $set = DnsSet::query()->findOrFail($view['sets'][0]['id']);
+        [$a,$b] = array_column($input['members'],'member_id');
+        $sync = app(\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::class);
+        $configure = fn ($on,$generation,$proof=null) => $sync->configure($this->admin->id,$set->service_id,$view['service_revision'],
+            $set->id,$set->revision,$generation,$on,$proof);
+        self::assertFalse($view['sets'][0]['ipv6_sync']['enabled']);
+        $sync::schedule(); Bus::assertNotDispatched(\App\Jobs\MachineMemberIpv6CheckJob::class);
+        $proof = $configure(true,0)['proof']; $configure(true,0,$proof);
+        $sync::schedule(); $sync::schedule();
+        Bus::assertDispatchedTimes(\App\Jobs\MachineMemberIpv6CheckJob::class,1);
+        Bus::assertDispatched(\App\Jobs\MachineMemberIpv6CheckJob::class,fn ($j) => $j->setId === $set->id
+            && $j->generation === 1 && $j->connection === 'redis_failover' && $j->queue === 'machine_failover_operator');
+        $this->code('config_changed',fn () => $configure(true,0,$proof));
+        self::assertSame($view['service_revision'],Service::query()->find($set->service_id)->revision);
+        self::assertSame(1,$set->fresh()->revision);
+        $base = ['DomainName'=>'example.test','RR'=>'shared','Line'=>'default','TTL'=>600,'Status'=>'ENABLE','Remark'=>''];
+        $records = ['10'=>['RecordId'=>'10','Type'=>'A','Value'=>'1.1.1.1']+$base,
+            '11'=>['RecordId'=>'11','Type'=>'AAAA','Value'=>'2606:4700::1111','Remark'=>'manual']+$base];
+        $original = $records; $writes = []; $next = 12; $lost = false;
+        Http::swap(new \Illuminate\Http\Client\Factory()); Http::preventStrayRequests();
+        Http::fake(function ($request) use (&$records,$base,&$writes,&$next,&$lost) {
+            $p = $request->data(); $action = $p['Action'];
+            if ($action === 'DescribeSubDomainRecords') return Http::response(['TotalCount'=>count($records),'PageNumber'=>1,'PageSize'=>50,'DomainRecords'=>['Record'=>array_values($records)]]);
+            $writes[] = $action;
+            $id = $p['RecordId'] ?? (string)$next++;
+            self::assertNotContains($id,['10','11']);
+            if ($action === 'DeleteDomainRecord') { unset($records[$id]); return Http::response(['RequestId'=>'fixture']); }
+            self::assertContains($action,['AddDomainRecord','UpdateDomainRecord']); self::assertSame('AAAA',$p['Type']);
+            $records[$id] = ['RecordId'=>$id,'Type'=>'AAAA','Value'=>$p['Value']]+$base;
+            if ($lost) throw new CloudException('dns_outcome_unknown');
+            return Http::response(['RequestId'=>'fixture','RecordId'=>$id]);
+        });
+        $apply = fn ($m,$ip) => (new \ReflectionMethod($sync,'reconcile'))->invoke($sync,$set,$this->ali,$m,$ip);
+        $apply($a,null); self::assertSame([],$writes);
+        $this->code('dns_foreign_record',fn () => $apply($a,'2606:4700::1111'));
+        $apply($a,'2606:4700::1112'); $apply($b,'2606:4700::1113');
+        $apply($a,'2606:4700::1112'); $apply($b,'2606:4700::1114');
+        self::assertSame(['AddDomainRecord','AddDomainRecord','UpdateDomainRecord'],$writes);
+        $preview = $configure(false,1);
+        self::assertSame(['12','13'],array_column($preview['records'],'id'));
+        $records[13]['Remark'] = 'edited externally';
+        $this->code('config_changed',fn () => $configure(false,1,$preview['proof']));
+        $preview = $configure(false,1);
+        self::assertSame(['12'],array_column($preview['records'],'id')); self::assertSame([$b],$preview['blocked']);
+        $configure(false,1,$preview['proof']); $apply($a,null);
+        self::assertSame($original, array_intersect_key($records,$original)); self::assertArrayHasKey(13,$records);
+        self::assertSame('review',DB::table($sync::RECORDS)->where('member_id',$b)->value('state'));
+        self::assertSame(['AddDomainRecord','AddDomainRecord','UpdateDomainRecord','DeleteDomainRecord'],$writes);
+        $lost = true;
+        try { $apply($a,'2606:4700::1115'); self::fail('Lost receipt'); }
+        catch (\App\Services\ServerMachine\Dns\DnsRequestFailure $error) { self::assertSame('provider_unavailable',$error->getMessage()); }
+        $this->code('ipv6_ownership_unconfirmed',fn () => $apply($a,'2606:4700::1115'));
+        self::assertCount(5,$writes);
+    }
+
+    public function test_cloudflare_member_ipv6_withdrawal_requires_matching_id_and_comment(): void
+    {
+        (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
+        $input = $this->input('cloudflare');
+        foreach ($input['members'] as &$member) $member['types'] = ['A'];
+        unset($member);
+        $view = $this->dns->save($input,$this->admin->id);
+        $set = DnsSet::query()->findOrFail($view['sets'][0]['id']);
+        $sync = app(\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::class);
+        $member = $input['members'][0]['member_id']; $known = str_repeat('6',32); $manual = str_repeat('7',32);
+        $records = [$manual=>['id'=>$manual,'name'=>$set->hostname,'type'=>'AAAA','content'=>'2606:4700::1115',
+            'ttl'=>$set->ttl,'proxied'=>false,'comment'=>'manual']];
+        $original = $records;
+        $written = [];
+        Http::swap(new \Illuminate\Http\Client\Factory()); Http::preventStrayRequests();
+        Http::fake(function ($request) use (&$records,$set,$known,&$written) {
+            $base = '/client/v4/zones/'.$set->zone.'/dns_records';
+            $method = $request->method(); $path = parse_url($request->url(),PHP_URL_PATH);
+            self::assertSame('api.cloudflare.com',parse_url($request->url(),PHP_URL_HOST));
+            self::assertSame(in_array($method,['GET','POST'],true) ? $base : "$base/$known",$path);
+            if ($method === 'GET') return Http::response($this->cloudflareInventory(array_values($records)));
+            if ($method === 'DELETE') unset($records[$known]);
+            else {
+                self::assertContains($method,['POST','PATCH']); self::assertSame('AAAA',$request['type']);
+                self::assertMatchesRegularExpression('/^keli-set-[a-f0-9]{48}$/D',$request['comment']);
+                $records[$known] = ['id'=>$known]+$request->data();
+            }
+            $written[] = $method;
+            return Http::response(['success'=>true,'result'=>['id'=>$known]]);
+        });
+        $apply = fn ($ip) => (new \ReflectionMethod($sync,'reconcile'))->invoke($sync,$set,$this->cf,$member,$ip);
+        $apply('2606:4700::1111'); $apply('2606:4700::1112');
+        $marker = $records[$known]['comment']; $records[$known]['comment'] = 'edited';
+        $this->code('ipv6_ownership_unconfirmed',fn () => $apply(null));
+        $records[$known]['comment'] = $marker; $apply(null);
+        self::assertSame(['POST','PATCH','DELETE'],$written); self::assertSame($original,$records);
+    }
+
     private function reportedSource(array $ips = ['8.8.4.4']): array
     {
         $policy = Policy::query()->findOrFail($this->service['members'][0]['policy_id']);
@@ -222,7 +322,10 @@ class MachineFailoverDnsSetsTest extends TestCase
         $this->code('config_changed', fn () => $this->inspect($view)); Http::assertSentCount(1); Bus::assertNothingDispatched();
     }
 
-    public function test_shared_machine_inspection_includes_scoped_publications_without_creating_slots(): void
+    public static function sharedInspectionModes(): array { return [[false],[true]]; }
+
+    #[DataProvider('sharedInspectionModes')]
+    public function test_shared_machine_inspection_includes_scoped_publications_without_creating_slots(bool $checkIpv6): void
     {
         foreach (['2026_12_03_230000_scope_failover_members_to_independent_policies', '2026_12_01_000000_create_machine_failover_managed_records',
             '2026_12_04_120000_create_failover_member_a_publications'] as $name) (require base_path("database/migrations/$name.php"))->up();
@@ -258,7 +361,9 @@ class MachineFailoverDnsSetsTest extends TestCase
         $owned->method('siblings')->willReturnCallback(fn ($machine, $pid) => collect($instances)->except([$pid])->values());
         app()->instance(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class, $owned);
         $pinReader = $this->createMock(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class);
-        $pinReader->method('sourcePin')->willReturnCallback(fn ($p, $i) => ['installation' => $i->installation_id, 'task' => $i->task_id, 'addresses' => ['A'=>$i->ip]]);
+        $v6 = '2606:4700::1112';
+        $pinReader->method('sourcePin')->willReturnCallback(fn ($p, $i) => ['installation' => $i->installation_id, 'task' => $i->task_id,
+            'addresses' => ['A'=>$i->ip] + ($checkIpv6 && $p->id === $b->policy_id ? ['AAAA'=>$v6] : [])]);
         app()->instance(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class, $pinReader);
         $inventory = $this->createMock(MachineAddressInventory::class);
         $inventory->method('snapshots')->willReturnCallback(function () use ($machine, &$reports) { return [$machine->id=>$reports]; });
@@ -271,6 +376,40 @@ class MachineFailoverDnsSetsTest extends TestCase
         self::assertSame([$b->id],$summary['publication_member_ids']); self::assertCount(1,$summary['slots']);
         $states = fn () => array_column($this->inspect($view)['rows'],'reason');
         self::assertSame(['exact_match','exact_match'],$states());
+        if ($checkIpv6) {
+            foreach (['2026_11_07_180000_create_machine_failover_native_journal','2026_11_18_000000_create_machine_failover_handover_grants',
+                '2026_11_18_010000_add_machine_failover_handover_receipts','2026_12_04_180000_add_failover_member_ipv6'] as $name)
+                (require base_path("database/migrations/$name.php"))->up();
+            $sync = app(\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::class);
+            $change = fn ($on,$gen,$proof=null) => $sync->configure($this->admin->id,$a->service_id,$view['service_revision'],$set['id'],$set['revision'],$gen,$on,$proof);
+            $provider->method('publishMemberIpv6')->willReturnCallback(function ($cred,$wire,$action,$publisher) use (&$rows) {
+                $publisher->consume($cred,$wire,$action);
+                if ($action['kind'] === 'delete') { self::assertSame('502',$action['before']['id']); array_pop($rows); }
+                else { self::assertSame('create',$action['kind']); $rows[] = ['id'=>'502','marker'=>''] + $action['after']; }
+                return '502';
+            });
+            $change(true,0,$change(true,0)['proof']);
+            config(['machine_failover.operator_enabled'=>true,'queue.connections.redis_failover'=>['driver'=>'redis','retry_after'=>90,'block_for'=>null]]);
+            $tick = fn ($gen) => $sync->check($set['id'],$gen);
+            $tick(0); $tick(1); $tick(1);
+            self::assertCount(2,$rows); // Anchor has no IPv6, sibling has not reported its address.
+            $reports[$instances[$b->policy_id]->installation_id]['ips'][] = ['ip'=>$v6,'observed'=>false];
+            $tick(1); $tick(1); $tick(1); $tick(1);
+            self::assertSame(['8.8.4.4','9.9.9.9',$v6],array_column($rows,'content'), (string)DB::table($sync::SETTINGS)->value('blocker'));
+            self::assertSame($b->id,(int)DB::table($sync::RECORDS)->sole()->member_id);
+            $inspected = $this->inspect($view);
+            self::assertSame(0,$inspected['unassigned_records']);
+            self::assertSame([$b->id],array_column($inspected['ipv6_rows'],'member_id'));
+            self::assertSame('exact_match',$inspected['ipv6_rows'][0]['reason']);
+            $change(false,1,$change(false,1)['proof']);
+            $tick(1); self::assertCount(3,$rows);
+            $tick(2); self::assertSame(['8.8.4.4','9.9.9.9'],array_column($rows,'content'));
+            $rows[] = ['id'=>'599','type'=>'AAAA','content'=>'2606:4700::1115','marker'=>'manual']+$rows[0];
+            $anchor = \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::anchorRows($a->service_id,$pin,$rows);
+            self::assertSame([$pin['id']],array_column($anchor,'id'));
+            self::assertSame(1,$this->inspect($view)['unassigned_records']);
+            return;
+        }
         $rows[1]['id'] = '503';
         $report = $this->inspect($view);
         self::assertSame(1,$report['unassigned_records']); self::assertSame('missing_record',$report['rows'][1]['reason']);

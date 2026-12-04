@@ -102,6 +102,8 @@ class MachineFailoverPolicyService
                     if (MachineFailoverExistingSource::isDraft($policy) && $proof === null) throw new CloudException('source_identity_unverified');
                     $member = $edit === null ? null : app(MachineFailoverServiceRegistry::class)->memberForTemplateChange($policy, $edit, $values);
                     if ($policy->exists && Schema::hasTable('v2_machine_owned_instance') && \App\Models\MachineOwnedInstance::query()->where('policy_id', $policy->id)->exists()) {
+                        if (!$member && isset($values['create_ipv6']) && $values['create_ipv6'] !== ($policy->create_ipv6 ?? true))
+                            throw new CloudException('owned_identity_locked');
                         foreach (array_merge(['machine_id', 'account_id', 'region', 'image', 'dns_credential_id', 'dns_hostname'],
                             $member ? [] : ['size'], isset($values['credential_group_id']) ? ['credential_group_id', 'provider'] : []) as $field) {
                             if ($policy->{$field} !== $values[$field]) throw new CloudException('owned_identity_locked');
@@ -109,6 +111,8 @@ class MachineFailoverPolicyService
                     }
                     if (!$policy->exists && Policy::query()->count() >= 100) throw new CloudException('limit_reached');
                     $grouped = isset($values['credential_group_id']);
+                    if ($policy->exists && $policy->create_ipv6 !== null && $policy->provider !== ($values['provider'] ?? null)
+                        && !array_key_exists('create_ipv6',$values)) $values['create_ipv6'] = null;
                     $catalog = null;
                     if ($grouped) {
                         app(MachineFailoverCredentials::class)->pool($values['credential_group_id'], $values['provider']);
@@ -124,7 +128,11 @@ class MachineFailoverPolicyService
                     if (!$machine || !$machine->is_active) throw new CloudException('invalid_policy');
                     if ($proof !== null) $existing->assertCurrent($machine->id, $input['id'] ?? null, $proof, true, $memberService);
                     elseif ($this->machineInUse($machine, $policy->exists ? $policy : null)
-                        || Policy::query()->where('machine_id', $machine->id)->where('slot', 'like', 'existing-source:%')->exists()) {
+                        || Policy::query()->where('machine_id', $machine->id)->where('slot', 'like', 'existing-source:%')
+                            ->when($member, fn ($q) => $q->whereNotIn('id', \App\Models\MachineOwnedInstance::query()->select('active_policy_id')
+                                ->whereNotNull('active_policy_id')->where('status','active')->whereIn('active_policy_id',
+                                    \App\Models\MachineFailoverMember::query()->select('policy_id')->where('service_id',$member->service_id)->where('machine_id',$machine->id))))
+                            ->exists()) {
                         throw new CloudException('machine_in_use');
                     }
                     if ($this->dnsConflict($values['dns_hostname'], $policy->exists ? $policy->id : null)) throw new CloudException('dns_record_conflict');
@@ -280,7 +288,10 @@ class MachineFailoverPolicyService
     {
         $allowed = ['id', 'expected_revision', 'name', 'machine_id', 'account_id', 'region', 'size', 'image',
             'failure_threshold', 'stale_after_seconds', 'cooldown_seconds', 'monthly_limit_usd', 'daily_limit',
-            'dns_credential_id', 'dns_hostname', 'isolation_confirmed', 'provider', 'credential_group_id', 'catalog_fingerprint'];
+            'dns_credential_id', 'dns_hostname', 'isolation_confirmed', 'provider', 'credential_group_id', 'catalog_fingerprint', 'create_ipv6'];
+        if (array_key_exists('create_ipv6', $input) && (!is_bool($input['create_ipv6'])
+            || !in_array($input['provider'] ?? null, ['digitalocean','vultr'], true))) throw new CloudException('invalid_policy');
+        if (array_key_exists('create_ipv6', $input) && !Schema::hasColumn('v2_machine_failover_policy','create_ipv6')) throw new CloudException('migration_required');
         if (array_diff(array_keys($input), $allowed)) throw new CloudException('invalid_policy');
         foreach (['id', 'expected_revision'] as $key) {
             if (isset($input[$key]) && (!is_int($input[$key]) || $input[$key] < 1)) throw new CloudException('invalid_policy');
@@ -360,7 +371,7 @@ class MachineFailoverPolicyService
 
     private function present(Policy $policy): array
     {
-        $result = $policy->only(['id', 'name', 'revision', 'slot', 'machine_id', 'account_id', 'region', 'size', 'image',
+        $result = $policy->only(['id', 'name', 'revision', 'slot', 'machine_id', 'account_id', 'region', 'size', 'image', 'create_ipv6',
             'failure_threshold', 'stale_after_seconds', 'cooldown_seconds', 'monthly_limit_usd', 'daily_limit',
             'dns_credential_id', 'dns_hostname', 'isolation_confirmed', 'created_at', 'updated_at']);
         $result['machine_name'] = ServerMachine::query()->whereKey($policy->machine_id)->value('name');

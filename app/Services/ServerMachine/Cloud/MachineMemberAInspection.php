@@ -22,7 +22,7 @@ final class MachineMemberAInspection
         $pin = app(MachineFailoverManagedDns::class)->find($set->service_id)?->payload['pin'] ?? [];
         if (($pin['set_id'] ?? null) !== $set->id) return null;
         $rows = DB::table(MachineFailoverMemberDns::TABLE)->where('service_id', $set->service_id)->orderBy('member_id')->limit(11)->get();
-        if ($rows->isEmpty()) return null;
+        if ($rows->isEmpty() && !MachineMemberIpv6Sync::independentOfA($pin)) return null;
         if ($rows->count() > 9 || $pin['set_revision'] !== $set->revision || $pin['credential_id'] !== $set->credential_id
             || $pin['credential_revision'] !== $set->credential_revision || $pin['hostname'] !== $set->hostname || $pin['ttl'] !== $set->ttl)
             throw new CloudException('member_dns_scope_changed');

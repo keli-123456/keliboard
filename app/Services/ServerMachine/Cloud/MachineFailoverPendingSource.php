@@ -182,6 +182,7 @@ final class MachineFailoverPendingSource
             || ($bind ? isset($row['first_task_id']) : ($row['first_task_id'] ?? null) !== $task->id)
             || ($plan['credential_pool']['group_id'] ?? null) !== $template['credential_group_id']
             || $plan['account_id'] !== $task->account_id || $plan['machine_id'] !== $task->machine_id || $plan['slot'] !== $task->slot
+            || ($plan['create_ipv6'] ?? true) !== ($template['create_ipv6'] ?? true)
             || $plan['authorized_keys'] !== [] || $plan['source_ref'] !== []) throw new CloudException('initial_source_scope_changed');
         foreach (['provider','region','size','image'] as $key)
             if ($plan[$key] !== $template[$key]) throw new CloudException('initial_source_scope_changed');

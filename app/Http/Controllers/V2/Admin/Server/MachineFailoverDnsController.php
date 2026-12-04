@@ -19,6 +19,7 @@ class MachineFailoverDnsController extends Controller
             return $this->success($work((int) $request->user()->id));
         } catch (LockTimeoutException) { return response()->json(['message' => 'busy'], 409); }
         catch (CloudException $error) { return response()->json(['message' => $error->getMessage()], 422); }
+        catch (\App\Services\ServerMachine\Dns\DnsException) { return response()->json(['message' => 'dns_inventory_unconfirmed'], 422); }
     }
     public function fetch(Request $request, MachineFailoverDnsRegistry $service)
     {
@@ -46,6 +47,16 @@ class MachineFailoverDnsController extends Controller
                 'set_id' => 'required|integer|min:1', 'set_revision' => 'required|integer|min:1']);
             return $service->inspect((int) $v['service_id'], (int) $v['service_revision'], (int) $v['set_id'], (int) $v['set_revision'], $admin);
         });
+    }
+    public function ipv6(Request $request, \App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync $sync)
+    {
+        return $this->run($request,['service_id','service_revision','set_id','set_revision','generation','enabled','proof'],function ($admin) use ($request,$sync) {
+            $v = $request->validate(['service_id'=>'required|integer|min:1','service_revision'=>'required|integer|min:1',
+                'set_id'=>'required|integer|min:1','set_revision'=>'required|integer|min:1','generation'=>'required|integer|min:0',
+                'enabled'=>'required|boolean','proof'=>'sometimes|required|regex:/^[a-f0-9]{64}$/D']);
+            return $sync->configure($admin,(int)$v['service_id'],(int)$v['service_revision'],(int)$v['set_id'],(int)$v['set_revision'],
+                (int)$v['generation'],(bool)$v['enabled'],$v['proof'] ?? null);
+        })->header('Cache-Control','private, no-store');
     }
     public function drop(Request $request, MachineFailoverDnsRegistry $service)
     {

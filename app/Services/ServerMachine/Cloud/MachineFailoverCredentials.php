@@ -65,7 +65,8 @@ class MachineFailoverCredentials
         $chosen = $candidates[0]['account'] ?? null;
         if (!$chosen) throw new CloudException('credential_group_exhausted');
         return ['account_id' => $chosen->id, 'provider' => $policy->provider, 'credential_pool' => ['group_id' => $pool['id'],
-            'provider' => $policy->provider, 'fingerprint' => $pool['fingerprint'], 'account_revision' => $chosen->revision]];
+            'provider' => $policy->provider, 'fingerprint' => $pool['fingerprint'], 'account_revision' => $chosen->revision]]
+            + ($policy->provider !== 'linode' && $policy->create_ipv6 === false ? ['create_ipv6'=>false] : []);
     }
 
     public function context(Policy $policy, ?Task $task = null, bool $manualPreview = false): array
@@ -75,7 +76,9 @@ class MachineFailoverCredentials
         $plan = $task->payload['plan'];
         if (!$this->grouped($policy)) return ['account_id' => $policy->account_id];
         $this->assertPlan($plan, $task->dispatched_at === null, $task->dispatched_at === null);
-        return ['account_id' => $plan['account_id'], 'provider' => $plan['provider'], 'credential_pool' => $plan['credential_pool']];
+        // Existing task fingerprints depend on this projection's order, not the normalized plan order.
+        return ['account_id' => $plan['account_id'], 'provider' => $plan['provider'], 'credential_pool' => $plan['credential_pool']]
+            + array_intersect_key($plan, ['create_ipv6'=>true]);
     }
 
     public function owns(Policy $policy, Task $task): bool

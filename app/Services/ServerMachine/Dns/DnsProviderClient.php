@@ -89,7 +89,7 @@ class DnsProviderClient
         return $this->writeRecordSet($credential, $set, $action, null);
     }
 
-    private function writeRecordSet(MachineDnsCredential $credential, array $set, array $action, ?string $knownId): string
+    private function writeRecordSet(MachineDnsCredential $credential, array $set, array $action, ?string $knownId, bool $verifiedWithdrawal = false): string
     {
         $this->recordSetScope($credential, $set);
         $contract = app(MachineDnsRecordSetProvider::class); $wire = $contract->mutation($set, $action, $knownId);
@@ -98,7 +98,7 @@ class DnsProviderClient
             : $this->aliyun($credential, $wire['action'], $wire['parameters'], true);
         if ($credential->provider === 'aliyun' && (!is_string($json['RequestId'] ?? null) || !$json['RequestId'] || strlen($json['RequestId']) > 100)) throw new DnsException('dns_outcome_unknown');
         $id = $credential->provider === 'cloudflare' ? ($json['result']['id'] ?? null)
-            : ($json['RecordId'] ?? ($action['kind'] === 'claim' ? $knownId : null));
+            : ($json['RecordId'] ?? ($action['kind'] === 'claim' || ($verifiedWithdrawal && $action['kind'] === 'delete') ? $knownId : null));
         if (!is_string($id) || !preg_match($credential->provider === 'cloudflare' ? '/^[a-f0-9]{32}$/D' : '/^[0-9]{1,40}$/D', $id)) throw new DnsException('dns_outcome_unknown');
         if ($action['kind'] !== 'create' && $id !== ($knownId ?? $action['before']['id'] ?? null)) throw new DnsException('dns_ownership_changed');
         return $id;
@@ -109,6 +109,13 @@ class DnsProviderClient
         app(MachineDnsRecordSetProvider::class)->assertSet($set);
         if ($credential->provider !== $set['provider'] || $credential->id !== ($set['credential_id'] ?? null)
             || $credential->revision !== ($set['credential_revision'] ?? null)) throw new DnsException('dns_credential_changed');
+    }
+
+    public function publishMemberIpv6(MachineDnsCredential $credential, array $set, array $action,
+        \App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync $publisher): string
+    {
+        $publisher->consume($credential, $set, $action);
+        return $this->writeRecordSet($credential, $set, $action, $action['before']['id'] ?? null, verifiedWithdrawal: true);
     }
 
     public function ownedRecords(MachineDnsCredential $credential, string $zone, string $hostname): array

@@ -38,7 +38,7 @@ class MachineFailoverDnsRegistry
             'credentials' => MachineDnsCredential::query()->whereIn('provider', ['cloudflare', 'aliyun'])->orderBy('id')
                 ->limit(100)->get(['id', 'name', 'provider', 'revision'])->toArray(),
             'sets' => DnsSet::query()->where('service_id', $service)->orderBy('id')->get()->map(fn ($set) => $this->present($set)
-                + ['publication_member_ids' => MachineMemberAInspection::memberIds($set)])->all(),
+                + ['publication_member_ids' => MachineMemberAInspection::memberIds($set), 'ipv6_sync' => MachineMemberIpv6Sync::view($set)])->all(),
             'inspection_available' => true, 'ttl_policy_available' => true, 'propagation_available' => true, 'scenarios' => MachineFailoverDnsSimulation::SCENARIOS];
     }
 
@@ -102,6 +102,7 @@ class MachineFailoverDnsRegistry
                         throw new CloudException('invalid_dns_set');
                     $set = isset($input['id']) ? DnsSet::query()->findOrFail($input['id']) : new DnsSet();
                     if ($set->exists && ($set->service_id !== $service->id || $set->revision !== $input['expected_revision'])) throw new CloudException('config_changed');
+                    if ($set->exists) MachineMemberIpv6Sync::assertEditable($set);
                     if (!$set->exists && DnsSet::query()->where('service_id', $service->id)->count() >= 5) throw new CloudException('dns_set_limit');
                     $values = ['credential_id' => $credential->id, 'credential_revision' => $credential->revision, 'provider' => $credential->provider,
                         'zone' => $zone, 'zone_name' => $zoneName, 'hostname' => $hostname, 'ttl' => $input['ttl']];
@@ -141,6 +142,7 @@ class MachineFailoverDnsRegistry
             $this->registry->actor($admin); $parent = $this->service($service, $serviceRevision); $this->idle($service);
             $set = DnsSet::query()->findOrFail($id);
             if ($set->service_id !== $service || $set->revision !== $revision) throw new CloudException('config_changed');
+            MachineMemberIpv6Sync::assertEditable($set);
             if (Run::query()->where('set_id', $id)->exists()) throw new CloudException('dns_set_audit_retained');
             Slot::query()->where('set_id', $id)->delete(); $set->delete();
             $parent->fill(['revision' => $parent->revision + 1, 'updated_by' => $admin])->save();

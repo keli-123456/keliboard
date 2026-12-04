@@ -10,7 +10,7 @@ class MachineFailoverPolicy extends Model
     protected $guarded = ['id'];
     protected $dateFormat = 'U';
     protected $hidden = ['machine_authority', 'dns_scope', 'updated_by'];
-    protected $casts = ['revision' => 'integer', 'machine_id' => 'integer', 'account_id' => 'integer',
+    protected $casts = ['create_ipv6' => 'boolean', 'revision' => 'integer', 'machine_id' => 'integer', 'account_id' => 'integer',
         'account_revision' => 'integer', 'credential_group_id' => 'integer', 'catalog_checked_at' => 'integer', 'failure_threshold' => 'integer', 'stale_after_seconds' => 'integer',
         'cooldown_seconds' => 'integer', 'monthly_limit_usd' => 'float', 'daily_limit' => 'integer',
         'dns_credential_id' => 'integer', 'dns_credential_revision' => 'integer', 'isolation_confirmed' => 'boolean',

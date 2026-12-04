@@ -110,10 +110,10 @@ trait JsonProvisioning
             : ['label', 'hostname', 'region', 'plan', 'os_id', 'tags', 'backups', 'ddos_protection', 'activation_email', 'enable_ipv6', 'disable_public_ipv4', 'user_data'];
         if (array_diff(array_keys($request), $expected) || array_diff($expected, array_keys($request)) || !is_string($request['user_data'] ?? null)) throw new CloudException('invalid_plan');
         if ($provider === 'digitalocean') {
-            if ($request['backups'] !== false || $request['ipv6'] !== true || $request['monitoring'] !== false
+            if ($request['backups'] !== false || !is_bool($request['ipv6']) || $request['monitoring'] !== false
                 || !str_starts_with($request['user_data'], '#cloud-config') || strlen(base64_encode($request['user_data'])) > 65535) throw new CloudException('invalid_plan');
         } elseif ($request['backups'] !== 'disabled' || $request['ddos_protection'] !== false || $request['activation_email'] !== false
-            || $request['enable_ipv6'] !== true || $request['disable_public_ipv4'] !== false || $request['hostname'] !== $identity['label']
+            || !is_bool($request['enable_ipv6']) || $request['disable_public_ipv4'] !== false || $request['hostname'] !== $identity['label']
             || strlen($request['user_data']) > 65535 || !str_starts_with((string) base64_decode($request['user_data'], true), '#cloud-config')) throw new CloudException('invalid_plan');
     }
 }

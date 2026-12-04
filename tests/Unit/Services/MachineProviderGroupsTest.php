@@ -232,6 +232,8 @@ class MachineProviderGroupsTest extends TestCase
     #[DataProvider('firstScans')]
     public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario): void
     {
+        if ($scenario === 'member_a_set')
+            (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
         foreach (['2026_11_07_140000_create_machine_failover_services', '2026_12_03_230000_scope_failover_members_to_independent_policies',
             '2026_12_03_230001_add_failover_pending_member_templates', '2026_12_03_000001_create_machine_failover_service_auto',
             '2026_12_03_000003_add_machine_failover_check_timing', '2026_11_07_160000_create_machine_credential_health',
@@ -259,6 +261,7 @@ class MachineProviderGroupsTest extends TestCase
         $this->fault = 'first_instance_catalog';
         $request = ['service_id' => $sid, 'expected_revision' => $a['revision'], 'mode' => 'template',
             'policy' => array_replace($this->input($this->catalog('digitalocean')), ['isolation_confirmed' => false, 'name' => '1231'])];
+        if ($scenario === 'member_a_set') $request['policy']['create_ipv6'] = false;
         $child = $registry->addSourceMember($request, $this->admin->id, true)['pending_members'][0];
         foreach (['2026_11_06_050000_create_machine_acceptance_tables', '2026_06_12_000002_create_v2_server_machine_release_table',
             '2026_07_14_000001_add_binary_sha256_to_server_machine_release'] as $name)
@@ -299,6 +302,7 @@ class MachineProviderGroupsTest extends TestCase
             self::assertTrue(MachineFailoverOperatorPermit::allowsCreate($account, $request, $since));
             self::assertFalse(MachineFailoverOperatorPermit::allowsCreate($account, $request, $since));
             self::assertSame(['sgp1','s-1vcpu-2gb','debian-12-x64'], [$request['region'],$request['size'],$request['image']]);
+            self::assertSame($scenario !== 'member_a_set',$request['ipv6']);
             $seen++; if ($scenario === 'lost_receipt') throw new CloudException('outcome_uncertain');
             return $remote;
         });
@@ -821,10 +825,11 @@ class MachineProviderGroupsTest extends TestCase
     {
         $policy = $this->policy(); $credentials = app(MachineFailoverCredentials::class);
         $choice = $credentials->selection($policy); $task = $this->history($policy, $this->linode, 'outcome_unknown');
-        $task->fill(['payload' => ['plan' => $choice], 'dispatched_at' => time()])->save();
+        $task->fill(['payload' => ['plan' => array_reverse($choice,true)], 'dispatched_at' => time()])->save();
         $this->linode->fill(['group_id' => null, 'group_revision' => 2])->save();
         $this->assertTrue($credentials->owns($policy, $task));
         $this->assertSame($this->linode->id, $credentials->context($policy, $task)['account_id']);
+        self::assertSame($choice,$credentials->context($policy,$task));
         $this->code('credential_group_changed', fn () => $credentials->assertPlan($choice));
         $task->fill(['dispatched_at' => null])->save();
         $this->code('credential_group_changed', fn () => $credentials->context($policy, $task));
@@ -860,6 +865,36 @@ class MachineProviderGroupsTest extends TestCase
         $saved = app(MachineFailoverPolicyService::class)->save($input, $this->admin->id);
         $this->assertSame($this->linode->id, $saved['account_id']); $this->assertNull($saved['credential_group_id']);
         $this->assertNull($policy->fresh()->catalog_fingerprint);
+    }
+
+    public function test_ipv6_template_persists_and_reaches_the_provider_request_without_changing_legacy_defaults(): void
+    {
+        (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
+        $catalog = $this->catalog('digitalocean');
+        $saved = app(MachineFailoverPolicyService::class)->save($this->input($catalog) + ['create_ipv6'=>false],$this->admin->id);
+        self::assertFalse($saved['create_ipv6']);
+        $p = Policy::query()->findOrFail($saved['id']);
+        $input = app(MachineFailoverCredentials::class)->selection($p) + ['slot'=>$p->slot,'machine_id'=>$p->machine_id,
+            'region'=>$p->region,'size'=>$p->size,'image'=>$p->image,'panel_origin'=>'https://panel.example.test'];
+        $plan = ProvisionPlan::normalize($input);
+        self::assertFalse($plan['create_ipv6']);
+        $credentials = app(MachineFailoverCredentials::class);
+        $task = new Task(['account_id'=>$plan['account_id'],'payload'=>['plan'=>$plan]]);
+        self::assertSame($credentials->selection($p),$credentials->context($p,$task));
+        $this->code('invalid_plan',fn () => ProvisionPlan::normalize(array_replace($input,['create_ipv6'=>'false'])));
+        $this->code('invalid_policy',fn () => app(MachineFailoverPolicyService::class)->save($this->input($this->catalog()) + ['create_ipv6'=>false],$this->admin->id));
+        foreach (['digitalocean'=>[DigitalOceanProvisionClient::class,'ipv6'],'vultr'=>[\App\Services\ServerMachine\Cloud\VultrProvisionClient::class,'enable_ipv6']] as $provider=>[$class,$key]) {
+            $client = app($class);
+            $wire = fn ($v) => $client->buildRequest($v,'00000000-0000-0000-0000-000000000001','keli-create-'.str_repeat('a',24),'packages: []');
+            $v = array_replace($plan,['image'=>$provider === 'vultr' ? '2136' : 'debian-12-x64']);
+            foreach ([false,true] as $choice) {
+                $request = $wire(array_replace($v,['create_ipv6'=>$choice]));
+                self::assertSame($choice,$request[$key]);
+                (new \ReflectionMethod($client,'creationRequest'))->invoke($client,$request,false);
+            }
+            unset($v['create_ipv6']); self::assertTrue($wire($v)[$key]);
+        }
+        self::assertSame(0,Task::query()->count()); Bus::assertNothingDispatched();
     }
 
     public function test_group_plan_preserves_native_provider_and_rejects_mismatched_provenance(): void

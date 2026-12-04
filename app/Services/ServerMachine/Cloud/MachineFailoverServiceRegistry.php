@@ -256,7 +256,8 @@ class MachineFailoverServiceRegistry
         $service = Service::query()->lockForUpdate()->findOrFail($edit['service_id']);
         $member = Member::query()->where('service_id', $service->id)->where('policy_id', $policy->id)->lockForUpdate()->find($edit['member_id']);
         if (!$member || $member->machine_id !== $policy->machine_id || $service->revision !== $edit['revision']
-            || $member->policy_revision !== $policy->revision || $values['size'] === $policy->size) throw new CloudException('config_changed');
+            || $member->policy_revision !== $policy->revision || ($values['size'] === $policy->size
+                && ($values['create_ipv6'] ?? true) === ($policy->create_ipv6 ?? true))) throw new CloudException('config_changed');
         if (!MachineProvisionProviders::templateSupported(app(MachineFailoverCredentials::class)->provider($policy) ?? '',
             $policy->region, $values['size'], $policy->image)) throw new CloudException('template_unsupported');
         if (($values['credential_group_id'] ?? null) !== $policy->credential_group_id || ($values['provider'] ?? null) !== $policy->provider)
@@ -275,19 +276,26 @@ class MachineFailoverServiceRegistry
     public function linkMemberTemplate(Policy $next, Member $member, int $admin): void
     {
         $previous = $member->policy_revision;
-        if (array_diff(array_keys($next->getDirty()), ['size', 'revision', 'updated_by', 'catalog_fingerprint', 'catalog_checked_at']))
+        if (array_diff(array_keys($next->getDirty()), ['size', 'create_ipv6', 'revision', 'updated_by', 'catalog_fingerprint', 'catalog_checked_at']))
             throw new CloudException('member_size_only');
         $dns = app(MachineFailoverManagedDns::class);
         $service = Service::query()->findOrFail($member->service_id);
         $binding = $dns->find($service->id);
-        if ($binding) $dns->assertCurrent($binding, $this->snapshot($service->id, $service->revision), $admin, $member->id, initiating: true, settingsOnly: true);
+        if ($binding) {
+            $snapshot = $this->snapshot($service->id, $service->revision);
+            $anchor = $binding->payload['pin']['member_id'] ?? null;
+            // Inherited children are not the pinned A owner and cannot change its identity.
+            if (!is_int($anchor) || ($member->id !== $anchor && (!$member->auto_joined_at
+                || in_array($member->id,array_column($snapshot['members'],'id'),true)))) throw new CloudException('managed_dns_scope_changed');
+            $dns->assertCurrent($binding, $snapshot, $admin, $anchor, initiating: true, settingsOnly: true);
+        }
         if (DB::transactionLevel() < 1 || $next->revision !== $previous + 1
             || MachineOwnedInstance::query()->where('active_policy_id', $next->id)->where('status', 'active')->where('policy_revision', $previous)
                 ->update(['policy_revision' => $next->revision]) !== 1) throw new CloudException('source_ownership_unverified');
         $member->fill(['policy_revision' => $next->revision])->save();
         $next->save();
         $service->fill(['revision' => $service->revision + 1, 'updated_by' => $admin])->save();
-        if ($binding) $dns->anchorMemberTemplate($binding, $this->snapshot($service->id, $service->revision), $member->id);
+        if ($binding) $dns->anchorMemberTemplate($binding, $this->snapshot($service->id, $service->revision), $anchor);
     }
 
     public function retrySourceMonitoring(array $input, int $admin): array
@@ -467,6 +475,7 @@ class MachineFailoverServiceRegistry
                 'isolation_confirmed', 'dns_hostname', 'dns_credential_id', 'dns_credential_revision']);
             $projection += ['provider' => $provider, 'credential_fingerprint' => $credential, 'dns_exists' => $dns !== null,
                 'dns_fingerprint' => $dns ? hash('sha256', $dns->id . ':' . $dns->revision . ':' . $dns->provider) : null];
+            if ($provider !== 'linode' && $policy->create_ipv6 === false) $projection['policy']['create_ipv6'] = false;
             $result['members'][] = $projection;
         }
         if (Schema::hasTable('v2_machine_failover_dns_set') && \App\Models\MachineFailoverDnsSet::query()->where('service_id', $id)->exists()) {

@@ -169,6 +169,7 @@ class AdminRoute
                 $router->post('/cloud/failover/services/drop', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'drop']);
                 $router->get('/cloud/failover/services/dns', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'fetch']);
                 $router->get('/cloud/failover/services/dns/inspect', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'inspect'])->middleware('throttle:6,1,dns-set-inspection');
+                $router->post('/cloud/failover/services/dns/ipv6', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'ipv6'])->middleware('throttle:12,1,dns-set-ipv6');
                 $router->get('/cloud/failover/services/dns/ttl-policy', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'ttlPolicy'])->middleware('throttle:20,1,dns-set-ttl');
                 $router->post('/cloud/failover/services/dns/save', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'save']);
                 $router->post('/cloud/failover/services/dns/drop', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'drop']);

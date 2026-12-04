@@ -692,7 +692,8 @@ class MachineFailoverNativeBridge
 
     private function input(Policy $policy, array $credential): array
     {
-        return ProvisionPlan::normalize($credential + ['machine_id' => $policy->machine_id, 'slot' => $policy->slot,
+        return ProvisionPlan::normalize(($policy->provider !== 'linode' && $policy->create_ipv6 === false ? ['create_ipv6'=>false] : [])
+            + $credential + ['machine_id' => $policy->machine_id, 'slot' => $policy->slot,
             'panel_origin' => app(ProvisionBootstrap::class)->configuredOrigin(), 'region' => $policy->region, 'size' => $policy->size,
             'image' => $policy->image, 'authorized_keys' => [], 'monthly_limit_usd' => $policy->monthly_limit_usd]);
     }

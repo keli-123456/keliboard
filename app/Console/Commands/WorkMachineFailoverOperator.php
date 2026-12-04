@@ -112,6 +112,8 @@ class WorkMachineFailoverOperator extends Command
             $lastHeartbeat = time();
             try { app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto::class)->schedule(); }
             catch (Throwable $error) { $journal->workerError($error); }
+            try { \App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::schedule(); }
+            catch (Throwable $error) { $journal->workerError($error); }
         });
         $app->instance('events', $events);
         if ($directBinding !== null) $app->instance(DispatcherContract::class, $events);
