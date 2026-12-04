@@ -142,7 +142,7 @@ class MachineFailoverDnsSetsTest extends TestCase
         $sync::schedule(); $sync::schedule();
         Bus::assertDispatchedTimes(\App\Jobs\MachineMemberIpv6CheckJob::class,1);
         Bus::assertDispatched(\App\Jobs\MachineMemberIpv6CheckJob::class,fn ($j) => $j->setId === $set->id
-            && $j->generation === 1 && $j->connection === 'redis_failover' && $j->queue === 'machine_failover_operator');
+            && $j->generation === 1 && $j->connection === 'redis_failover_operator' && $j->queue === 'machine_failover_operator');
         $this->code('config_changed',fn () => $configure(true,0,$proof));
         self::assertSame($view['service_revision'],Service::query()->find($set->service_id)->revision);
         self::assertSame(1,$set->fresh()->revision);
@@ -184,6 +184,40 @@ class MachineFailoverDnsSetsTest extends TestCase
         catch (\App\Services\ServerMachine\Dns\DnsRequestFailure $error) { self::assertSame('provider_unavailable',$error->getMessage()); }
         $this->code('ipv6_ownership_unconfirmed',fn () => $apply($a,'2606:4700::1115'));
         self::assertCount(5,$writes);
+    }
+
+    public static function ipv6Deliveries(): array
+    {
+        return [
+            'dedicated worker' => ['redis_failover_operator', 'machine_failover_operator', true],
+            'legacy connection, correct queue name' => ['redis_failover', 'machine_failover_operator', false],
+            'dedicated connection, wrong queue' => ['redis_failover_operator', 'machine_failover', false],
+            'not delivered by a worker' => [null, null, false],
+        ];
+    }
+
+    #[DataProvider('ipv6Deliveries')]
+    public function test_ipv6_check_only_reads_the_set_for_a_dedicated_delivery(?string $connection, ?string $queue, bool $accepted): void
+    {
+        $task = new \App\Jobs\MachineMemberIpv6CheckJob(999, 1);
+        if ($connection !== null) {
+            $receipt = $this->createStub(\Illuminate\Contracts\Queue\Job::class);
+            $receipt->method('getConnectionName')->willReturn($connection);
+            $receipt->method('getQueue')->willReturn($queue);
+            $task->setJob($receipt);
+        }
+        $sync = app(\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::class);
+        DB::enableQueryLog();
+        try {
+            DB::flushQueryLog();
+            $task->handle($sync);
+            $queries = DB::getQueryLog();
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
+        self::assertCount($accepted ? 1 : 0, $queries);
+        if ($accepted) self::assertStringContainsString('v2_machine_failover_dns_set', $queries[0]['query']);
     }
 
     public function test_cloudflare_member_ipv6_withdrawal_requires_matching_id_and_comment(): void

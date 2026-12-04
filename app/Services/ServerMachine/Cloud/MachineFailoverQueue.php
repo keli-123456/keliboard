@@ -5,6 +5,7 @@ namespace App\Services\ServerMachine\Cloud;
 final class MachineFailoverQueue
 {
     public const CONNECTION = 'redis_failover';
+    public const OPERATOR_CONNECTION = 'redis_failover_operator';
     public const NAME = 'machine_failover';
     public const OPERATOR_NAME = 'machine_failover_operator';
     public const OPERATOR_HEARTBEAT = 'machine-failover:operator-worker:ready';

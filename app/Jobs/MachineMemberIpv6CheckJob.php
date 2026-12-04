@@ -15,11 +15,11 @@ final class MachineMemberIpv6CheckJob implements ShouldQueue
     public int $tries = 1, $timeout = Queue::JOB_TIMEOUT;
     public function __construct(public readonly int $setId, public readonly int $generation)
     {
-        $this->onConnection(Queue::CONNECTION)->onQueue(Queue::OPERATOR_NAME);
+        $this->onConnection(Queue::OPERATOR_CONNECTION)->onQueue(Queue::OPERATOR_NAME);
     }
     public function handle(MachineMemberIpv6Sync $sync): void
     {
-        if ($this->job && ($this->job->getConnectionName() !== Queue::CONNECTION || $this->job->getQueue() !== Queue::OPERATOR_NAME)) return;
+        if ($this->job?->getConnectionName() !== Queue::OPERATOR_CONNECTION || $this->job->getQueue() !== Queue::OPERATOR_NAME) return;
         $sync->check($this->setId,$this->generation);
     }
 }
