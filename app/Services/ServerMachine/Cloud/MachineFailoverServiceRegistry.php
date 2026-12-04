@@ -441,7 +441,10 @@ class MachineFailoverServiceRegistry
     {
         $service = Service::query()->findOrFail($id);
         if ($service->revision !== $revision) throw new CloudException('config_changed');
-        $members = Member::query()->where('service_id', $id)->where('enabled', true)->orderBy('priority')->orderBy('id')->get();
+        // This is the pinned execution snapshot, not the roster of sources being observed.
+        $members = Member::query()->where('service_id', $id)->where('enabled', true)
+            ->when(Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at'), fn ($q) => $q->whereNull('auto_joined_at'))
+            ->orderBy('priority')->orderBy('id')->get();
         if ($members->isEmpty()) throw new CloudException('enabled_member_required');
         $result = ['service' => $service->only(['id', 'revision', 'max_parallel', 'attempt_limit', 'monthly_cap_usd']), 'members' => []];
         foreach ($members as $member) {

@@ -14,7 +14,10 @@ final class MachineFailoverReportConflict
     {
         $key = 'state:conflict:' . $machine;
         $pair = self::validPair($installations);
-        // Ambiguity is sticky. A narrower, delayed report must not erase a third or legacy identity.
+        if (!$pair && self::validGroup($installations) && \Illuminate\Support\Facades\Schema::hasColumn('v2_machine_failover_member','auto_task_id')
+            && ($host = ServerMachine::query()->find($machine)))
+            $pair = MachineFailoverAcceptedReports::recognized($host,$installations);
+        // A narrower, delayed report must not erase an unrecognized or legacy identity.
         if (!$pair) $redis->setex($key . ':ambiguous', $ttl, '1');
         $redis->setex($key, $ttl, '1');
         if ($pair) $redis->setex($key . ':pair', $ttl, json_encode($installations, JSON_THROW_ON_ERROR));
@@ -25,8 +28,8 @@ final class MachineFailoverReportConflict
         $key = 'state:conflict:' . $machine;
         if (!self::unambiguous($redis, $machine)) return null;
         $raw = $redis->get($key . ':pair');
-        $ids = is_string($raw) && strlen($raw) <= 96 ? json_decode($raw, true, 3) : null;
-        return is_array($ids) && self::validPair($ids) ? $ids : null;
+        $ids = is_string($raw) && strlen($raw) <= 360 ? json_decode($raw, true, 3) : null;
+        return is_array($ids) && (self::validPair($ids) || self::validGroup($ids)) ? $ids : null;
     }
 
     public static function unambiguous(Connection $redis, int $machine): bool
@@ -43,9 +46,18 @@ final class MachineFailoverReportConflict
 
     public static function workerReports(Connection $redis, ServerMachine $machine, callable $read): array
     {
+        if (MachineFailoverAcceptedReports::reading() !== null) {
+            if (!($ids = self::pair($redis, (int) $machine->id))) return [];
+            $rows = MachineFailoverAcceptedReports::verified($machine, $ids, null, $read);
+            return $ids === self::pair($redis, (int) $machine->id) ? $rows : [];
+        }
         if (MachineFailoverOperatorPermit::current() === null) return [];
         $pair = self::scope($redis, $machine);
-        if (!$pair || !$pair->allowsWorker()) return [];
+        if (!$pair || !$pair->allowsWorker()) {
+            if (!($ids = self::pair($redis,(int)$machine->id))) return [];
+            $rows = MachineFailoverAcceptedReports::verified($machine,$ids,null,$read);
+            return $ids === self::pair($redis,(int)$machine->id) ? $rows : [];
+        }
         $rows = $pair->reports($read());
         return $pair->matches(self::pair($redis, (int) $machine->id) ?? []) ? $rows : [];
     }
@@ -56,7 +68,14 @@ final class MachineFailoverReportConflict
         if ($requiredReporter !== null && ($redis->get('state:conflict:' . $id) !== '1'
             || !in_array($requiredReporter, self::pair($redis, $id) ?? [], true))) return $rows;
         $pair = self::scope($redis, $machine);
-        if (!$pair) return $rows;
+        if (!$pair) {
+            if ($requiredReporter === null || !($ids = self::pair($redis, $id))) return $rows;
+            $old = array_intersect_key($rows, [$requiredReporter => true]);
+            $delta = MachineFailoverAcceptedReports::verified($machine, $ids, $requiredReporter, fn () => $merge($old, time()));
+            if ($delta) $delta = MachineFailoverAcceptedReports::verified($machine, $ids, $requiredReporter, fn () => $delta);
+            if (($delta[$requiredReporter]['at'] ?? 0) < ($old[$requiredReporter]['at'] ?? 0)) return $rows;
+            return $delta && $ids === self::pair($redis, $id) ? array_replace($rows, $delta) : $rows;
+        }
         if ($pair instanceof MachineFailoverPendingReportPair) {
             // Only a new authenticated packet for this installation may update its own evidence.
             if ($requiredReporter !== $pair->reporter()) return $rows;
@@ -81,5 +100,12 @@ final class MachineFailoverReportConflict
     {
         return array_is_list($ids) && count($ids) === 2 && $ids[0] !== $ids[1]
             && NodeReportSource::installation($ids[0]) !== null && NodeReportSource::installation($ids[1]) !== null;
+    }
+
+    private static function validGroup(array $ids): bool
+    {
+        return array_is_list($ids) && count($ids) >= 3 && count($ids) <= 8
+            && !array_filter($ids,fn ($id) => !is_string($id) || NodeReportSource::installation($id) === null)
+            && count(array_unique($ids)) === count($ids);
     }
 }

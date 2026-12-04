@@ -1,0 +1,155 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\ServerMachine\Cloud;
+
+use App\Models\MachineFailoverExecution;
+use App\Models\MachineFailoverMember as Member;
+use App\Models\MachineFailoverObservation as Observation;
+use App\Models\MachineFailoverPolicy as Policy;
+use App\Models\MachineFailoverService as Service;
+use App\Models\MachineOwnedInstance as Instance;
+use App\Models\MachineProvisionTask as Task;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+/** Machine-only rotation. Never opens a DNS grant or invokes a DNS provider. */
+final class MachineFailoverChildReplacement
+{
+    public const MODE = 'inherited_no_dns_v1';
+
+    public static function is(array $pin): bool { return ($pin['operation'] ?? null) === self::MODE; }
+
+    public function advance(Member $member, object $auto, array $sample): void
+    {
+        $task = null;
+        if ($member->auto_task_id) {
+            $task = Task::query()->useWritePdo()->findOrFail($member->auto_task_id);
+            $pin = $task->payload['pending_source'] ?? [];
+            if (!self::is($pin) || ($pin['member'] ?? null) !== $member->id) throw new CloudException('ownership_mismatch');
+            if (!$task->dispatched_at && ($pin['generation'] !== (int)$auto->generation || ($sample['state'] ?? null) === 'healthy'
+                || in_array($task->status,['failed','cancelled'],true))) {
+                $this->releaseUndispatched($member,$task);
+                return;
+            }
+            if (in_array($task->status, ['needs_review','failed','cancelled'], true)) throw new CloudException($task->reason ?: 'candidate_not_ready');
+        } else {
+            if (($sample['state'] ?? null) !== 'failed' || empty($sample['threshold_reached'])) return;
+            $policy = Policy::query()->findOrFail($member->policy_id);
+            $source = Instance::query()->where('active_policy_id', $policy->id)->firstOrFail();
+            $observation = Observation::query()->where('policy_id', $policy->id)->latest('id')->first();
+            if (!$observation || $observation->id !== ($sample['id'] ?? null)) throw new CloudException('replacement_evidence_changed');
+            $pin = ['operation' => self::MODE, 'service' => $member->service_id, 'service_revision' => (int) $auto->service_revision,
+                'generation' => (int) $auto->generation, 'admin' => (int) $auto->admin_id, 'member' => $member->id,
+                'policy' => $policy->id, 'revision' => $policy->revision, 'source' => $source->id,
+                'id' => substr($policy->slot, strlen(MachineFailoverPendingSource::SLOT_PREFIX)), 'context' => $observation->context_key,
+                'first_failure' => $observation->first_failure_at, 'joined' => $member->auto_joined_at];
+        }
+        MachineFailoverOperatorPermit::pending($pin, function () use ($pin, $task) {
+            if (!$task) {
+                [$policy, $member, $source, $auto] = $this->scope($pin);
+                $this->requireFailure($policy, $member, $source, $auto, $pin);
+                $plan = app(MachineFailoverCredentials::class)->selection($policy)
+                    + $policy->only(['machine_id','slot','region','size','image','monthly_limit_usd'])
+                    + ['panel_origin' => app(ProvisionBootstrap::class)->configuredOrigin(), 'authorized_keys' => []];
+                $id = app(MachineProvisionService::class)->queuePendingSource($plan, $pin)['id'];
+                $task = Task::query()->findOrFail($id);
+            }
+            app(MachineFailoverPendingSource::class)->progress($task, $pin);
+        });
+    }
+
+    private function releaseUndispatched(Member $member, Task $task): void
+    {
+        DB::transaction(function () use ($member,$task) {
+            Service::query()->whereKey($member->service_id)->lockForUpdate()->firstOrFail();
+            $current = Member::query()->whereKey($member->id)->lockForUpdate()->firstOrFail();
+            $row = Task::query()->whereKey($task->id)->lockForUpdate()->firstOrFail();
+            if ($current->auto_task_id !== $row->id || $row->dispatched_at || $row->external_id
+                || !in_array($row->status,['queued','failed','cancelled'],true)) throw new CloudException('task_active');
+            if ($row->status === 'queued') {
+                $row->fill(['status'=>'cancelled','reason'=>'source_changed','finished_at'=>time()])->save();
+                DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id'=>$row->id,'state'=>'cancelled','reason'=>'source_changed','created_at'=>time()]);
+            }
+            $current->auto_task_id = null; $current->save();
+        });
+    }
+
+    /** All writes lock service -> switch -> member; no credential/template from another member. */
+    public function scope(array $pin, bool $lock = false): array
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $svc = Service::query()->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($pin['service']);
+        $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $svc->id)
+            ->when($lock, fn ($q) => $q->lockForUpdate())->first();
+        $member = Member::query()->where('service_id', $svc->id)->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($pin['member']);
+        $policy = Policy::query()->findOrFail($member->policy_id);
+        $source = Instance::query()->where('active_policy_id', $policy->id)->first();
+        if (!self::is($pin) || !$auto || !$auto->enabled || (int) $auto->generation !== $pin['generation']
+            || (int) $auto->admin_id !== $pin['admin'] || (int) $auto->service_revision !== $pin['service_revision']
+            || $svc->revision !== $pin['service_revision'] || !$member->enabled || !$member->auto_joined_at || $member->auto_joined_at !== $pin['joined']
+            || $member->machine_id !== $policy->machine_id || $policy->id !== $pin['policy'] || $member->policy_revision !== $policy->revision
+            || $policy->revision !== $pin['revision'] || $policy->slot !== MachineFailoverPendingSource::slot($pin)
+            || !$policy->isolation_confirmed || !$policy->credential_group_id || !$source || $source->id !== $pin['source']
+            || !$source->resource_id || $source->status !== 'active' || $source->policy_id !== $policy->id || $source->policy_revision !== $policy->revision
+            || $policy->dns_credential_id || $policy->dns_credential_revision || $policy->dns_hostname || $policy->dns_scope || !$policy->failure_threshold
+            || !MachineProvisionProviders::templateSupported($policy->provider, $policy->region, $policy->size, $policy->image)
+            || (Schema::hasTable('v2_machine_failover_dns_slot') && DB::table('v2_machine_failover_dns_slot')->where('member_id',$member->id)->exists())
+            || (Schema::hasTable('v2_machine_owned_dns') && DB::table('v2_machine_owned_dns')->where('policy_id',$policy->id)->exists()))
+            throw new CloudException('initial_source_scope_changed');
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $registry->actor($pin['admin']);
+        if (!hash_equals((string) $auto->context_hash, $registry->fingerprint($registry->snapshot($svc->id, $svc->revision))))
+            throw new CloudException('config_changed');
+        return [$policy, $member, $source, $auto, $svc];
+    }
+
+    private function requireFailure(Policy $policy, Member $member, Instance $source, object $auto, array $pin): void
+    {
+        $now = now()->timestamp;
+        $current = MachineFailoverAcceptedReports::forObservation($policy->id,
+            fn () => app(MachineFailoverObserver::class)->summary($policy, $now));
+        $obs = Observation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->latest('id')->first();
+        if (!$obs || empty($current['evidence_current']) || empty($current['threshold_reached'])
+            || ($current['probe']['context_key'] ?? null) !== $pin['context'] || ($current['probe']['checked_at'] ?? null) !== $obs->checked_at
+            || $obs->state !== 'failed' || $obs->context_key !== $pin['context'] || $obs->installation_id !== $source->installation_id
+            || $obs->valid_until < $now || $obs->first_failure_at !== $pin['first_failure'] || !$obs->threshold_reached
+            || !$obs->first_failure_at || $obs->first_failure_at <= $member->auto_joined_at
+            || $obs->consecutive_failures < $policy->failure_threshold
+            || Observation::query()->where('policy_id',$policy->id)->where('policy_revision',$policy->revision)
+                ->where('context_key',$obs->context_key)->where('installation_id',$source->installation_id)->where('state','failed')
+                ->where('first_failure_at',$obs->first_failure_at)->whereBetween('checked_at',[$obs->first_failure_at,$obs->checked_at])
+                ->where('checked_at','>',(int)$auto->changed_at)
+                ->distinct()->count('checked_at') < $policy->failure_threshold) throw new CloudException('replacement_evidence_changed');
+    }
+
+    public function assertTask(Task $task, array $pin, bool $bind, bool $lock): void
+    {
+        [$policy, $member, $source, $auto, $svc] = $this->scope($pin, $bind || $lock);
+        $plan = $task->payload['plan'];
+        if (!MachineIntentJson::same($task->payload['pending_source'] ?? [], $pin) || $task->slot !== $policy->slot
+            || $task->machine_id !== $policy->machine_id || $task->admin_id !== $pin['admin'] || !$task->installation_id
+            || $task->installation_id === $source->installation_id || ($bind ? $member->auto_task_id !== null : $member->auto_task_id !== $task->id)
+            || !app(MachineFailoverCredentials::class)->owns($policy,$task) || $plan['authorized_keys'] !== [] || $plan['source_ref'] !== []
+            || $plan['machine_id'] !== $policy->machine_id || $plan['slot'] !== $policy->slot
+            || !MachineIntentJson::same(array_intersect_key($plan, $policy->only(['provider','region','size','image'])), $policy->only(['provider','region','size','image'])))
+            throw new CloudException('initial_source_scope_changed');
+        if ($bind || ($lock && !$task->dispatched_at)) {
+            $this->requireFailure($policy,$member,$source,$auto,$pin);
+            $ownership = app(MachineInstanceOwnership::class);
+            $ownership->assertExclusive($policy);
+            if (app(MachineProvisionLimits::class)->policyReached($policy,$task->id)) throw new CloudException('daily_budget_reached');
+            $accounts = app(MachineCloudCredentialHealth::class)->sameAccountIds(\App\Models\MachineCloudAccount::query()->findOrFail($task->account_id));
+            $last = Task::query()->whereIn('account_id',$accounts)->where('id','!=',$task->id)->max('dispatched_at');
+            if ($last && $last + $policy->cooldown_seconds > time()) throw new CloudException('cooldown_active');
+            // Current reads after taking the service lock, even under MySQL REPEATABLE READ.
+            $others = Member::query()->where('service_id',$svc->id)->where('id','!=',$member->id)
+                ->whereNotNull('auto_task_id')->lockForUpdate()->get(['id'])->count();
+            $pending = array_column($svc->pending_members ?? [], 'first_task_id');
+            if ($others + count($pending) >= $svc->max_parallel || (Schema::hasTable('v2_machine_failover_execution')
+                && MachineFailoverExecution::query()->where('service_id',$svc->id)->where('status','running')->lockForUpdate()->first(['id']))) throw new CloudException('task_active');
+        }
+        if ($bind) { $member->auto_task_id = $task->id; $member->save(); }
+    }
+}

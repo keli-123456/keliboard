@@ -19,7 +19,7 @@ final class MachineFailoverPendingReportPair
 
     public static function current(ServerMachine $machine, array $ids): ?self
     {
-        if (count($ids) !== 2 || !MachineFailoverOperatorPermit::enabled() || !$machine->is_active
+        if (count($ids) < 2 || !MachineFailoverOperatorPermit::enabled() || !$machine->is_active
             || !Schema::hasColumn('v2_machine_failover_service', 'pending_members')) return null;
         $services = MachineFailoverMember::query()->useWritePdo()->where('machine_id', $machine->id)->distinct()->pluck('service_id');
         if ($services->count() !== 1) return null;
@@ -37,17 +37,18 @@ final class MachineFailoverPendingReportPair
         try {
             app(MachineFailoverPendingSource::class)->assertTask($t, $pin);
             $peer = app(MachineInstanceOwnership::class)->siblings($machine, null, $service->id)->filter(fn ($i) =>
-                $i->status === 'active' && $i->active_policy_id === $i->policy_id && $i->resource_id
+                (($i->status === 'active' && $i->active_policy_id === $i->policy_id) || $i->status === 'retained') && $i->resource_id
                 && $i->installation_id !== $t->installation_id && in_array($i->installation_id, $ids, true));
         } catch (CloudException) { return null; }
         $ips = array_values(array_filter($t->public_ips ?? [], fn ($ip) => MachineEntryProbe::publicIp($ip) === $ip && !str_contains($ip, ':')));
-        if ($peer->count() !== 1 || count($ips) !== 1 || $peer->first()->ip === $ips[0]) return null;
+        if ($peer->count() !== count($ids)-1 || array_diff($ids, [$t->installation_id], $peer->pluck('installation_id')->all())
+            || $peer->pluck('ip')->unique()->count() !== $peer->count() || count($ips) !== 1 || $peer->contains('ip',$ips[0])) return null;
         return new self($t, $ids, $ips[0], $pin);
     }
 
     public function matches(array $ids): bool
     {
-        return count($ids) === 2 && !array_diff($this->ids, $ids);
+        return count($ids) === count($this->ids) && !array_diff($this->ids, $ids);
     }
 
     public function allowsWorker(): bool
@@ -65,9 +66,14 @@ final class MachineFailoverPendingReportPair
 
     public function reports(array $rows): array
     {
-        $id = $this->reporter(); $r = $rows[$id] ?? []; $v = $r['runtime'] ?? [];
-        if (($r['installation_id'] ?? null) !== $id || ($r['at'] ?? 0) <= $this->task->dispatched_at || $r['at'] > time() + 3
-            || !in_array($this->ip, array_column(array_filter($r['ips'] ?? [], fn ($i) => ($i['observed'] ?? null) === false), 'ip'), true)
+        return self::candidateReport($this->task,$this->ip,$rows);
+    }
+
+    public static function candidateReport(Task $task, string $ip, array $rows): array
+    {
+        $id = $task->installation_id; $r = $rows[$id] ?? []; $v = $r['runtime'] ?? [];
+        if (($r['installation_id'] ?? null) !== $id || ($r['at'] ?? 0) <= $task->dispatched_at || $r['at'] > time() + 3
+            || !in_array($ip, array_column(array_filter($r['ips'] ?? [], fn ($i) => ($i['observed'] ?? null) === false), 'ip'), true)
             || !preg_match('/^[a-f0-9]{64}$/D', $v['binary_sha256'] ?? '') || !is_string($v['version'] ?? null)) return [];
         $release = ServerMachineRelease::query()->useWritePdo()->where('status', ServerMachineRelease::STATUS_ACTIVE)->where('component','kelinode-rs')
             ->where('platform','linux-x86_64')->where('binary_sha256',$v['binary_sha256'])->where('version',$v['version'])->exists();

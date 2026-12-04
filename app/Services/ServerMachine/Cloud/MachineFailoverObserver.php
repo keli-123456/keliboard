@@ -34,7 +34,10 @@ class MachineFailoverObserver
     {
         $result = ['enabled' => config('machine_failover.observe_enabled') === true, 'policies_checked' => 0, 'errors' => 0, 'executed' => false];
         if (!$result['enabled'] || !$this->available()) return $result;
-        foreach (Policy::query()->orderBy('id')->limit(100)->pluck('id') as $id) {
+        $policies = Policy::query();
+        if (Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at'))
+            $policies->whereNotIn('id', Member::query()->whereNotNull('auto_joined_at')->select('policy_id'));
+        foreach ($policies->orderBy('id')->limit(100)->pluck('id') as $id) {
             try { $this->observe($id); $result['policies_checked']++; }
             catch (\Throwable) { $result['errors']++; }
         }
@@ -58,7 +61,9 @@ class MachineFailoverObserver
         if (!$this->available()) throw new CloudException('migration_required');
         $result = ['policies_checked' => 0, 'errors' => 0, 'executed' => false];
         $ids = Policy::query()
-            ->whereIn('id', Member::query()->where('enabled', true)->select('policy_id'))
+            ->whereIn('id', Member::query()->where('enabled', true)
+                ->when(Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at'), fn ($q) => $q->whereNull('auto_joined_at'))
+                ->select('policy_id'))
             ->whereIn('id', MachineOwnedInstance::query()->whereNotNull('active_policy_id')->select('active_policy_id'))
             ->orderBy('id')->limit(100)->pluck('id');
         foreach ($ids as $id) {
@@ -179,8 +184,10 @@ class MachineFailoverObserver
         if (!Schema::hasTable('v2_machine_owned_instance') || !Schema::hasTable('v2_machine_failover_member')) return false;
         $active = MachineOwnedInstance::query()->where('active_policy_id', $policy->id)->where('policy_revision', $policy->revision)
             ->where('status', 'active')->exists();
-        if (!$active || !Member::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->where('enabled', true)->exists())
-            return false;
+        $member = $active ? Member::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->where('enabled', true)->first() : null;
+        if (!$member) return false;
+        if ($member->auto_joined_at !== null && !DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()
+            ->where('service_id', $member->service_id)->where('enabled', true)->exists()) return false;
         if (MachineFailoverSourceAdmission::managed($policy)) return true;
         if (!str_starts_with($policy->slot, 'independent:') || !Schema::hasTable('v2_machine_provision_task')) return false;
         // A later healthy replacement keeps collecting for the same seeded member.
@@ -225,6 +232,9 @@ class MachineFailoverObserver
         $result['ipv4'] = array_keys($ips);
         $result['installation_id'] = $id;
         $context = [$policy->revision, $config['revision'], $id, array_keys($ips)];
+        $joined = Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at')
+            ? Member::query()->where('policy_id', $policy->id)->value('auto_joined_at') : null;
+        if ($joined !== null) $context[] = ['auto_joined_at' => (int) $joined];
         if (MachineFailoverSourceAdmission::managed($policy)) {
             $runtime = $row['runtime'] ?? [];
             $session = $runtime['observation_session'] ?? null;
@@ -239,6 +249,7 @@ class MachineFailoverObserver
         if (!$config['enabled']) return array_replace($result, ['reason' => 'probe_disabled']);
         $raw = $this->probe->normalizeReport($row['entry_probe'] ?? null);
         if (!$raw || $raw['revision'] !== $config['revision'] || $raw['state'] !== 'ready') return array_replace($result, ['reason' => 'probe_unknown']);
+        if ($joined !== null && $raw['checked_at'] <= $joined) return array_replace($result, ['reason' => 'awaiting_new_probe']);
         if ($raw['checked_at'] > $now) return array_replace($result, ['reason' => 'probe_clock_skew']);
         $snapshot = $this->probe->snapshot($row + ['entry_probe_installation_id' => $id], $now);
         if ($snapshot['checked_at'] === null || $snapshot['valid_until'] < $now) return array_replace($result, ['reason' => 'probe_stale']);

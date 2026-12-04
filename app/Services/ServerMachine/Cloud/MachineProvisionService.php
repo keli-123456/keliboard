@@ -97,7 +97,10 @@ class MachineProvisionService
 
     public function queuePendingSource(array $input, array $pin): array
     {
-        return $this->enqueue($input, substr(hash('sha256', 'first:' . $pin['id'] . ':' . $pin['revision']), 0, 32), $pin['admin'], pending: $pin);
+        $identity = MachineFailoverChildReplacement::is($pin)
+            ? MachineIntentJson::encode(['replace', $pin['member'], $pin['source'], $pin['generation'], $pin['context'], $pin['first_failure']])
+            : 'first:' . $pin['id'] . ':' . $pin['revision'];
+        return $this->enqueue($input, substr(hash('sha256', $identity), 0, 32), $pin['admin'], pending: $pin);
     }
 
     private function enqueue(array $input, string $requestId, int $admin, ?int $replacementPlan = null, ?array $isolated = null,
@@ -158,7 +161,7 @@ class MachineProvisionService
             if (isset($plan['credential_pool'])) app(MachineFailoverCredentials::class)->assertPlan($plan);
             $replacement = $replacementPlan === null ? null : app(MachineReplacementService::class)->validate($replacementPlan, $plan);
             if ($attempt) app(MachineReplacementService::class)->validate($member->plan_id, $plan, null, $attempt);
-            if ($replacementPlan === null && $attempt === null && Schema::hasTable('v2_machine_replacement_task')
+            if ($replacementPlan === null && $attempt === null && !MachineFailoverChildReplacement::is($pending ?? []) && Schema::hasTable('v2_machine_replacement_task')
                 && \App\Models\MachineFailoverPolicy::query()->where('slot', $plan['slot'])
                     ->whereIn('id', \App\Models\MachineOwnedInstance::query()->whereNotNull('active_policy_id')->select('active_policy_id'))->exists()) {
                 throw new CloudException('replacement_required');
@@ -192,7 +195,8 @@ class MachineProvisionService
                 if ($pending !== null) {
                     app(MachineFailoverPendingSource::class)->assertTask($task, $pending, bind: true);
                     DB::table('v2_machine_provision_step')->insert(['task_id' => $id,
-                        'state' => MachineFailoverPendingSource::STEP, 'reason' => '', 'created_at' => time()]);
+                        'state' => MachineFailoverChildReplacement::is($pending) ? 'member_no_dns_replacement' : MachineFailoverPendingSource::STEP,
+                        'reason' => '', 'created_at' => time()]);
                 }
                 if ($isolated !== null) app(MachineIsolatedAcceptance::class)->assertTask($task);
                 if ($initial !== null) {

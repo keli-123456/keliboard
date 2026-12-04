@@ -150,6 +150,11 @@ class MachineFailoverNativeBridge
             }
             $handoverExpiry = $handoverGrantId === null ? null
                 : app(MachineFailoverHandover::class)->assertStart($handoverGrantId, $service, $revision, $releaseId, $admin);
+            if (Schema::hasColumn('v2_machine_failover_member','auto_task_id')) {
+                \App\Models\MachineFailoverService::query()->whereKey($service)->lockForUpdate()->firstOrFail();
+                if (\App\Models\MachineFailoverMember::query()->where('service_id',$service)->whereNotNull('auto_task_id')->lockForUpdate()->first())
+                    throw new CloudException('run_active');
+            }
             if (Execution::query()->where('service_id', $service)->where('status', 'running')->exists()) throw new CloudException('run_active');
             $sources = [];
             if (!empty($snapshot['dns_sets'])) {

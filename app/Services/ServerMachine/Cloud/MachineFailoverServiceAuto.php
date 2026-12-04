@@ -6,6 +6,7 @@ namespace App\Services\ServerMachine\Cloud;
 
 use App\Jobs\MachineFailoverServiceAutoCheckJob;
 use App\Models\MachineFailoverExecution;
+use App\Models\MachineFailoverMember;
 use App\Models\MachineFailoverObservation;
 use App\Models\MachineFailoverPlan;
 use App\Models\MachineFailoverService;
@@ -127,6 +128,21 @@ final class MachineFailoverServiceAuto
             $scopeVerified = true;
             $observer = app(MachineFailoverObserver::class);
             $qualified = [];
+            if (Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at')) {
+                try { app(MachineFailoverPendingSource::class)->enrollUntouched($row); }
+                catch (CloudException) { $reason = 'member_enrollment_unverified'; }
+                $inherited = MachineFailoverMember::query()->useWritePdo()->where('service_id', $service)
+                    ->where('enabled', true)->whereNotNull('auto_joined_at')->orderBy('id')->get();
+                foreach ($inherited as $child) {
+                    try {
+                        $sample = MachineFailoverAcceptedReports::forObservation($child->policy_id,
+                            fn () => $observer->observeRegistered($child->policy_id));
+                        app(MachineFailoverChildReplacement::class)->advance($child, $row, $sample);
+                    } catch (CloudException $error) {
+                        $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
+                    }
+                }
+            }
             foreach ($snapshot['members'] as $member) {
                 try { $sample = $observer->observeRegistered($member['policy_id']); }
                 catch (CloudException $error) {
@@ -137,7 +153,9 @@ final class MachineFailoverServiceAuto
                 if (($sample['state'] ?? null) !== 'failed' || empty($sample['threshold_reached'])) continue;
                 $qualified[] = $member['policy_id'];
             }
-            if ($qualified && !MachineFailoverExecution::query()->where('service_id', $row->service_id)->where('status', 'running')->exists()) {
+            if ($qualified && !(Schema::hasColumn('v2_machine_failover_member','auto_task_id')
+                && MachineFailoverMember::query()->where('service_id',$service)->whereNotNull('auto_task_id')->exists())
+                && !MachineFailoverExecution::query()->where('service_id', $row->service_id)->where('status', 'running')->exists()) {
                 $report = app(MachineFailoverShadow::class)->report($service, (int) $row->service_revision, (int) $row->admin_id);
                 foreach ($report['members'] as $member) {
                     if (!in_array($member['policy_id'], $qualified, true)) continue;

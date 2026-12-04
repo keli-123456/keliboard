@@ -1,0 +1,109 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\ServerMachine\Cloud;
+
+use App\Models\MachineCloudResource;
+use App\Models\MachineFailoverMember;
+use App\Models\MachineOwnedInstance;
+use App\Models\MachineProvisionTask;
+use App\Models\ServerMachine;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+/** Read scope for a first instance after acceptance. Never an operator/dispatch permit. */
+final class MachineFailoverAcceptedReports
+{
+    private static ?int $reading = null;
+
+    public static function forObservation(int $policy, callable $read): mixed
+    {
+        if (!app()->runningInConsole() || self::$reading !== null) throw new CloudException('observation_scope_changed');
+        self::$reading = $policy;
+        try { return $read(); } finally { self::$reading = null; }
+    }
+
+    public static function reading(): ?int { return self::$reading; }
+
+    /** Recognize a shared machine only if every observed installation has an independent owner or a bound intent. */
+    public static function recognized(ServerMachine $machine, array $ids): bool
+    {
+        return self::roster($machine,$ids) !== null;
+    }
+
+    private static function roster(ServerMachine $machine, array $ids): ?array
+    {
+        if (!MachineFailoverOperatorPermit::enabled() || !$machine->is_active || count($ids) < 2 || count($ids) > 8
+            || count(array_unique($ids)) !== count($ids) || !Schema::hasColumn('v2_machine_failover_member','auto_task_id')) return null;
+        $members = MachineFailoverMember::query()->useWritePdo()->where('machine_id', $machine->id)->get();
+        if (!$members->contains(fn ($m) => $m->enabled && $m->auto_joined_at !== null)) return null;
+        if ($members->pluck('service_id')->unique()->count() !== 1) return null;
+        $service = $members->first()->service_id;
+        if (!DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $service)->where('enabled', true)->exists()) return null;
+        try {
+            $known = app(MachineInstanceOwnership::class)->siblings($machine, null, $service);
+        } catch (CloudException) { return null; }
+        if (MachineCloudResource::query()->useWritePdo()->where('machine_id', $machine->id)
+            ->whereNotIn('id', $known->pluck('resource_id')->filter())->exists()) return null;
+        $allowed = $known->filter(fn ($i) => $i->resource_id && in_array($i->status,['active','retained'],true))->pluck('installation_id');
+        $tasks = MachineProvisionTask::query()->useWritePdo()->whereIn('id',$members->pluck('auto_task_id')->filter())
+            ->whereNotNull('dispatched_at')->get();
+        foreach ($tasks as $task) {
+            $member = $members->firstWhere('auto_task_id',$task->id);
+            $pin = $task->payload['pending_source'] ?? [];
+            if (!$member || !MachineFailoverChildReplacement::is($pin) || ($pin['member'] ?? null) !== $member->id
+                || ($pin['service'] ?? null) !== $service || $task->machine_id !== $machine->id
+                || !hash_equals($task->machine_authority,hash('sha256',(string)$machine->token))) return null;
+            $allowed->push($task->installation_id);
+        }
+        // A newly issued first instance can overlap two or more already accepted siblings.
+        $pending = \App\Models\MachineFailoverService::query()->useWritePdo()->find($service)?->pending_members ?? [];
+        foreach ($pending as $entry) {
+            if (!isset($entry['first_task_id']) || $entry['policy']['machine_id'] !== $machine->id) continue;
+            $task = MachineProvisionTask::query()->useWritePdo()->find($entry['first_task_id']);
+            if ($task && $task->dispatched_at && $task->machine_id === $machine->id && $task->slot === MachineFailoverPendingSource::slot($entry)
+                && ($task->payload['pending_source']['service'] ?? null) === $service
+                && hash_equals($task->machine_authority,hash('sha256',(string)$machine->token))) $allowed->push($task->installation_id);
+        }
+        if ($allowed->unique()->count() !== $allowed->count() || array_diff($ids,$allowed->all())) return null;
+        return [$members,$known,$tasks,$service];
+    }
+
+    /** Return only the named reporter, never a sibling's last good receipt. */
+    public static function verified(ServerMachine $machine, array $ids, ?string $publisher, callable $read): array
+    {
+        $roster = self::roster($machine,$ids);
+        if (!$roster) return [];
+        [$members,$known,$tasks,$service] = $roster;
+        foreach ($tasks as $t) {
+            $pin = $t->payload['pending_source'];
+            if ($publisher === null ? (self::$reading !== null || MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true)
+                : $publisher !== $t->installation_id) continue;
+            if (!in_array($t->installation_id,$ids,true) || !$t->external_id || !$t->provider_created_at || $t->deadline_at <= time()
+                || $t->bootstrap_state !== 'succeeded' || $t->bootstrap_at < $t->dispatched_at || in_array($t->status,['failed','cancelled','needs_review','accepted'],true)) return [];
+            try { app(MachineFailoverChildReplacement::class)->assertTask($t,$pin,false,false); } catch (CloudException) { return []; }
+            $ips = array_values(array_filter($t->public_ips ?? [],fn ($ip) => \App\Services\ServerMachine\MachineEntryProbe::publicIp($ip) === $ip && !str_contains($ip,':')));
+            if (count($ips) !== 1 || $known->contains('ip',$ips[0])) return [];
+            return MachineFailoverPendingReportPair::candidateReport($t,$ips[0],$read());
+        }
+        if ($publisher === null && self::$reading === null) return [];
+        $owned = $known->filter(fn ($i) => $i->resource_id && $i->status === 'active' && $i->active_policy_id === $i->policy_id);
+        if ($owned->pluck('ip')->unique()->count() !== $owned->count()) return [];
+        $i = $publisher !== null ? $owned->firstWhere('installation_id', $publisher) : $owned->firstWhere('policy_id', self::$reading);
+        if (!$i instanceof MachineOwnedInstance || !in_array($i->installation_id,$ids,true)) return [];
+        $member = $members->firstWhere('policy_id', $i->policy_id);
+        if (!$member || !$member->enabled || !$member->auto_joined_at || $member->policy_revision !== $i->policy_revision) return [];
+        $task = MachineProvisionTask::query()->useWritePdo()->find($i->task_id);
+        $pin = $task?->payload['pending_source'] ?? [];
+        if (!$task || $task->status !== 'accepted' || ($pin['service'] ?? null) !== $service || !is_string($pin['id'] ?? null)
+            || $task->slot !== MachineFailoverPendingSource::slot($pin) || ($task->evidence['first_resource_id'] ?? null) !== $i->resource_id
+            || ($task->evidence['ipv4_probe'] ?? null) !== 'reachable') return [];
+        $id = $i->installation_id; $row = $read()[$id] ?? [];
+        if (($row['installation_id'] ?? null) !== $id || !is_int($row['at'] ?? null) || $row['at'] < $member->auto_joined_at
+            || $row['at'] > time() + 3 || ($row['runtime']['version'] ?? null) !== $i->version
+            || !$i->binary_sha256 || !$i->version || ($row['runtime']['binary_sha256'] ?? null) !== $i->binary_sha256
+            || !in_array($i->ip, array_column(array_filter($row['ips'] ?? [], fn ($ip) => ($ip['observed'] ?? null) === false), 'ip'), true)) return [];
+        return [$id => $row];
+    }
+}

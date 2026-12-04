@@ -71,18 +71,78 @@ final class MachineFailoverPendingSource
         if (!$pin || !$task->dispatched_at || (in_array($task->status, Task::TERMINAL, true) && $task->status !== 'awaiting_acceptance')) return;
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $pin['service'])->first();
         if (!$auto || !$auto->enabled) return;
-        $pin = $this->currentPin($pin, $auto);
+        if (!MachineFailoverChildReplacement::is($pin)) $pin = $this->currentPin($pin, $auto);
         MachineFailoverOperatorPermit::pending($pin, fn () => $this->progress($task, $pin));
     }
 
-    private function progress(Task $task, array $pin): void
+    public function progress(Task $task, array $pin): void
     {
+        if (MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true) throw new CloudException('initial_source_not_authorized');
         $this->assertTask($task, $pin);
         app(MachineProvisionService::class)->process($task->id);
         if ($task->refresh()->status === 'awaiting_acceptance') $this->ready($task, $pin);
     }
 
     public static function slot(array $pin): string { return self::SLOT_PREFIX . $pin['id']; }
+
+    /** Enroll one already accepted first instance. No scan, cloud, queue or DNS side effects. */
+    public function enrollUntouched(object $auto): void
+    {
+        $rows = MachineFailoverMember::query()->where('service_id',$auto->service_id)->where('enabled',false)
+            ->whereNull('auto_joined_at')->whereColumn('updated_at','created_at')->where('policy_revision',1)
+            ->whereIn('policy_id',Policy::query()->select('id')->where('slot','like',self::SLOT_PREFIX.'%'))->get();
+        foreach ($rows as $member) {
+            $instance = MachineOwnedInstance::query()->where('active_policy_id',$member->policy_id)->where('status','active')->first();
+            $task = $instance ? Task::query()->find($instance->task_id) : null;
+            if ($task && $task->external_id && ($task->payload['pending_source']['service_revision'] ?? null) === (int)$auto->service_revision)
+                $this->joinAccepted($member->service_id,$member->id,$task->id,$task->external_id,(int)$auto->generation,true);
+        }
+    }
+
+    public function joinAccepted(int $service, int $memberId, string $taskId, string $external, int $generation, bool $naturalScan = false): void
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $registry->locked(fn () => DB::transaction(function () use ($service, $memberId, $taskId, $external, $generation, $registry, $naturalScan) {
+            $svc = Service::query()->lockForUpdate()->findOrFail($service);
+            $auto = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $service)->lockForUpdate()->first();
+            if (!$auto || !$auto->enabled || (int) $auto->generation !== $generation || (int) $auto->service_revision !== $svc->revision
+                || !hash_equals((string) $auto->context_hash, $registry->fingerprint($registry->snapshot($service, $svc->revision))))
+                throw new CloudException('config_changed');
+            $registry->actor((int) $auto->admin_id);
+            $member = MachineFailoverMember::query()->where('service_id', $service)->lockForUpdate()->findOrFail($memberId);
+            $policy = Policy::query()->lockForUpdate()->findOrFail($member->policy_id);
+            $task = Task::query()->lockForUpdate()->findOrFail($taskId);
+            $pin = $task->payload['pending_source'] ?? [];
+            $machine = ServerMachine::query()->findOrFail($member->machine_id);
+            if (!$machine->is_active || $task->status !== 'accepted' || $task->external_id !== $external
+                || !$external || ($pin['service'] ?? null) !== $service || !is_string($pin['id'] ?? null)
+                || $task->machine_id !== $member->machine_id || $policy->machine_id !== $member->machine_id
+                || $policy->slot !== self::slot($pin) || $task->slot !== $policy->slot || $member->policy_revision !== $policy->revision
+                || $policy->revision !== 1 || $policy->dns_credential_id || $policy->dns_hostname
+                || $task->bootstrap_state !== 'succeeded' || ($task->evidence['ipv4_probe'] ?? null) !== 'reachable'
+                || count(array_unique($task->evidence['first_report_times'] ?? [])) < 3)
+                throw new CloudException('initial_source_scope_changed');
+            $active = app(MachineInstanceOwnership::class)->siblings($machine, null, $service)
+                ->first(fn ($i) => $i->active_policy_id === $policy->id && $i->status === 'active' && $i->task_id === $taskId);
+            if (!$active || $active->policy_revision !== $policy->revision || !$active->resource_id
+                || ($task->evidence['first_resource_id'] ?? null) !== $active->resource_id) throw new CloudException('ownership_mismatch');
+            if ($member->auto_joined_at !== null && $member->enabled) return;
+            if ($member->auto_joined_at !== null || $member->enabled || $member->getRawOriginal('updated_at') !== $member->getRawOriginal('created_at'))
+                throw new CloudException('member_configuration_changed');
+            if ($naturalScan) {
+                // This enrolls monitoring only. No pre-enrollment failures may authorize a replacement.
+                $times = $task->evidence['first_report_times'];
+                if ($pin['service_revision'] !== $svc->revision || count($times) !== 3 || !array_is_list($times)
+                    || !($task->dispatched_at < $times[0] && $times[0] < $times[1] && $times[1] < $times[2]
+                        && $times[2] <= $task->finished_at && $task->evidence['first_ipv4_checked_at'] > $task->dispatched_at
+                        && $task->evidence['first_ipv4_checked_at'] <= $task->finished_at)) throw new CloudException('reports_not_ready');
+            } else app(MachineAcceptanceEvidence::class)->capture($active, $policy);
+            $member->auto_joined_at = time();
+            $member->enabled = true;
+            $member->save();
+        }));
+    }
 
     /** Recheck under the service row lock at both intent creation and the durable POST boundary. */
     private function entry(array $pin, bool $lock = false): array
@@ -108,6 +168,10 @@ final class MachineFailoverPendingSource
 
     public function assertTask(Task $task, array $pin, bool $bind = false, bool $lock = false): void
     {
+        if (MachineFailoverChildReplacement::is($pin)) {
+            app(MachineFailoverChildReplacement::class)->assertTask($task,$pin,$bind,$lock);
+            return;
+        }
         [$svc, $row] = $this->entry($pin, $bind || $lock);
         $template = $row['policy']; $plan = $task->payload['plan'];
         $stored = $task->payload['pending_source'] ?? [];
@@ -123,7 +187,9 @@ final class MachineFailoverPendingSource
             if ($plan[$key] !== $template[$key]) throw new CloudException('initial_source_scope_changed');
         if ($bind || ($lock && !$task->dispatched_at)) {
             $others = array_diff(array_column($svc->pending_members, 'first_task_id'), [$task->id]);
-            if (Task::query()->whereIn('id', $others)->whereNotIn('status', ['accepted','failed','cancelled'])->count() >= $svc->max_parallel
+            $rotations = Schema::hasColumn('v2_machine_failover_member','auto_task_id')
+                ? MachineFailoverMember::query()->where('service_id',$svc->id)->whereNotNull('auto_task_id')->count() : 0;
+            if ($rotations + Task::query()->whereIn('id', $others)->whereNotIn('status', ['accepted','failed','cancelled'])->count() >= $svc->max_parallel
                 || (Schema::hasTable('v2_machine_failover_execution') && MachineFailoverExecution::query()
                     ->where('service_id', $svc->id)->where('status', 'running')->exists())) throw new CloudException('task_active');
         }
@@ -140,7 +206,7 @@ final class MachineFailoverPendingSource
         $pin = $task->payload['pending_source'];
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $pin['service'])->first();
         if (!$task->dispatched_at || !$auto || !$auto->enabled) throw new CloudException('invalid_callback');
-        $this->assertTask($task, $this->currentPin($pin, $auto));
+        $this->assertTask($task, MachineFailoverChildReplacement::is($pin) ? $pin : $this->currentPin($pin, $auto));
     }
 
     private function currentPin(array $pin, object $auto): array
@@ -158,7 +224,7 @@ final class MachineFailoverPendingSource
             Service::query()->lockForUpdate()->findOrFail($serviceId);
             $task = Task::query()->lockForUpdate()->findOrFail($taskId);
             $pin = $task->payload['pending_source'] ?? [];
-            if (($pin['service'] ?? null) !== $serviceId || ($pin['id'] ?? null) !== $child || ($pin['admin'] ?? null) !== $admin
+            if (MachineFailoverChildReplacement::is($pin) || ($pin['service'] ?? null) !== $serviceId || ($pin['id'] ?? null) !== $child || ($pin['admin'] ?? null) !== $admin
                 || $externalId === '' || $task->external_id !== $externalId || !self::timedOut($task)
                 || isset($task->evidence['first_receipt_review'])) throw new CloudException('initial_source_scope_changed');
             $this->assertTask($task, $pin, lock: true);
@@ -180,7 +246,7 @@ final class MachineFailoverPendingSource
     public static function reviewActive(Task $task, array $pin): bool
     {
         $grant = $task->evidence['first_receipt_review'] ?? [];
-        return self::timedOut($task) && ($grant['task'] ?? null) === $task->id && ($grant['external'] ?? null) === $task->external_id
+        return !MachineFailoverChildReplacement::is($pin) && self::timedOut($task) && ($grant['task'] ?? null) === $task->id && ($grant['external'] ?? null) === $task->external_id
             && ($grant['installation'] ?? null) === $task->installation_id && ($grant['opened_at'] ?? PHP_INT_MAX) <= time()
             && ($grant['until'] ?? 0) > time() && $grant['until'] <= $grant['opened_at'] + 600
             && hash_equals(hash('sha256', MachineIntentJson::encode($pin)), $grant['pin'] ?? '');
@@ -211,7 +277,13 @@ final class MachineFailoverPendingSource
             $this->assertTask($row, $pin, lock: true);
             if (($review ? !self::reviewActive($row, $pin) : ($row->status !== 'awaiting_acceptance' || time() >= $row->deadline_at)) || $row->bootstrap_state !== 'succeeded')
                 throw new CloudException('candidate_not_ready');
-            [$svc, $entry] = $this->entry($pin);
+            if ($row->external_id !== $task->external_id || $row->provider_created_at !== $task->provider_created_at
+                || $row->account_id !== $task->account_id || $row->account_revision !== $task->account_revision
+                || $row->installation_id !== $task->installation_id || $row->public_ips !== $task->public_ips)
+                throw new CloudException('identity_changed');
+            $rotation = MachineFailoverChildReplacement::is($pin);
+            if ($rotation) [$policy, $member, $source] = app(MachineFailoverChildReplacement::class)->scope($pin, true);
+            else [$svc, $entry] = $this->entry($pin);
             $machine = ServerMachine::query()->findOrFail($row->machine_id);
             $report = app(MachineAddressInventory::class)->snapshots([$machine], true)[$machine->id][$row->installation_id] ?? [];
             $runtime = $report['runtime'] ?? [];
@@ -219,25 +291,44 @@ final class MachineFailoverPendingSource
                 ->where('platform', 'linux-x86_64')->where('version', $runtime['version'] ?? '')->where('binary_sha256', $runtime['binary_sha256'] ?? '')->first();
             $ips = array_values(array_filter($row->public_ips, fn ($ip) => MachineEntryProbe::publicIp($ip) === $ip && !str_contains($ip, ':')));
             if (!$release || count($ips) !== 1) throw new CloudException('source_identity_unverified');
-            $policy = new Policy($entry['policy'] + ['slot' => $row->slot, 'machine_authority' => $row->machine_authority,
-                'updated_by' => $pin['admin'], 'revision' => 1, 'monthly_limit_usd' => 0]);
-            $policy->isolation_confirmed = true;
-            $instance = new MachineOwnedInstance(['task_id' => $row->id, 'installation_id' => $row->installation_id, 'policy_revision' => 1,
+            if (!$rotation) {
+                $policy = new Policy($entry['policy'] + ['slot' => $row->slot, 'machine_authority' => $row->machine_authority,
+                    'updated_by' => $pin['admin'], 'revision' => 1, 'monthly_limit_usd' => 0]);
+                $policy->isolation_confirmed = true;
+            }
+            $instance = new MachineOwnedInstance(['task_id' => $row->id, 'installation_id' => $row->installation_id, 'policy_revision' => $policy->revision,
                 'release_id' => $release->id, 'binary_sha256' => $release->binary_sha256, 'version' => $release->version, 'ip' => $ips[0]]);
             $acceptance = app(MachineAcceptanceEvidence::class)->capture($instance, $policy);
-            if ($review && !self::reviewActive($row, $pin)) throw new CloudException('deadline');
-            $policy->save();
-            // This is a new source, not a grant to expand the existing DNS/execution scope.
-            MachineFailoverMember::query()->create(['service_id' => $svc->id, 'policy_id' => $policy->id, 'policy_revision' => 1,
-                'machine_id' => $machine->id, 'name' => $policy->name, 'enabled' => false,
-                'priority' => min(100, 1 + (int) MachineFailoverMember::query()->where('service_id', $svc->id)->max('priority'))]);
+            if ($review ? !self::reviewActive($row, $pin) : time() >= $row->deadline_at) throw new CloudException('deadline');
             $ownership = app(MachineInstanceOwnership::class);
+            if ($rotation) {
+                $ownership->assertExclusive($policy,$instance->installation_id);
+                $known = $ownership->siblings($machine,null,$pin['service']);
+                if ($known->contains('installation_id',$instance->installation_id) || $known->contains('ip',$instance->ip)
+                    || \App\Models\MachineCloudResource::query()->whereIn('id',$known->pluck('resource_id'))->where('provider',$policy->provider)
+                        ->where('external_id',$row->external_id)->exists())
+                    throw new CloudException('ownership_mismatch');
+                if (MachineOwnedInstance::query()->whereKey($source->id)->where('active_policy_id',$policy->id)->where('status','active')
+                    ->update(['active_policy_id' => null, 'status' => 'retained']) !== 1) throw new CloudException('source_changed');
+                $member->auto_task_id = null;
+                $member->save();
+            } else {
+                $policy->save();
+                // Inherit service checks, not a sibling's DNS or handover grant.
+                $inherit = Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at');
+                $member = new MachineFailoverMember(['service_id' => $svc->id, 'policy_id' => $policy->id, 'policy_revision' => 1,
+                    'machine_id' => $machine->id, 'name' => $policy->name, 'enabled' => $inherit,
+                    'priority' => min(100, 1 + (int) MachineFailoverMember::query()->where('service_id', $svc->id)->max('priority'))]);
+                if ($inherit) $member->auto_joined_at = time();
+                $member->save();
+                $svc->pending_members = array_values(array_filter($svc->pending_members, fn ($item) => $item['id'] !== $pin['id'])) ?: null;
+                $svc->save();
+            }
             $resource = $ownership->register($policy, $instance, $row);
             $instance->fill(['resource_id' => $resource->id, 'policy_id' => $policy->id, 'active_policy_id' => $policy->id, 'status' => 'active'])->save();
-            $svc->pending_members = array_values(array_filter($svc->pending_members, fn ($item) => $item['id'] !== $pin['id'])) ?: null;
-            $svc->save();
             $ownership->assertExclusive($policy);
             $row->fill(['status' => 'accepted', 'reason' => null, 'finished_at' => time(), 'evidence' => array_replace($row->evidence ?? [],
+                ($rotation ? ['replaced_source_id' => $source->id] : []) +
                 ['first_resource_id' => $resource->id, 'ipv4_probe' => 'reachable', 'first_report_times' => $acceptance['first_report_times'],
                     'first_ipv4_checked_at' => $acceptance['first_ipv4_checked_at'],
                     'reports' => ['ready' => true, 'agent' => 'fresh', 'nodes' => ($acceptance['mode'] ?? null) === 'agent_only' ? 'not_bound' : 'fresh']])])->save();

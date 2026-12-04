@@ -237,6 +237,27 @@ class MachineFailoverObserverTest extends TestCase
         $this->assertSame(0, MachineProvisionTask::query()->count()); Http::assertNothingSent(); Bus::assertNothingDispatched();
     }
 
+    public function test_inherited_member_counts_only_distinct_probes_after_its_own_join_time(): void
+    {
+        (require base_path('database/migrations/2026_11_07_140000_create_machine_failover_services.php'))->up();
+        (require base_path('database/migrations/2026_12_04_000001_add_failover_member_auto_enrollment.php'))->up();
+        $this->policy->update(['failure_threshold' => 3]);
+        $this->report(); self::assertSame(1, $this->observe()['consecutive_failures']);
+        DB::table('v2_machine_failover_member')->insert(['service_id' => 4, 'policy_id' => $this->policy->id,
+            'policy_revision' => 1, 'machine_id' => $this->machine->id, 'name' => 'independent',
+            'enabled' => true, 'priority' => 2, 'auto_joined_at' => $this->clock,
+            'created_at' => $this->clock, 'updated_at' => $this->clock]);
+        self::assertSame('awaiting_new_probe', $this->observe()['reason']);
+        for ($count = 1; $count <= 3; $count++) {
+            $this->tick(); $this->report(); $sample = $this->observe();
+            self::assertSame($count, $sample['consecutive_failures']);
+            self::assertSame($count === 3, $sample['threshold_reached']);
+            self::assertSame($sample['id'], $this->observe()['id']);
+        }
+        self::assertSame(1, Plan::query()->count()); self::assertSame(0, MachineProvisionTask::query()->count());
+        Http::assertNothingSent(); Bus::assertNothingDispatched();
+    }
+
     public function test_distinct_failed_rounds_make_one_blocked_plan_and_recovery_closes_it(): void
     {
         $this->trigger(); $last = Observation::query()->latest('id')->first(); $plan = Plan::query()->firstOrFail();

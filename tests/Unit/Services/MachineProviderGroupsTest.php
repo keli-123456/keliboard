@@ -234,8 +234,11 @@ class MachineProviderGroupsTest extends TestCase
     {
         foreach (['2026_11_07_140000_create_machine_failover_services', '2026_12_03_230000_scope_failover_members_to_independent_policies',
             '2026_12_03_230001_add_failover_pending_member_templates', '2026_12_03_000001_create_machine_failover_service_auto',
-            '2026_12_03_000003_add_machine_failover_check_timing', '2026_11_07_160000_create_machine_credential_health'] as $name)
+            '2026_12_03_000003_add_machine_failover_check_timing', '2026_11_07_160000_create_machine_credential_health',
+            '2026_11_06_040000_create_machine_failover_observations'] as $name)
             (require base_path("database/migrations/$name.php"))->up();
+        if ($scenario === 'receipt_review')
+            (require base_path('database/migrations/2026_12_04_000001_add_failover_member_auto_enrollment.php'))->up();
         config(['machine_failover.operator_enabled' => true,
             'queue.connections.redis_failover' => ['driver' => 'redis', 'retry_after' => 90, 'block_for' => null]]);
         $registry = app(MachineFailoverServiceRegistry::class);
@@ -272,7 +275,11 @@ class MachineProviderGroupsTest extends TestCase
         $tick(); self::assertSame(0, Task::query()->count());
         $auto->update(['enabled' => true, 'generation' => 1, 'service_revision' => $a['revision'], 'context_hash' => $registry->fingerprint($scope)]);
         $observer = $this->createMock(MachineFailoverObserver::class);
-        $observer->method('observeRegistered')->with($a['members'][0]['policy_id'])->willReturn(['state' => 'healthy', 'threshold_reached' => false]);
+        $checked = []; $failedChild = null;
+        $observer->method('observeRegistered')->willReturnCallback(function ($id) use (&$checked, &$failedChild) {
+            $checked[] = $id;
+            return ['state' => $id === $failedChild ? 'failed' : 'healthy', 'threshold_reached' => $id === $failedChild];
+        });
         app()->instance(MachineFailoverObserver::class, $observer);
         $limits = $this->getMockBuilder(MachineProvisionLimits::class)->onlyMethods(['assertDispatch'])->getMock();
         $limits->method('assertDispatch')->willReturnCallback(fn ($acct, $task) => $limits->assertAvailable($acct, $task->id));
@@ -403,13 +410,161 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame($report['report_streak']['at'],$task->fresh()->evidence['first_report_times']);
             self::assertSame(['ready'=>true,'agent'=>'fresh','nodes'=>'not_bound'],$task->fresh()->evidence['reports']);
         }
+        $accepted = \App\Models\MachineFailoverMember::query()->where('service_id',$sid)->where('name','1231')->sole();
+        self::assertSame($scope,$registry->snapshot($sid,$a['revision']));
+        $checked = [];
         $tick(); self::assertSame(1, $seen); self::assertSame(2, Task::query()->count()); self::assertSame(2, Resource::query()->count());
+        if ($scenario === 'receipt_review') {
+            self::assertTrue($accepted->enabled);
+            self::assertEqualsCanonicalizing([$policy->id,$accepted->policy_id],$checked);
+            $packet = ['at' => time()] + $report;
+            $publish($packet);
+            $reader = \App\Services\ServerMachine\Cloud\MachineFailoverAcceptedReports::class;
+            self::assertSame([], $read());
+            self::assertSame([], $reader::forObservation($policy->id, $read));
+            self::assertSame([$next=>$packet], $reader::forObservation($accepted->policy_id, $read));
+            self::assertSame($old[$origin],$private[$origin]);
+            $bad = $packet; $bad['runtime']['binary_sha256'] = str_repeat('0',64); $publish($bad);
+            self::assertSame([$next=>$packet], $reader::forObservation($accepted->policy_id, $read));
+            $conflict::observe($redis,$this->machine->id,180,[$origin,$next,str_repeat('f',32)]);
+            self::assertSame([], $reader::forObservation($accepted->policy_id, $read));
+            $failedChild = $accepted->policy_id; $checked = []; $tick();
+            self::assertSame('replacement_evidence_changed', DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid)->value('blocker'));
+            self::assertEqualsCanonicalizing([$policy->id,$accepted->policy_id],$checked);
+            self::assertSame(1,$seen); self::assertSame(2,Task::query()->count());
+            $auto->update(['enabled'=>false]); $checked = []; $tick(); self::assertSame([], $checked);
+        } else {
+            self::assertFalse($accepted->enabled);
+            self::assertSame([$policy->id],$checked);
+            (require base_path('database/migrations/2026_12_04_000001_add_failover_member_auto_enrollment.php'))->up();
+            $join = fn ($external) => app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class)
+                ->joinAccepted($sid, $accepted->id, $task->id, $external, 1);
+            $this->code('initial_source_scope_changed', fn () => $join('wrong'));
+            $probeState = 'unreachable';
+            $this->code('ipv4_not_verified', fn () => $join('789'));
+            $probeState = 'reachable';
+            self::assertFalse($accepted->fresh()->enabled);
+            $tick(); self::assertTrue($accepted->fresh()->enabled);
+            $joined = $accepted->fresh()->getRawOriginal();
+            $join('789'); self::assertSame($joined,$accepted->fresh()->getRawOriginal());
+            self::assertSame($scope,$registry->snapshot($sid,$a['revision']));
+            $checked = []; $tick(); self::assertEqualsCanonicalizing([$policy->id,$accepted->policy_id],$checked);
+            $this->exerciseNoDnsRotation($sid,$accepted->fresh(),$task,$owned,$report,$tick);
+            $accepted->fresh()->update(['enabled'=>false]);
+            $this->code('ownership_mismatch', fn () => $join('789'));
+        }
         self::assertSame($scope, $registry->snapshot($sid, $a['revision']));
         self::assertSame($oldOwned, $owned->fresh()->getRawOriginal()); self::assertSame($original, $resource->fresh()->getRawOriginal());
         app(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class)->assertExclusive($policy);
         self::assertNull(\App\Models\MachineFailoverService::query()->findOrFail($sid)->pending_members);
-        self::assertSame('1231', \App\Models\MachineFailoverMember::query()->where('machine_id', $this->machine->id)->where('enabled', false)->sole()->name);
         self::assertSame(0, DB::table('v2_machine_owned_dns')->count()); Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
+    }
+
+    private function exerciseNoDnsRotation($service,$member,$seed,$sibling,array $report,callable $scan): void
+    {
+        (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
+        $this->bindTestSettings(['app_url' => 'https://panel.example.test', 'server_entry_probe_enable' => true,
+            'server_entry_probe_interval' => 5,'server_entry_probe_targets' => ['1.1.1.1','9.9.9.9']]);
+        $now = time(); $machine = $this->machine;
+        // Model a previously accepted source outside the configured cooldown / daily creation window.
+        DB::table('v2_machine_provision_task')->where('id',$seed->id)->update(['created_at'=>$now-90000,'dispatched_at'=>$now-89900]);
+        DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->update(['changed_at'=>$now-100]);
+        $member->auto_joined_at=$now-60; $member->save();
+        $policy = Policy::query()->findOrFail($member->policy_id);
+        $policy->update(['created_at'=>$now-90]);
+        $source = \App\Models\MachineOwnedInstance::query()->where('active_policy_id',$policy->id)->sole();
+        $probe = app(\App\Services\ServerMachine\MachineEntryProbe::class);
+        $config = $probe->configuration();
+        $packet = function ($id,$ip,$at,$reachable,$count=3) use ($config,$report) {
+            $raw = ['schema'=>1,'revision'=>$config['revision'],'checked_at'=>$at,'state'=>'ready',
+                'targets'=>array_map(fn ($t)=>['id'=>$t['id'],'status'=>$reachable?'reachable':'unreachable','source_ip'=>$ip],$config['targets'])];
+            return ['at'=>$at,'installation_id'=>$id,'ips'=>[['ip'=>$ip,'observed'=>false]],
+                'report_streak'=>['at'=>array_slice([$at-6,$at-3,$at],-$count),'uptime'=>100,'ipv4'=>$ip],
+                'entry_probe'=>$raw,'entry_probe_updated_at'=>$at]+$report;
+        };
+        $redis = new class extends \Illuminate\Redis\Connections\Connection {
+            public array $map=[];
+            public function createSubscription($channels,\Closure $callback,$method='subscribe') {}
+            public function command($method,array $parameters=[]) { return match ($method) {
+                'get'=>$this->map[$parameters[0]]??false,'setex'=>$this->map[$parameters[0]]=$parameters[2],
+                default=>throw new \LogicException('unexpected Redis operation')}; }
+        };
+        $conflict = \App\Services\ServerMachine\Cloud\MachineFailoverReportConflict::class;
+        $ids=[$sibling->installation_id,$source->installation_id];
+        $conflict::observe($redis,$machine->id,180,$ids);
+        $private=[$sibling->installation_id=>['installation_id'=>$sibling->installation_id,'at'=>$now-30]];
+        $oldSibling=$private[$sibling->installation_id];
+        $publish = function ($p) use (&$private,$redis,$machine,$conflict) {
+            $private=$conflict::mergeReports($redis,$machine,$private,fn () => [$p['installation_id']=>$p],$p['installation_id']);
+        };
+        $inventory=$this->getMockBuilder(MachineAddressInventory::class)->onlyMethods(['snapshots'])->getMock();
+        $inventory->method('snapshots')->willReturnCallback(function () use (&$private,$redis,$machine,$conflict) {
+            return [$machine->id=>$conflict::workerReports($redis,$machine,fn ()=>$private)];
+        });
+        app()->instance(MachineAddressInventory::class,$inventory);
+        $real=new MachineFailoverObserver($inventory,$probe);
+        $observer=$this->createMock(MachineFailoverObserver::class);
+        $observer->method('observeRegistered')->willReturnCallback(fn ($id)=>$id===$policy->id?$real->observeRegistered($id):['state'=>'healthy']);
+        $observer->method('summary')->willReturnCallback(fn ($p,$at)=>$real->summary($p,$at));
+        app()->instance(MachineFailoverObserver::class,$observer);
+        $provider=$this->getMockBuilder(DigitalOceanProvisionClient::class)->onlyMethods(['preflight','create','instance','reconcile'])->getMock();
+        app()->instance(DigitalOceanProvisionClient::class,$provider);
+        $remote=['external_id'=>'790','provider_created_at'=>'2026-01-03T00:00:00Z','public_ips'=>['8.8.8.9'],'status'=>'running'];
+        $creates=0;
+        $provider->method('create')->willReturnCallback(function ($account,$request,$since) use (&$creates) {
+            self::assertTrue(MachineFailoverOperatorPermit::allowsCreate($account,$request,$since));
+            self::assertFalse(MachineFailoverOperatorPermit::allowsCreate($account,$request,$since));
+            self::assertSame(['sgp1','s-1vcpu-2gb','debian-12-x64'],[$request['region'],$request['size'],$request['image']]);
+            $creates++;
+            throw new CloudException('outcome_uncertain');
+        });
+        $provider->method('instance')->willReturn($remote);
+        $readback=$remote;
+        $provider->method('reconcile')->willReturnCallback(function () use (&$readback){return $readback;});
+        $publish($packet($source->installation_id,$source->ip,$now-20,false));
+        self::assertArrayHasKey($source->installation_id,$private); $scan(); $scan();
+        self::assertNull($member->fresh()->auto_task_id); self::assertSame(0,$creates);
+        $publish($packet($source->installation_id,$source->ip,$now-14,false));
+        $dns=DB::table('v2_machine_failover_dns_slot')->get()->toArray(); $scan();
+        self::assertSame(1,$creates, json_encode([DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->value('blocker'),
+            DB::table('v2_machine_provision_task')->pluck('reason'),DB::table('v2_machine_failover_observation')->get(['state','reason','consecutive_failures'])]));
+        $task=Task::query()->findOrFail($member->fresh()->auto_task_id);
+        self::assertNotNull($task->dispatched_at); self::assertNull($task->external_id);
+        $task->update(['next_check_at'=>0]); $scan();
+        self::assertSame($remote['external_id'],$task->refresh()->external_id); self::assertSame(1,$creates);
+        $new=$task->installation_id; $ip=$remote['public_ips'][0]; $secret=bin2hex(random_bytes(32));
+        $task->update(['dispatched_at'=>$now-15,'callback_hash'=>hash('sha256',$secret)]);
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id,$new,$secret,'succeeded'));
+        $ids[]=$new; $conflict::observe($redis,$machine->id,180,$ids);
+        $step=function () use ($task,$scan){$task->refresh()->update(['next_check_at'=>0]);$scan();};
+        $publish($packet($new,$ip,time(),true,2)); $step();
+        self::assertSame('waiting_agent',$task->fresh()->status); self::assertSame('active',$source->fresh()->status);
+        $publish($packet($new,$ip,time(),false)); $step();
+        self::assertSame('waiting_ipv4_probe',$task->fresh()->status); self::assertSame('active',$source->fresh()->status);
+        $publish($packet($new,$ip,time(),true)); $readback['external_id']='wrong'; $step();
+        self::assertSame('active',$source->fresh()->status); self::assertSame($task->id,$member->fresh()->auto_task_id);
+        $readback=$remote;
+        // Branch from this exact receipt: neither switch-off nor a newer authorization can promote the old intent.
+        DB::beginTransaction();
+        try {
+            $switch=DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service);
+            $generation=(int)(clone $switch)->value('generation');
+            $switch->update(['enabled'=>false,'generation'=>$generation+1]);
+            $worker=app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class);
+            $worker->resume($task->id);
+            self::assertSame('active',$source->fresh()->status);
+            $switch->update(['enabled'=>true,'generation'=>$generation+2]);
+            $this->code('initial_source_scope_changed',fn ()=>$worker->resume($task->id));
+            self::assertSame($task->id,$member->fresh()->auto_task_id); self::assertSame(1,$creates);
+        } finally { DB::rollBack(); }
+        $step(); $scan();
+        self::assertSame('accepted',$task->fresh()->status); self::assertNull($member->fresh()->auto_task_id);
+        self::assertSame('retained',$source->fresh()->status);
+        self::assertSame($new,\App\Models\MachineOwnedInstance::query()->where('active_policy_id',$policy->id)->sole()->installation_id);
+        $last=\App\Models\MachineFailoverObservation::query()->where('policy_id',$policy->id)->latest('id')->firstOrFail();
+        self::assertSame([$new,'healthy',0],[$last->installation_id,$last->state,$last->consecutive_failures]);
+        self::assertSame($oldSibling,$private[$sibling->installation_id]); self::assertEquals($dns,DB::table('v2_machine_failover_dns_slot')->get()->toArray());
+        self::assertSame(1,$creates); self::assertSame(3,Task::query()->count()); Http::assertNotSent(fn ($request)=>$request->method()!=='GET');
     }
 
     private function input(array $catalog): array
