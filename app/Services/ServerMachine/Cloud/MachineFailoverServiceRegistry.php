@@ -449,6 +449,17 @@ class MachineFailoverServiceRegistry
     {
         $service = Service::query()->findOrFail($id);
         if ($service->revision !== $revision) throw new CloudException('config_changed');
+        return $this->buildSnapshot($service);
+    }
+
+    public function latestSnapshot(int $id): array
+    {
+        return $this->buildSnapshot(Service::query()->useWritePdo()->findOrFail($id));
+    }
+
+    private function buildSnapshot(Service $service): array
+    {
+        $id = $service->id;
         // This is the pinned execution snapshot, not the roster of sources being observed.
         $members = Member::query()->where('service_id', $id)->where('enabled', true)
             ->when(Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at'), fn ($q) => $q->whereNull('auto_joined_at'))

@@ -793,6 +793,81 @@ trait TestsHandoverDispatch
         self::assertSame(1, Execution::query()->count()); self::assertFalse(config('machine_failover.allow_rotation'));
     }
 
+    public function test_enabled_service_follows_saved_settings_but_does_not_inherit_changed_dns_authority(): void
+    {
+        $base = time() - 30;
+        $this->fixtures = [$this->fixture(2, sampleAge: 48)];
+        [$service, $source, $operator, $member] = $this->plannedOperator(healthyAt: $base - 6);
+        $this->handoverSchema();
+        $this->enrollManualRecord($service, $operator, $member);
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => ['initial_source_verified' => true]])->save();
+        (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+        (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
+        $id = $service['id']; $rev = $service['revision']; $admin = $this->admin->id;
+        $auto = app(MachineFailoverServiceAuto::class);
+        $prefs = DB::table($auto::TABLE)->where('service_id', $id);
+        Carbon::setTestNow(Carbon::createFromTimestampUTC($base));
+        $auto->configure($id, $rev, 0, true, $admin);
+        $next = function ($seconds) use ($auto, $base) {
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($base + $seconds));
+            $auto->schedule();
+            return Bus::dispatched(\App\Jobs\MachineFailoverServiceAutoCheckJob::class)->last();
+        };
+        $serviceRow = DB::table('v2_machine_failover_service')->where('id', $id);
+        $set = DB::table('v2_machine_failover_dns_set')->where('service_id', $id);
+        $ttl = $set->value('ttl');
+        $old = $prefs->first();
+        $records = $this->records;
+        $set->update(['ttl' => $ttl + 1]);
+        $serviceRow->update(['revision' => $rev + 1]);
+        foreach ([6, 12] as $at) {
+            $job = $next($at);
+            $this->report($source, $seed, $source['sourceIp'], false, $base + $at, true);
+            $job->handle($auto);
+            self::assertSame($base + $at, (int) DB::table('v2_machine_failover_observation')->where('policy_id', $source['policy']->id)->max('checked_at'));
+        }
+        self::assertSame($old->binding_id, $prefs->value('binding_id'));
+        self::assertSame($old->context_hash, $prefs->value('context_hash'));
+        self::assertSame('managed_dns_scope_changed', $prefs->value('blocker'));
+        self::assertSame(1, (int) $prefs->value('generation'));
+        self::assertSame(0, Execution::query()->count());
+        $set->update(['ttl' => $ttl]);
+        $slots = DB::table('v2_machine_failover_dns_slot')->where('set_id', $set->value('id'));
+        $slot = (array) (clone $slots)->sole();
+        unset($slot['id']);
+        $extra = DB::table('v2_machine_failover_dns_slot')->insertGetId(array_replace($slot, ['type' => 'AAAA', 'marker' => 'optional-v6']));
+        $serviceRow->update(['revision' => $rev + 2]);
+        $next(18)->handle($auto);
+        self::assertSame('managed_dns_single_a_required', $prefs->value('blocker'));
+        self::assertSame($old->binding_id, $prefs->value('binding_id'));
+        self::assertSame(1, (int) $prefs->value('generation'));
+        (clone $slots)->where('id', $extra)->delete();
+        $serviceRow->update(['revision' => $rev + 3, 'name' => 'renamed']);
+        $refresh = $next(24);
+        $refresh->handle($auto); $refresh->handle($auto); $job->handle($auto);
+        $row = $prefs->first();
+        self::assertNull($row->blocker);
+        self::assertTrue((bool) $row->enabled);
+        self::assertSame($rev + 3, (int) $row->service_revision);
+        self::assertSame(2, (int) $row->generation);
+        self::assertSame($base + 24, (int) $row->changed_at);
+        self::assertSame($base + 29, (int) $row->next_check_at);
+        self::assertNotSame($old->binding_id, $row->binding_id);
+        $stale = $next(30);
+        $auto->configure($id, $rev + 3, 2, false, $admin);
+        $serviceRow->update(['revision' => $rev + 4]);
+        $stale->handle($auto);
+        self::assertFalse((bool) $prefs->value('enabled'));
+        self::assertSame($rev + 3, (int) $prefs->value('service_revision'));
+        self::assertSame(0, Execution::query()->count());
+        self::assertSame(0, Grant::query()->count());
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+        self::assertSame($records, $this->records);
+    }
+
     public static function externalDeletionCases(): array
     {
         return ['absent' => [false], 'source reappears before create' => [true], 'original credential without identity history' => [false, true],

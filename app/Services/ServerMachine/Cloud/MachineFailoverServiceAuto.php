@@ -6,6 +6,7 @@ namespace App\Services\ServerMachine\Cloud;
 
 use App\Jobs\MachineFailoverServiceAutoCheckJob;
 use App\Models\MachineFailoverExecution;
+use App\Models\MachineFailoverHandoverGrant;
 use App\Models\MachineFailoverMember;
 use App\Models\MachineFailoverObservation;
 use App\Models\MachineFailoverPlan;
@@ -123,24 +124,27 @@ final class MachineFailoverServiceAuto
         try {
             MachineFailoverOperatorPermit::requireEnabled();
             $this->registry->actor((int) $row->admin_id);
-            $snapshot = $this->registry->snapshot((int) $row->service_id, (int) $row->service_revision);
-            if (!hash_equals($row->context_hash, $this->registry->fingerprint($snapshot))) throw new CloudException('config_changed');
-            $scopeVerified = true;
+            $snapshot = $this->registry->latestSnapshot($service);
+            $scopeVerified = $snapshot['service']['revision'] === (int) $row->service_revision
+                && hash_equals((string) $row->context_hash, $this->registry->fingerprint($snapshot));
             $observer = app(MachineFailoverObserver::class);
             $qualified = [];
             if (Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at')) {
-                try { app(MachineFailoverPendingSource::class)->enrollUntouched($row); }
-                catch (CloudException) { $reason = 'member_enrollment_unverified'; }
+                if ($scopeVerified) {
+                    try { app(MachineFailoverPendingSource::class)->enrollUntouched($row); }
+                    catch (CloudException) { $reason = 'member_enrollment_unverified'; }
+                }
                 $inherited = MachineFailoverMember::query()->useWritePdo()->where('service_id', $service)
                     ->where('enabled', true)->whereNotNull('auto_joined_at')->orderBy('id')->get();
                 foreach ($inherited as $child) {
                     try {
                         $sample = MachineFailoverAcceptedReports::forObservation($child->policy_id,
                             fn () => $observer->observeRegistered($child->policy_id));
-                        app(MachineFailoverChildReplacement::class)->advance($child, $row, $sample);
+                        if ($scopeVerified) app(MachineFailoverChildReplacement::class)->advance($child, $row, $sample);
                     } catch (CloudException $error) {
                         $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
                     }
+                    if (!$scopeVerified) continue;
                     try { app(MachineFailoverMemberDns::class)->sync($child, $row); }
                     catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
                         $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'member_dns_unconfirmed';
@@ -155,11 +159,16 @@ final class MachineFailoverServiceAuto
                 try { $sample = $observer->observeRegistered($member['policy_id']); }
                 catch (CloudException $error) {
                     if ($error->getMessage() !== 'source_admission_not_pending') throw $error;
-                    $reason = 'source_admission_not_pending';
+                    $reason ??= 'source_admission_not_pending';
                     continue;
                 }
                 if (($sample['state'] ?? null) !== 'failed' || empty($sample['threshold_reached'])) continue;
                 $qualified[] = $member['policy_id'];
+            }
+            if (!$scopeVerified) {
+                // Observe the saved roster, but never execute with a ticket from before the edit.
+                $this->refreshExecutionScope($row, $snapshot, $reason);
+                return;
             }
             if ($qualified && !(Schema::hasColumn('v2_machine_failover_member','auto_task_id')
                 && MachineFailoverMember::query()->where('service_id',$service)->whereNotNull('auto_task_id')->exists())
@@ -188,6 +197,59 @@ final class MachineFailoverServiceAuto
             ->update(['blocker' => $reason] + (property_exists($row, 'check_interval_seconds')
                 ? ['last_checked_at' => $completed, 'scan_due_at' => null, 'next_check_at' => DB::raw($completed . ' + check_interval_seconds')]
                 : ['next_check_at' => $completed + self::LEGACY_INTERVAL]));
+    }
+
+    private function refreshExecutionScope(object $claim, array $snapshot, ?string $observationIssue): void
+    {
+        $id = (int) $claim->service_id;
+        $admin = (int) $claim->admin_id;
+        $revision = $snapshot['service']['revision'];
+        $hash = $this->registry->fingerprint($snapshot);
+        $dns = app(MachineFailoverManagedDns::class);
+        $binding = $dns->find($id);
+        if ((bool) $binding !== (bool) $claim->binding_id) throw new CloudException('handover_scope_changed');
+        $review = null;
+        if ($binding && ($binding->service_revision !== $revision || !hash_equals($binding->context_hash, $hash))) {
+            if ($binding->id !== $claim->binding_id) throw new CloudException('managed_dns_scope_changed');
+            // Same-record settings continuity requires provider readback outside the transaction.
+            $review = $dns->reviewSettingsChange($binding, $snapshot, $admin, $binding->payload['pin']['member_id']);
+        }
+        $this->registry->locked(fn () => DB::transaction(function () use ($id, $admin, $claim, $revision, $hash, $dns, $binding, $review, $observationIssue) {
+            MachineFailoverOperatorPermit::requireEnabled();
+            MachineFailoverOperatorPermit::requireConsumer();
+            $this->registry->actor($admin);
+            $svc = MachineFailoverService::query()->lockForUpdate()->findOrFail($id);
+            $prefs = DB::table(self::TABLE)->where('service_id', $id);
+            $row = (clone $prefs)->lockForUpdate()->first();
+            if (!$row || !$row->enabled || $row->generation !== $claim->generation || $row->scan_ticket !== null
+                || $row->service_revision !== $claim->service_revision || $row->context_hash !== $claim->context_hash || $row->binding_id !== $claim->binding_id
+                || $row->admin_id !== $claim->admin_id || $row->next_check_at !== $claim->next_check_at
+                || $row->next_check_at <= now()->timestamp || $svc->revision !== $revision) throw new CloudException('config_changed');
+            $latest = $this->registry->snapshot($id, $revision);
+            if (!hash_equals($hash, $this->registry->fingerprint($latest))) throw new CloudException('config_changed');
+            if (MachineFailoverExecution::query()->where('service_id', $id)->where('status', 'running')->exists()
+                || array_column($svc->pending_members ?? [], 'first_task_id')
+                || (Schema::hasColumn('v2_machine_failover_member', 'auto_task_id')
+                    && MachineFailoverMember::query()->where('service_id', $id)->whereNotNull('auto_task_id')->exists()))
+                throw new CloudException('run_active');
+            $active = $dns->find($id);
+            if ($active?->id !== $binding?->id) throw new CloudException('managed_dns_scope_changed');
+            if ($active) {
+                if (MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()) throw new CloudException('run_active');
+                app(MachineFailoverHandover::class)->assertSettledForManaged($id);
+                $member = $active->payload['pin']['member_id'];
+                if ($review !== null) $active = $dns->bindingForStart($active, $latest, $admin, $member, $review);
+                $dns->assertCurrent($active, $latest, $admin, $member, initiating: true);
+            } else {
+                // Lookup only: never issue a grant or substitute a new writer on a scan.
+                app(MachineFailoverOperator::class)->grant($id, $revision, $admin, $hash);
+            }
+            $now = now()->timestamp;
+            $prefs->update(['service_revision' => $revision, 'context_hash' => $hash, 'binding_id' => $active?->id,
+                'generation' => $row->generation + 1, 'changed_at' => $now, 'blocker' => $observationIssue,
+                'next_check_at' => $now + ($row->check_interval_seconds ?? self::LEGACY_INTERVAL)]
+                + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => null, 'last_checked_at' => $now] : []));
+        }));
     }
 
     public function freshEpisode(MachineFailoverPlan $plan, object $row, int $threshold): bool
