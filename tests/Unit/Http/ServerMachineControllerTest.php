@@ -2298,17 +2298,29 @@ final class ServerMachineControllerTest extends TestCase
         $this->assertCount(3, $registry->snapshot($nodeId));
 
         $c = str_repeat('c', 32);
+        $d = str_repeat('d', 32);
         $inventory->record($machine, $c, ['panel_seen' => '192.0.2.12'], $now - 3600);
+        $inventory->record($machine, $d, ['panel_seen' => '192.0.2.13'], $now - 3601);
         $withOffline = $fetch();
         $this->assertSame(2, $withOffline['reporting_instances']);
-        $this->assertEqualsCanonicalizing([$a,$b,$c], array_column($withOffline['address_sources'], 'installation_id'));
-        $offline = collect($withOffline['address_sources'])->firstWhere('installation_id', $c);
-        $this->assertLessThan($now, $offline['seen_until']);
-        $this->assertArrayNotHasKey('billing',$offline);
+        $this->assertEqualsCanonicalizing([$a, $b], array_column($withOffline['address_sources'], 'installation_id'));
+        $this->assertNotContains('192.0.2.12', $withOffline['search_addresses']);
+        $this->assertArrayHasKey($c, $inventory->snapshots([$machine])[$machine->id]);
+
+        $expired = \Illuminate\Support\Carbon::withTestNow(now()->addSeconds(150), $fetch);
+        $this->assertSame(0, $expired['reporting_instances']);
+        $this->assertSame([], $expired['address_sources']);
+        $this->assertNull($expired['address_group']);
 
         $rows[$base]['last_seen_at'] = $now;
         \Illuminate\Support\Facades\Cache::put($registry->key($nodeId), $rows, 3600);
-        $this->assertSame(3, $fetch()['reporting_instances'], 'A legacy source still reporting must remain visible in the count.');
+        $item = $fetch();
+        $this->assertSame(3, $item['reporting_instances']);
+        $this->assertEqualsCanonicalizing([$a, $b, null], array_column($item['address_sources'], 'installation_id'));
+        $inventory->record($machine, $c, ['panel_seen' => '192.0.2.12'], $now);
+        $returned = $fetch();
+        $this->assertSame(4, $returned['reporting_instances']);
+        $this->assertEqualsCanonicalizing([$a, $b, $c, null], array_column($returned['address_sources'], 'installation_id'));
     }
 
     public function test_manual_upgrade_of_a_shared_machine_only_dispatches_to_the_selected_reporter(): void
