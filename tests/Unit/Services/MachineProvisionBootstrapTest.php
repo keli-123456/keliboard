@@ -72,11 +72,11 @@ class MachineProvisionBootstrapTest extends TestCase
             $file = Yaml::parse($data)['write_files'][0];
             $body = ($file['encoding'] ?? '') === 'gz+b64' ? gzdecode(base64_decode($file['content'], true)) : $file['content'];
             if ($managed) {
-                self::assertStringContainsString('args+=(--version v0.1.390 --panel-first-install "' . $this->identity . '")', $body);
+                self::assertStringContainsString('args+=(--version v0.1.391 --panel-first-install "' . $this->identity . '")', $body);
                 self::assertStringContainsString($origin . '/api/v2/server/machine/kelinode-rs/install.sh', $body);
             } else {
                 self::assertStringNotContainsString('--panel-first-install', $body);
-                self::assertStringNotContainsString('--version v0.1.390', $body);
+                self::assertStringNotContainsString('--version v0.1.391', $body);
             }
         }
         self::assertStringNotContainsString('--panel-first-install', (new MachineInstallScript())->render($origin, $machine, 'kelinode-rs'));

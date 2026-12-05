@@ -20,7 +20,7 @@ class MachineInstallScript
             '{{KELINODE_INSTALL_SCRIPT_URL}}' => $this->bash('https://raw.githubusercontent.com/keli-123456/kelinode/main/script/install.sh'),
             '{{KELINODE_RS_INSTALL_SCRIPT_URL}}' => $this->bash($firstInstallation === null
                 ? $distribution->installScriptUrl($baseURL) : $distribution->panelInstallScriptUrl($baseURL)),
-            '{{FIRST_INSTALL_ARGUMENT}}' => $firstInstallation === null ? '' : 'args+=(--version v0.1.390 --panel-first-install ' . $this->bash($firstInstallation) . ')',
+            '{{FIRST_INSTALL_ARGUMENT}}' => $firstInstallation === null ? '' : 'args+=(--version v0.1.391 --panel-first-install ' . $this->bash($firstInstallation) . ')',
             '{{KELINODE_RS_RELEASE_BASE_URL}}' => $this->bash($distribution->releaseBaseUrl($baseURL)),
         ]);
     }
