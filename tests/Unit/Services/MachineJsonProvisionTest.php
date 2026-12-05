@@ -302,6 +302,15 @@ class MachineJsonProvisionTest extends TestCase
     }
 
     #[DataProvider('providers')]
+    public function test_same_label_without_marker_is_not_a_proof_of_absence(string $provider): void
+    {
+        [$account, , $client, $request] = $this->fixture($provider);
+        $this->rows[0]['tags'] = [];
+        $this->code('identity_changed', fn () => $client->reconcile($account,$request,time(),true));
+        $this->assertSame(0,$this->posts);
+    }
+
+    #[DataProvider('providers')]
     public function test_incomplete_pagination_waits_on_original_intent_without_dispatch(string $provider): void
     {
         [$account, , $client, $request] = $this->fixture($provider);

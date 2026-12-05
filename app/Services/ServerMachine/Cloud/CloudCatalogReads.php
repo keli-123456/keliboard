@@ -5,9 +5,9 @@ use App\Models\MachineCloudAccount;
 
 trait CloudCatalogReads
 {
-    public function catalog(MachineCloudAccount $account): array
+    public function catalog(MachineCloudAccount $account, ?float $deadline = null): array
     {
-        $deadline = microtime(true) + 45; $provider = $account->provider;
+        $deadline = min($deadline ?? INF, microtime(true) + 45); $provider = $account->provider;
         $paths = match ($provider) {
             'linode' => [['/regions', 'data'], ['/linode/types', 'data'], ['/images', 'data']],
             'digitalocean' => [['/regions', 'regions'], ['/sizes', 'sizes'], ['/images', 'images']],

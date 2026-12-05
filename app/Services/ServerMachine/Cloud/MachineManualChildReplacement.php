@@ -52,7 +52,8 @@ final class MachineManualChildReplacement
         $context = $this->registry->fingerprint($snapshot);
         $pin = ['operation'=>self::MODE,'service'=>$service,'service_revision'=>$revision,'admin'=>$admin,
             'member'=>$id,'name'=>$child->name,'policy'=>$p->id,'revision'=>$p->revision,'joined'=>$child->auto_joined_at,
-            'id'=>$identity['id'],'source'=>$i->id,'context'=>$context,'generation'=>0];
+            'id'=>$identity['id'],'source'=>$i->id,'context'=>$context,'generation'=>0,
+            'attempt_limit'=>min($snapshot['service']['attempt_limit'],$child->attempt_limit ?? $snapshot['service']['attempt_limit'])];
         $scope = ['planned'=>['member_id'=>$id],'child'=>$pin];
         if (!$snapshot['dns_sets']) {
             [$grant,$release,$expiry] = app(MachineFailoverOperator::class)->grant($service,$revision,$admin,$context);
@@ -138,11 +139,43 @@ final class MachineManualChildReplacement
     {
         app(MachineFailoverRunner::class)->guard($pin['execution']);
         $step = Step::query()->where('execution_id',$pin['execution'])->where('member_id',$pin['member'])->lockForUpdate()->sole();
-        if ($step->attempt_id || $step->policy_id !== $pin['policy']) throw new CloudException('task_active');
-        $attempt = Attempt::query()->create(['id'=>(string)Str::uuid(),'execution_member_id'=>$step->id,'ordinal'=>1,
-            'request_id'=>substr(hash('sha256','manual-child:'.$pin['execution']),0,32),'account_id'=>$task->account_id,
-            'account_revision'=>$task->account_revision,'task_id'=>$task->id,'reserved_cents'=>0,'status'=>'creating','payload'=>[]]);
+        $previous = isset($task->payload['manual_child_previous']) ? Task::query()->lockForUpdate()->findOrFail($task->payload['manual_child_previous']) : null;
+        $prior = $step->attempt_id ? Attempt::query()->lockForUpdate()->findOrFail($step->attempt_id) : null;
+        if ($step->policy_id !== $pin['policy'] || $prior?->task_id !== $previous?->id
+            || ($previous && (!$prior || $prior->execution_member_id !== $step->id || !MachineManualCredentialRetry::proven($previous)
+                || !MachineIntentJson::same($previous->payload['pending_source'] ?? [],$pin)))) throw new CloudException('task_active');
+        if ($prior) { $prior->status = 'rejected'; $prior->save(); }
+        $key = 'manual-child:'.$pin['execution'].($previous ? ':after:'.$previous->id : '');
+        $attempt = Attempt::query()->create(['id'=>(string)Str::uuid(),'execution_member_id'=>$step->id,'ordinal'=>($prior?->ordinal ?? 0)+1,
+            'request_id'=>substr(hash('sha256',$key),0,32),'account_id'=>$task->account_id,
+            'account_revision'=>$task->account_revision,'task_id'=>$task->id,'reserved_cents'=>0,'status'=>'creating',
+            'payload'=>$previous ? ['previous_attempt_id'=>$prior->id,'no_create'=>$previous->evidence['manual_no_create']] : []]);
         $step->fill(['attempt_id'=>$attempt->id,'phase'=>'creating'])->save();
+    }
+
+    public function retryChoice(array $pin, Task $old): array
+    {
+        $run = $this->authorized($pin);
+        $this->handover->assertNewWork($run->id);
+        [$policy,$member] = app(MachineFailoverChildReplacement::class)->scope($pin);
+        $step = Step::query()->where('execution_id',$run->id)->where('member_id',$member->id)->sole();
+        $prior = Attempt::query()->findOrFail($step->attempt_id);
+        if ($member->auto_task_id !== $old->id || $prior->execution_member_id !== $step->id || $prior->task_id !== $old->id
+            || $prior->account_id !== $old->account_id || $prior->account_revision !== $old->account_revision
+            || !MachineIntentJson::same($old->payload['pending_source'] ?? [],$pin) || !MachineManualCredentialRetry::proven($old))
+            throw new CloudException('original_intent_only');
+        $snapshot = $run->payload['snapshot'];
+        $limit = min($snapshot['service']['attempt_limit'],$member->attempt_limit ?? $snapshot['service']['attempt_limit']);
+        if (($pin['attempt_limit'] ?? null) !== $limit || $prior->ordinal >= $limit)
+            throw new CloudException('member_attempt_limit');
+        $credentials = app(MachineFailoverCredentials::class);
+        $credentials->assertPlan($old->payload['plan']);
+        $tried = Attempt::query()->where('execution_member_id',$step->id)->orderBy('ordinal')->pluck('account_id')->all();
+        $next = $credentials->rotationPlan($policy,$old,$old->evidence['credential_failure'],$tried,true);
+        if ($next['action'] !== 'rotate') throw new CloudException('credential_group_exhausted');
+        $pool = $old->payload['plan']['credential_pool']; $pool['account_revision'] = $next['next_account_revision'];
+        return ['account_id'=>$next['next_account_id'],'provider'=>$policy->provider,'credential_pool'=>$pool]
+            + array_intersect_key($old->payload['plan'],['create_ipv6'=>true]);
     }
 
     public function assertDnsWriter(Run $run, Member $member, int $set): void
@@ -174,12 +207,12 @@ final class MachineManualChildReplacement
         if ($task && !MachineIntentJson::same($task->payload['pending_source'] ?? [],$pin)) throw new CloudException('ownership_mismatch');
         if (!$task || $task->status !== 'accepted') {
             MachineFailoverOperatorPermit::pending($pin,function () use ($pin,$task) {
-                if (!$task) {
+                if (!$task || MachineManualCredentialRetry::proven($task)) {
                     [$p] = app(MachineFailoverChildReplacement::class)->scope($pin);
-                    $plan = app(MachineFailoverCredentials::class)->selection($p,manualPreview:true)
+                    $plan = ($task ? $this->retryChoice($pin,$task) : app(MachineFailoverCredentials::class)->selection($p,manualPreview:true))
                         + $p->only(['machine_id','slot','region','size','image','monthly_limit_usd'])
                         + ['panel_origin'=>app(ProvisionBootstrap::class)->configuredOrigin(),'authorized_keys'=>[]];
-                    $task = Task::query()->findOrFail(app(MachineProvisionService::class)->queuePendingSource($plan,$pin)['id']);
+                    $task = Task::query()->findOrFail(app(MachineProvisionService::class)->queuePendingSource($plan,$pin,$task?->id)['id']);
                 }
                 if (in_array($task->status,['failed','cancelled','needs_review'],true)) throw new CloudException('candidate_not_ready');
                 app(MachineFailoverPendingSource::class)->progress($task,$pin);
@@ -197,7 +230,7 @@ final class MachineManualChildReplacement
         }
         DB::transaction(function () use ($run,$step,$attempt,$task) {
             app(MachineFailoverRunner::class)->guard($run->id);
-            $attempt->fill(['status'=>'completed','payload'=>['verified_child_task'=>$task->id]])->save();
+            $attempt->fill(['status'=>'completed','payload'=>['verified_child_task'=>$task->id]+($attempt->payload ?? [])])->save();
             $step->fill(['phase'=>'completed','reason'=>null])->save();
             $run->fill(['status'=>'completed'])->save();
         });

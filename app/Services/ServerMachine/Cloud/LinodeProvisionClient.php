@@ -72,15 +72,23 @@ class LinodeProvisionClient extends LinodeClient implements ProvisionClient
         return $snapshot;
     }
 
-    public function reconcile(MachineCloudAccount $account, array $request, int $since): ?array
+    public function reconcile(MachineCloudAccount $account, array $request, int $since, bool $proveAbsent = false): ?array
     {
         MachineProvisionProviders::assertProvider($account, 'linode');
-        $matches = []; $complete = false;
+        $matches = []; $complete = false; $total = null;
         for ($page = 1; $page <= 3; $page++) {
             $data = $this->request($account, 'GET', '/linode/instances', ['page' => $page, 'page_size' => 100], ['label' => $request['label']]);
             if (!is_array($data['data'] ?? null) || !is_int($data['pages'] ?? null) || $data['pages'] < 0 || $data['pages'] > 3 || count($data['data']) > 100) throw new CloudException('reconcile_incomplete');
+            if ($proveAbsent) {
+                $total ??= $data['results'] ?? null;
+                if (!is_int($total) || $total < 0 || $total !== ($data['results'] ?? null) || ($data['page'] ?? null) !== $page
+                    || !in_array($data['pages'], [(int)ceil($total/100),max(1,(int)ceil($total/100))],true)
+                    || !array_is_list($data['data']) || count($data['data']) !== min(100,max(0,$total-100*($page-1))))
+                    throw new CloudException('reconcile_incomplete');
+            }
             foreach ($data['data'] as $row) {
                 if ($this->matches($row, $request, $since)) $matches[(string) $row['id']] = $this->normalize($row);
+                elseif ($proveAbsent) throw new CloudException('identity_changed'); // Exact-label query: a different marker is not absence.
             }
             if ($page >= $data['pages']) { $complete = true; break; }
         }

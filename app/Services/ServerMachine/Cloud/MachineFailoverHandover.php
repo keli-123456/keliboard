@@ -147,10 +147,26 @@ final class MachineFailoverHandover
             if ($run->status === 'running') return false;
             $this->assertOriginal($grant, $run);
             $member = Member::query()->useWritePdo()->where('execution_id', $id)->sole();
-            $attempts = Attempt::query()->useWritePdo()->where('execution_member_id', $member->id)->get();
+            $attempts = Attempt::query()->useWritePdo()->where('execution_member_id', $member->id)->orderBy('ordinal')->get();
             if ($run->status === 'completed') {
-                if ($member->phase !== 'completed' || $attempts->count() !== 1) return false;
-                $attempt = $attempts->first();
+                $attempt = $attempts->last();
+                if ($member->phase !== 'completed' || !$attempt || $member->attempt_id !== $attempt->id) return false;
+                if ($attempts->count() > 1) {
+                    if (!($member->payload['planned'] ?? false)) return false;
+                    foreach ($attempts->slice(0,-1) as $index => $prior) {
+                        $next = $attempts[$index+1];
+                        $old = Task::query()->useWritePdo()->find($prior->task_id);
+                        if ($prior->ordinal !== $index+1 || $next->ordinal !== $prior->ordinal+1
+                            || ($next->payload['previous_attempt_id'] ?? null) !== $prior->id || $prior->status !== 'rejected'
+                            || !empty($prior->payload['dns_set_runs']) || isset($prior->payload['transition_id'])
+                            || !$old || $old->account_id !== $prior->account_id || $old->account_revision !== $prior->account_revision
+                            || !MachineManualCredentialRetry::proven($old)) return false;
+                        if (isset($run->payload['manual_child'])) {
+                            if (!MachineIntentJson::same($old->payload['pending_source'] ?? [],$run->payload['manual_child'])
+                                || ($next->payload['no_create'] ?? null) !== $old->evidence['manual_no_create']) return false;
+                        } elseif (($old->payload['coordinated_attempt'] ?? null) !== $prior->id) return false;
+                    }
+                }
                 $children = $attempt->payload['dns_set_runs'] ?? [];
                 $task = $attempt->task_id ? Task::query()->useWritePdo()->find($attempt->task_id) : null;
                 if (!$task || $task->status !== 'accepted') return false;
@@ -179,7 +195,11 @@ final class MachineFailoverHandover
                     $task = Task::query()->useWritePdo()->find($attempt->task_id);
                     if (!$task || $task->external_id !== null) return false;
                     if ($task->dispatched_at !== null) {
-                        if ($attempt->status !== 'rejected' || !app(MachineFailoverNativeBridge::class)->definitelyRejected($task)) return false;
+                        if ($attempt->status !== 'rejected') return false;
+                        if (isset($run->payload['manual_child'])) {
+                            if (!MachineIntentJson::same($task->payload['pending_source'] ?? [],$run->payload['manual_child'])
+                                || $task->account_id !== $attempt->account_id || !MachineManualCredentialRetry::proven($task)) return false;
+                        } elseif (!app(MachineFailoverNativeBridge::class)->definitelyRejected($task)) return false;
                         $result = 'confirmed_rejected';
                     }
                 }

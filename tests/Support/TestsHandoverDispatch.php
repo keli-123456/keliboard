@@ -437,13 +437,13 @@ trait TestsHandoverDispatch
         self::assertSame($original, $this->records);
     }
 
-    private function plannedOperator(bool $bound = false, ?int $healthyAt = null,string $dnsProvider='aliyun'): array
+    private function plannedOperator(bool $bound = false, ?int $healthyAt = null,string $dnsProvider='aliyun',int $attempts=1): array
     {
         $this->nodeReadiness = true;
         $this->runtimeSchema();
         $source = $this->fixtures[0];
         if (!$bound) DB::table('v2_server')->where('machine_id', $source['machine']->id)->delete();
-        $service = $this->startSets(['A'], $dnsProvider, legacyDns: false, operator: true);
+        $service = $this->startSets(['A'], $dnsProvider, legacyDns: false, operator: true, operatorAttempts: $attempts);
         $this->sourceReport($source, true, $healthyAt);
         $this->enableOperatorWorker();
         config(['machine_failover.runner_enabled' => false]);
@@ -520,7 +520,8 @@ trait TestsHandoverDispatch
     public static function plannedDnsCases(): array
     {
         return [[false, false], [true, false], [false, true], [false, false, true], [false, false, true, true],
-            'cloudflare existing A with manual sibling'=>[false,false,true,true,true]];
+            'cloudflare existing A with manual sibling'=>[false,false,true,true,true],
+            'managed anchor completes after verified credential rejection'=>[false,false,true,true,false,true]];
     }
 
     public static function manualMemberQuotaCases(): array
@@ -599,9 +600,9 @@ trait TestsHandoverDispatch
     }
 
     #[DataProvider('plannedDnsCases')]
-    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns, bool $manage = false, bool $manual = false,bool $cf=false): void
+    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns, bool $manage = false, bool $manual = false,bool $cf=false,bool $retry=false): void
     {
-        [$service, $source, $operator, $member] = $this->plannedOperator($bound,dnsProvider:$cf ? 'cloudflare' : 'aliyun');
+        [$service, $source, $operator, $member] = $this->plannedOperator($bound,dnsProvider:$cf ? 'cloudflare' : 'aliyun',attempts:$retry ? 2 : 1);
         if ($cf) {
             $sibling = ['id'=>str_repeat('f',32),'name'=>'native-sets.example.test','type'=>'A','content'=>'1.0.0.1',
                 'ttl'=>120,'proxied'=>false,'locked'=>false,'comment'=>'manual sibling'];
@@ -628,11 +629,16 @@ trait TestsHandoverDispatch
         self::assertSame(0, Plan::query()->where('status', MachineFailoverPlannedReplacement::MODE)->sole()->observation_id);
         Bus::assertDispatchedTimes(MachineFailoverOperatorRunJob::class, 1);
         Bus::assertNotDispatched(MachineFailoverRunJob::class);
+        if ($retry) $this->mode='reject';
         $job = Bus::dispatched(MachineFailoverOperatorRunJob::class)->last();
         $job->handle($this->runner());
         $job->handle($this->runner());
         self::assertCount(1, $this->posts);
         $run = ['id' => $accepted['execution_id']];
+        if ($retry) {
+            for ($i=0;$i<3 && count($this->posts)<2;$i++) $this->operatorTick($run);
+            self::assertCount(2,$this->posts);
+        }
         $task = $this->task();
         self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
         $now = time();
@@ -656,7 +662,7 @@ trait TestsHandoverDispatch
         for ($i = 0; $i < 12 && ($run['status'] ?? 'running') === 'running'; $i++) $run = $this->operatorTick($run);
         self::assertSame($changedBeforeDns ? 'needs_review' : 'completed', $run['status'], json_encode($run));
         self::assertSame($changedBeforeDns ? 0 : 1, $this->dnsWrites);
-        self::assertCount(1, $this->posts);
+        self::assertCount($retry ? 2 : 1, $this->posts);
         self::assertSame(0, $this->candidateDeletes);
         self::assertSame($changedBeforeDns ? 'active' : 'retained',
             MachineOwnedInstance::query()->where('task_id', $source['source']->id)->value('status'));
@@ -672,7 +678,7 @@ trait TestsHandoverDispatch
                 config(['machine_failover.manual_record_enrollment_scopes' => $webPolicy]);
             }
             $next = $preview($member);
-            self::assertNull($next['blocker'], json_encode($next));
+            self::assertSame($retry ? 'credential_group_exhausted' : null,$next['blocker'],json_encode($next));
             self::assertSame(1, Grant::query()->count());
         }
     }
@@ -1789,7 +1795,7 @@ trait TestsHandoverDispatch
         $this->records[$id] = array_replace($record, ['RecordId' => $id]);
     }
 
-    public function test_planned_operator_does_not_replace_a_definitely_rejected_attempt(): void
+    public function test_planned_operator_respects_single_attempt_cap_even_after_proven_rejection(): void
     {
         [$service, , $operator, $member] = $this->plannedOperator();
         $this->issueHandover($service['id'], $service['revision'], operator: true);
@@ -1804,6 +1810,27 @@ trait TestsHandoverDispatch
         self::assertSame('rejected', Attempt::query()->sole()->status);
         self::assertCount(1, $this->posts);
         self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_planned_operator_rotates_only_after_verified_empty_create(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator(attempts:3);
+        $this->issueHandover($service['id'], $service['revision'], operator:true);
+        $preview = $operator->preview($service['id'],$service['revision'],$this->admin->id,$member);
+        self::assertNull($preview['blocker'],json_encode($preview));
+        $this->mode = 'reject';
+        $run = $operator->start($service['id'],$preview['confirmation'],$this->admin->id);
+        $first = Bus::dispatched(MachineFailoverOperatorRunJob::class)->last();
+        $first->handle($this->runner());
+        $old = $this->task();
+        self::assertTrue(\App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::proven($old), json_encode([$old->status,$old->reason,$old->evidence]));
+        for ($i=0; $i<3 && count($this->posts)<2; $i++) $this->operatorTick(['id'=>$run['execution_id']]);
+        $first->handle($this->runner());
+        self::assertCount(2,$this->posts,json_encode(Member::query()->sole()->only(['phase','reason'])));
+        self::assertNotSame($this->posts[0][0],$this->posts[1][0]);
+        self::assertSame(2,Attempt::query()->count());
+        self::assertNull($old->fresh()->external_id);
+        self::assertSame(0,$this->dnsWrites);
     }
 
     public function test_operator_ticket_is_bound_to_one_run_while_the_legacy_switches_stay_closed(): void
@@ -1871,6 +1898,42 @@ trait TestsHandoverDispatch
         self::assertFalse(config('machine_failover.runner_enabled'));
         self::assertFalse(config('machine_acceptance.allow_dns'));
         Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
+    }
+
+    public static function manualCredentialBoundaries(): array
+    {
+        return [['rate'],['unknown_absent'],['reject_check_denied'],['reject_check_partial'],['reject_but_found'],['reject_check_rate'],['reject_all']];
+    }
+
+    #[DataProvider('manualCredentialBoundaries')]
+    public function test_manual_credential_retry_is_bound_to_the_original_post(string $mode): void
+    {
+        [$service, , $operator,$member] = $this->plannedOperator(attempts:3);
+        $this->issueHandover($service['id'],$service['revision'],operator:true);
+        $preview=$operator->preview($service['id'],$service['revision'],$this->admin->id,$member);
+        $this->mode=$mode;
+        $reply=$operator->start($service['id'],$preview['confirmation'],$this->admin->id);
+        $run=['id'=>$reply['execution_id']];
+        $job=Bus::dispatched(MachineFailoverOperatorRunJob::class)->last();
+        $job->handle($this->runner());
+        $old=$this->task();
+        self::assertCount(1,$this->posts);
+        if ($mode==='reject_check_rate' || $mode==='rate') {
+            self::assertGreaterThanOrEqual(time()+115,$old->next_check_at);
+            $job->handle($this->runner());
+            self::assertCount(1,$this->posts);
+        }
+        if ($mode==='reject_check_rate') {
+            DB::table('v2_machine_credential_health')->where('kind','rate_limited')->update(['blocked_until'=>time()-1]);
+            $this->mode='ok';
+        } elseif ($mode==='unknown_absent') $this->mode='reject_check_denied';
+        for ($i=0;$i<4 && Execution::findOrFail($run['id'])->status==='running';$i++) $this->operatorTick($run);
+        $rotated=in_array($mode,['reject_check_rate','reject_all'],true);
+        self::assertCount($rotated?2:1,$this->posts,json_encode([$mode,$old->fresh()->reason,Member::query()->sole()->reason]));
+        self::assertCount(count($this->posts),array_unique(array_column($this->posts,0)));
+        self::assertSame($rotated,\App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::proven($old->fresh()));
+        if ($mode==='reject_but_found') self::assertNotNull($old->fresh()->external_id);
+        self::assertSame(0,$this->dnsWrites);
     }
 
     public function test_revoked_operator_ticket_cannot_claim_a_provider_intent(): void

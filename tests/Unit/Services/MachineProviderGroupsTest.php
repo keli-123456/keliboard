@@ -44,6 +44,7 @@ class MachineProviderGroupsTest extends TestCase
     private User $admin;
     private ServerMachine $machine;
     private ?string $fault = null;
+    private bool $childCredentialRetry = false;
 
     protected function setUp(): void
     {
@@ -71,6 +72,8 @@ class MachineProviderGroupsTest extends TestCase
         Http::fake(function ($request) {
             $this->assertSame('GET', $request->method());
             if ($this->fault === 'forbidden') return Http::response([], 403);
+            if (str_starts_with($this->fault ?? '', 'primary_') && $request->hasHeader('Authorization','Bearer synthetic-never-output-secret'))
+                return Http::response([], (int) substr($this->fault,8));
             $path = parse_url($request->url(), PHP_URL_PATH);
             if ($path === '/v4/linode/instances/123') {
                 return Http::response(['id' => 123, 'status' => 'running', 'region' => 'sg-sin-2', 'type' => 'g6-standard-2',
@@ -132,6 +135,41 @@ class MachineProviderGroupsTest extends TestCase
             'machine_authority' => hash('sha256', $this->machine->token)]);
         app(MachineAddressInventory::class)->record($this->machine, $installation, ['public_ipv4' => '8.8.4.4'], time());
         return $resource;
+    }
+
+    #[DataProvider('catalogCredentialFailures')]
+    public function test_catalog_retries_only_an_unusable_group_credential(string $provider, int $status): void
+    {
+        $backup = $provider === 'linode' ? $this->second : $this->account($provider);
+        $backup->fill(['credentials' => ['api_token' => 'catalog-fixture-backup']])->save();
+        $this->fault = 'primary_'.$status;
+        if ($status === 403) {
+            $catalog = $this->catalog($provider,true);
+            self::assertSame($backup->id,$catalog['source_account_id']);
+            self::assertNotEmpty($catalog['images']);
+            self::assertSame($catalog,$this->catalog($provider));
+            self::assertCount(1,Http::recorded(fn ($r) => $r->hasHeader('Authorization','Bearer synthetic-never-output-secret')));
+        } else {
+            $this->code($status === 429 ? 'provider_rate_limited' : 'provider_unavailable',fn () => $this->catalog($provider,true));
+            Http::assertNotSent(fn ($r) => $r->hasHeader('Authorization','Bearer catalog-fixture-backup'));
+        }
+    }
+
+    public static function catalogCredentialFailures(): iterable
+    {
+        foreach (['linode','digitalocean','vultr'] as $provider)
+            foreach ([403,429,503] as $status) yield "$provider-$status" => [$provider,$status];
+    }
+
+    public function test_catalog_skips_a_token_alias_and_never_uses_another_group(): void
+    {
+        $foreign = $this->account('linode');
+        $foreign->update(['credentials'=>['api_token'=>'outside-fixture-token'],
+            'group_id'=>app(MachineCloudGroupService::class)->save(['name'=>'Outside fixture group'])->id]);
+        $this->fault='primary_403';
+        $this->code('provider_forbidden', fn () => $this->catalog('linode',true));
+        Http::assertSentCount(1);
+        Http::assertNotSent(fn ($r) => $r->hasHeader('Authorization','Bearer outside-fixture-token'));
     }
     public function test_existing_source_can_use_grouped_replacement_template_without_changing_source(): void
     {
@@ -229,6 +267,7 @@ class MachineProviderGroupsTest extends TestCase
 
     public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set'],
         'planned child from healthy source with service automation disabled'=>['member_a_set',false,false,false,true],
+        'planned child retries a proven absent droplet'=>['member_a_set',false,false,false,true,'aliyun',true],
         'planned child with automation enabled and inherited DNS slots'=>['member_a_set',false,false,true,true],
         'rotate inherited member with explicit dual-stack slots'=>['member_a_set',true],
         'first publication into existing dual-stack layout'=>['member_a_set',false,true],
@@ -236,8 +275,10 @@ class MachineProviderGroupsTest extends TestCase
         'first publication with only the enrolled anchor'=>['member_a_set',false,true,true]]; }
 
     #[DataProvider('firstScans')]
-    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun'): void
+    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun',bool $retryCredential=false): void
     {
+        $this->childCredentialRetry = $retryCredential;
+        if ($retryCredential) $this->account('digitalocean')->update(['credentials'=>['api_token'=>'child-fixture-backup']]);
         if ($scenario === 'member_a_set')
             (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
         foreach (['2026_11_07_140000_create_machine_failover_services', '2026_12_03_230000_scope_failover_members_to_independent_policies',
@@ -245,6 +286,12 @@ class MachineProviderGroupsTest extends TestCase
             '2026_12_03_000003_add_machine_failover_check_timing', '2026_11_07_160000_create_machine_credential_health',
             '2026_11_06_040000_create_machine_failover_observations'] as $name)
             (require base_path("database/migrations/$name.php"))->up();
+        if ($retryCredential) {
+            foreach (Account::where('provider','digitalocean')->get() as $credential)
+                DB::table('v2_machine_cloud_identity')->insert(['account_id'=>$credential->id,'provider'=>'digitalocean',
+                    'credential_key'=>app(\App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth::class)->credentialKey($credential),
+                    'identity_key'=>hash('sha256','fixture-account-'.$credential->id),'verified_at'=>time(),'checked_at'=>time()]);
+        }
         if ($scenario === 'receipt_review')
             (require base_path('database/migrations/2026_12_04_000001_add_failover_member_auto_enrollment.php'))->up();
         config(['machine_failover.operator_enabled' => true,
@@ -766,17 +813,24 @@ class MachineProviderGroupsTest extends TestCase
         app()->instance(DigitalOceanProvisionClient::class,$provider);
         $remote=['external_id'=>'790','provider_created_at'=>'2026-01-03T00:00:00Z','public_ips'=>['8.8.8.9'],'status'=>'running'];
         if ($manual) $remote['public_ips'][]='2606:4700::1115';
-        $creates=0;
-        $provider->method('create')->willReturnCallback(function ($account,$request,$since) use (&$creates) {
+        $creates=0; $credentials=[];
+        $provider->method('create')->willReturnCallback(function ($account,$request,$since) use (&$creates,&$credentials) {
             self::assertTrue(MachineFailoverOperatorPermit::allowsCreate($account,$request,$since));
             self::assertFalse(MachineFailoverOperatorPermit::allowsCreate($account,$request,$since));
             self::assertSame(['sgp1','s-1vcpu-2gb','debian-12-x64'],[$request['region'],$request['size'],$request['image']]);
             $creates++;
+            $credentials[]=$account->id;
+            if ($this->childCredentialRetry && $creates===1)
+                throw new \App\Services\ServerMachine\Cloud\CloudRequestFailure(
+                    app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('digitalocean','POST',403));
             throw new CloudException('outcome_uncertain');
         });
         $provider->method('instance')->willReturn($remote);
         $readback=$remote;
-        $provider->method('reconcile')->willReturnCallback(function () use (&$readback){return $readback;});
+        $provider->method('reconcile')->willReturnCallback(function ($account) use (&$readback,&$credentials){
+            self::assertSame(end($credentials),$account->id);
+            return $this->childCredentialRetry && count($credentials)===1 ? null : $readback;
+        });
         $publish($packet($source->installation_id,$source->ip,$now-20,$manual));
         self::assertArrayHasKey($source->installation_id,$private); $scan(); $scan();
         self::assertNull($member->fresh()->auto_task_id); self::assertSame(0,$creates);
@@ -864,6 +918,16 @@ class MachineProviderGroupsTest extends TestCase
             DB::table('v2_machine_provision_task')->pluck('reason'),DB::table('v2_machine_failover_observation')->get(['state','reason','consecutive_failures'])]));
         $task=Task::query()->findOrFail($member->fresh()->auto_task_id);
         self::assertNotNull($task->dispatched_at); self::assertNull($task->external_id);
+        $expectedCreates=$this->childCredentialRetry ? 2 : 1;
+        if ($this->childCredentialRetry) {
+            $old=$task;
+            self::assertTrue(\App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::proven($old));
+            $scan();
+            $task=Task::query()->findOrFail($member->fresh()->auto_task_id);
+            self::assertCount(2,$credentials,json_encode([\App\Models\MachineFailoverExecutionMember::where('execution_id',$runId)->value('reason'),$task->reason]));
+            self::assertNotSame($credentials[0],$credentials[1]);
+            self::assertSame($old->id,$task->payload['manual_child_previous']);
+        }
         if ($manual) {
             if ($settings['enabled']) {
                 app(\App\Services\ServerMachine\Cloud\MachineFailoverChildReplacement::class)->advance($member->fresh(),(object)$settings,['state'=>'healthy']);
@@ -884,7 +948,7 @@ class MachineProviderGroupsTest extends TestCase
             }
         }
         $task->update(['next_check_at'=>0]); $scan();
-        self::assertSame($remote['external_id'],$task->refresh()->external_id); self::assertSame(1,$creates);
+        self::assertSame($remote['external_id'],$task->refresh()->external_id); self::assertSame($expectedCreates,$creates);
         $new=$task->installation_id; $ip=$remote['public_ips'][0]; $secret=bin2hex(random_bytes(32));
         $task->update(['dispatched_at'=>$now-15,'callback_hash'=>hash('sha256',$secret)]);
         self::assertTrue(app(MachineProvisionService::class)->callback($task->id,$new,$secret,'succeeded'));
@@ -902,12 +966,12 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame('completed',\App\Models\MachineFailoverExecution::findOrFail($runId)->status,
                 json_encode([$writes,DB::table('v2_machine_failover_execution_member')->value('reason')]));
             self::assertSame('retained',$source->fresh()->status); self::assertSame('active',$sibling->fresh()->status);
-            self::assertSame(1,$creates); self::assertEquals($settings,(array)$auto->first());
+            self::assertSame($expectedCreates,$creates); self::assertEquals($settings,(array)$auto->first());
             self::assertSame(['501','503'],$writes); self::assertSame($expected,$rows);
             self::assertNull($grant->fresh()->writer_slot); self::assertNotNull($grant->fresh()->closure_receipt);
             config(['machine_failover.manual_record_enrollment_scopes'=>[$service=>$webPolicy]]);
             self::assertNull($op->preview($service,$rev,$this->admin->id,$member->id)['blocker']);
-            self::assertSame(1,$creates);
+            self::assertSame($expectedCreates,$creates);
             return;
         }
         $readback['external_id']='wrong'; $step();

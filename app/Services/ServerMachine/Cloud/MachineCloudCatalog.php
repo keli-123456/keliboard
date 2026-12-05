@@ -18,9 +18,24 @@ class MachineCloudCatalog
         $cached = Cache::get($key);
         if (!$refresh && is_array($cached) && ($cached['expires_at'] ?? 0) > time()) return $cached;
         if (!$readOnly) Cache::forget($key);
-        $account = MachineCloudAccount::query()->findOrFail($pool['accounts']->first()->id);
         $client = match ($provider) { 'linode' => app(LinodeClient::class), 'digitalocean' => app(DigitalOceanClient::class), 'vultr' => app(VultrClient::class) };
-        $options = $client->catalog($account);
+        $seen = []; $last = null; $deadline = microtime(true) + 45;
+        foreach ($pool['accounts'] as $entry) {
+            $account = MachineCloudAccount::query()->findOrFail($entry->id);
+            if ($account->group_id !== $group || $account->provider !== $provider || $account->revision !== $entry->revision
+                || $account->group_revision !== $entry->group_revision)
+                throw new CloudException('credential_group_changed');
+            $keyId = app(MachineCloudCredentialHealth::class)->credentialKey($account);
+            if (isset($seen[$keyId])) continue;
+            $seen[$keyId] = true;
+            try { $options = $client->catalog($account,$deadline); break; }
+            catch (CloudRequestFailure $e) {
+                if ($e->decision['provider'] !== $provider || $e->decision['outcome'] !== 'rejected'
+                    || !in_array($e->decision['kind'], ['auth_invalid','permission_denied','billing_locked','quota_exhausted'], true)) throw $e;
+                $last = $e;
+            }
+        }
+        if (!isset($options)) throw $last ?? new CloudException('credential_group_exhausted');
         if (app(MachineFailoverCredentials::class)->pool($group, $provider)['fingerprint'] !== $pool['fingerprint']) throw new CloudException('credential_group_changed');
         $result = ['provider' => $provider, 'credential_group_id' => $group, 'pool_fingerprint' => $pool['fingerprint'],
             'source_account_id' => $account->id, 'checked_at' => time(), 'expires_at' => time() + 600,

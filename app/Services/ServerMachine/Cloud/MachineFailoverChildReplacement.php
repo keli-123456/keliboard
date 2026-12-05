@@ -149,7 +149,8 @@ final class MachineFailoverChildReplacement
         $plan = $task->payload['plan'];
         if (!MachineIntentJson::same($task->payload['pending_source'] ?? [], $pin) || $task->slot !== $policy->slot
             || $task->machine_id !== $policy->machine_id || $task->admin_id !== $pin['admin'] || !$task->installation_id
-            || $task->installation_id === $source->installation_id || ($bind ? $member->auto_task_id !== null : $member->auto_task_id !== $task->id)
+            || $task->installation_id === $source->installation_id || ($bind ? $member->auto_task_id !== ($task->payload['manual_child_previous'] ?? null) : $member->auto_task_id !== $task->id)
+            || (isset($task->payload['manual_child_previous']) && !MachineManualChildReplacement::is($pin))
             || !app(MachineFailoverCredentials::class)->owns($policy,$task) || $plan['authorized_keys'] !== [] || $plan['source_ref'] !== []
             || ($plan['create_ipv6'] ?? true) !== ($policy->create_ipv6 ?? true)
             || $plan['machine_id'] !== $policy->machine_id || $plan['slot'] !== $policy->slot

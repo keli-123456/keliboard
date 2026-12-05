@@ -101,7 +101,7 @@ class MachineFailoverCredentials
         return $account;
     }
 
-    public function rotationPlan(Policy $policy, Task $task, array $failure, array $attempted = []): array
+    public function rotationPlan(Policy $policy, Task $task, array $failure, array $attempted = [], bool $manual = false): array
     {
         if (!$this->grouped($policy) || !$this->owns($policy, $task)) return ['automatic' => false, 'dispatch_allowed' => false, 'action' => 'stop',
             'reason' => 'single_credential', 'next_account_id' => null, 'next_account_revision' => null];
@@ -120,11 +120,11 @@ class MachineFailoverCredentials
                 'credential_key' => $health->credentialKey($account), 'identity_key' => $health->identityKey($account),
                 'attempts' => (clone $history)->where('created_at', '>=', time() - 86400)->count(), 'last_attempt_at' => $last ?? 0,
                 'eligible' => $health->status($account, $plan)['eligible'] && $available,
-                'budget_available' => !$limits->policyReached($policy)
+                'budget_available' => ($manual || !$limits->policyReached($policy))
                     && ($last === null || $last + $policy->cooldown_seconds <= time())];
         }
         usort($candidates, fn ($a, $b) => [$a['attempts'], $a['last_attempt_at'], $a['id']] <=> [$b['attempts'], $b['last_attempt_at'], $b['id']]);
-        $remaining = $policy->daily_limit === 0 ? 1000 : max(0, $policy->daily_limit - Task::query()->where('machine_id', $policy->machine_id)->where('slot', $policy->slot)->where('created_at', '>=', time() - 86400)->count());
+        $remaining = $manual || $policy->daily_limit === 0 ? 1000 : max(0, $policy->daily_limit - Task::query()->where('machine_id', $policy->machine_id)->where('slot', $policy->slot)->where('created_at', '>=', time() - 86400)->count());
         return app(MachineCredentialRotationPlanner::class)->decide($failure, ['id' => $current->id, 'provider' => $current->provider,
             'group_id' => $policy->credential_group_id, 'credential_key' => $health->credentialKey($current), 'identity_key' => $health->identityKey($current)], $candidates, $remaining,
             array_values(array_unique(array_merge($attempted, [$task->account_id]))));

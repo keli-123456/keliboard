@@ -5,10 +5,10 @@ use App\Models\MachineCloudAccount;
 
 trait JsonProvisioning
 {
-    public function catalog(MachineCloudAccount $account): array
+    public function catalog(MachineCloudAccount $account, ?float $deadline = null): array
     {
         MachineProvisionProviders::assertProvider($account, static::PROVISION_PROVIDER);
-        return parent::catalog($account);
+        return parent::catalog($account,$deadline);
     }
     public function instance(MachineCloudAccount $account, string $id): array
     {
@@ -47,7 +47,7 @@ trait JsonProvisioning
         if ($account->provider === 'vultr') app(MachineInstanceLogins::class)->retain($account, $snapshot, $raw['default_password'] ?? null);
         return $snapshot;
     }
-    public function reconcile(MachineCloudAccount $account, array $request, int $since): ?array
+    public function reconcile(MachineCloudAccount $account, array $request, int $since, bool $proveAbsent = false): ?array
     {
         MachineProvisionProviders::assertProvider($account, static::PROVISION_PROVIDER); $this->creationRequest($request, false);
         $rows = $this->provisionPages($account); $found = []; $seen = [];
@@ -56,6 +56,10 @@ trait JsonProvisioning
             if ((!is_int($id) && !is_string($id)) || isset($seen[(string) $id])) throw new CloudException('reconcile_incomplete');
             $seen[(string) $id] = true;
             if ($this->creationMatches($row, $request, $since)) $found[(string) $id] = $this->provisionSnapshot($row);
+            elseif ($proveAbsent) {
+                $field = static::PROVISION_PROVIDER === 'digitalocean' ? 'name' : 'label';
+                if (!is_string($row[$field] ?? null) || $row[$field] === $request[$field]) throw new CloudException('identity_changed');
+            }
         }
         if (count($found) > 1) throw new CloudException('duplicate_candidates');
         return $found ? array_values($found)[0] : null;

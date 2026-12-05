@@ -95,16 +95,20 @@ class MachineProvisionService
         return $this->enqueue($input, $requestId, $admin, initial: $pin);
     }
 
-    public function queuePendingSource(array $input, array $pin): array
+    public function queuePendingSource(array $input, array $pin, ?string $retryOf = null): array
     {
         $identity = MachineManualChildReplacement::is($pin) ? 'manual-child:'.$pin['execution'] : (MachineFailoverChildReplacement::is($pin)
             ? MachineIntentJson::encode(['replace', $pin['member'], $pin['source'], $pin['generation'], $pin['context'], $pin['first_failure']])
             : 'first:' . $pin['id'] . ':' . $pin['revision']);
-        return $this->enqueue($input, substr(hash('sha256', $identity), 0, 32), $pin['admin'], pending: $pin);
+        if ($retryOf !== null) {
+            if (!MachineManualChildReplacement::is($pin) || !Str::isUuid($retryOf)) throw new CloudException('original_intent_only');
+            $identity .= ':after:'.$retryOf;
+        }
+        return $this->enqueue($input, substr(hash('sha256', $identity), 0, 32), $pin['admin'], pending: $pin, retryOf: $retryOf);
     }
 
     private function enqueue(array $input, string $requestId, int $admin, ?int $replacementPlan = null, ?array $isolated = null,
-        ?string $attemptId = null, ?array $initial = null, ?array $pending = null): array
+        ?string $attemptId = null, ?array $initial = null, ?array $pending = null, ?string $retryOf = null): array
     {
         if ($pending !== null && MachineFailoverOperatorPermit::current()?->allowsPending($pending) !== true) throw new CloudException('initial_source_not_authorized');
         if ($attemptId === null && $pending === null) $this->gate();
@@ -117,7 +121,7 @@ class MachineProvisionService
             throw new CloudException('initial_source_not_authorized');
         if (isset($plan['credential_pool']) && $replacementPlan === null && $isolated === null && $attemptId === null && $initial === null && $pending === null) throw new CloudException('invalid_plan');
         return Cache::lock('machine-provision:slot:' . hash('sha256', $plan['machine_id'] . ':' . $plan['slot']), 120)
-            ->block(2, fn () => $this->quotaLocked($plan['provider'] ?? 'linode', fn () => $this->locked($plan['account_id'], function () use ($plan, $requestId, $admin, $replacementPlan, $isolated, $attemptId, $initial, $pending) {
+            ->block(2, fn () => $this->quotaLocked($plan['provider'] ?? 'linode', fn () => $this->locked($plan['account_id'], function () use ($plan, $requestId, $admin, $replacementPlan, $isolated, $attemptId, $initial, $pending, $retryOf) {
             $this->actor($admin);
             $attempt = $attemptId === null ? null : \App\Models\MachineFailoverAttempt::query()->findOrFail($attemptId);
             $permit = MachineFailoverOperatorPermit::current();
@@ -154,6 +158,11 @@ class MachineProvisionService
                 return $this->present($existing);
             }
             $account = MachineCloudAccount::query()->findOrFail($plan['account_id']);
+            if ($retryOf !== null) {
+                $choice = app(MachineManualChildReplacement::class)->retryChoice($pending, Task::query()->findOrFail($retryOf));
+                if ($plan['account_id'] !== $choice['account_id'] || !MachineIntentJson::same($plan['credential_pool'],$choice['credential_pool']))
+                    throw new CloudException('credential_group_changed');
+            }
             $health = app(MachineCloudCredentialHealth::class); $health->assertEligible($account, $plan);
             $machine = ServerMachine::query()->findOrFail($plan['machine_id']);
             if ($account->provider !== ($plan['provider'] ?? 'linode') || !$machine->is_active) throw new CloudException('invalid_plan');
@@ -173,7 +182,7 @@ class MachineProvisionService
             $marker = 'keli-create-' . bin2hex(random_bytes(12));
             $data = $this->bootstrap->build($machine, $plan['panel_origin'], $id, $installation, $secret, $usdo1, managedFirstInstall: $isolated === null);
             $request = $provider->buildRequest($plan, $id, $marker, $data);
-            $task = DB::transaction(function () use ($id, $key, $admin, $account, $machine, $plan, $hash, $installation, $secret, $marker, $request, $replacement, $isolated, $attempt, $usdo1, $initial, $pending) {
+            $task = DB::transaction(function () use ($id, $key, $admin, $account, $machine, $plan, $hash, $installation, $secret, $marker, $request, $replacement, $isolated, $attempt, $usdo1, $initial, $pending, $retryOf) {
                 $replacementId = $replacement === null ? null : MachineReplacementTask::query()->create($replacement + [
                     'task_id' => $id, 'status' => 'queued', 'notice_event' => (string) Str::uuid(),
                     'steps' => [['state' => 'queued', 'reason' => null, 'created_at' => time()]],
@@ -185,6 +194,7 @@ class MachineProvisionService
                     'payload' => ['plan' => $plan, 'request' => $request] + ($isolated === null ? [] : ['isolated_acceptance' => $isolated])
                         + ($initial === null ? [] : ['initial_source' => $initial])
                         + ($pending === null ? [] : ['pending_source' => $pending])
+                        + ($retryOf === null ? [] : ['manual_child_previous' => $retryOf])
                         + ($usdo1 === null ? [] : ['usdo1_callback_origin' => $usdo1->origin,
                             'usdo1_callback_transport_sha256' => $usdo1->privateCallback->fingerprint()])
                         + ($attempt === null ? [] : ['coordinated_attempt' => $attempt->id]), 'status' => 'queued',
@@ -248,7 +258,11 @@ class MachineProvisionService
                 $provider = $this->provider->client($account, $payload['plan']);
                 $phase = 'credentials'; $health = app(MachineCloudCredentialHealth::class);
                 $credentialState = $health->status($account, $payload['plan'], $task->dispatched_at === null ? null : $task->id);
-                if (!$credentialState['eligible']) {
+                $pendingDenial = $operator ? MachineManualCredentialRetry::pending($task) : null;
+                // A credential-scoped POST refusal does not forbid an identity-pinned GET.
+                $readDeniedPost = $pendingDenial && !array_filter($credentialState['reasons'], fn ($r) => $r['pending']
+                    && ($r['kind'] !== $pendingDenial['kind'] || $r['operation'] !== 'create'));
+                if (!$credentialState['eligible'] && !$readDeniedPost) {
                     if ($credentialState['state'] === 'cooldown') { $this->wait($task, $credentialState['retry_at']); return; }
                     throw new CloudException('credential_health_blocked');
                 }
@@ -308,8 +322,9 @@ class MachineProvisionService
                     }
                 } elseif (!$task->external_id) {
                     $phase = 'reconcile';
-                    $snapshot = $provider->reconcile($account, $payload['request'], $task->dispatched_at);
+                    $snapshot = $provider->reconcile($account, $payload['request'], $task->dispatched_at, $pendingDenial !== null);
                     if (!app(MachineFailoverRunner::class)->workerOwns($task)) return;
+                    if ($snapshot === null && $pendingDenial) { $this->markAbsent($task,'create',$pendingDenial); return; }
                     if (!$snapshot) { $this->move($task, 'outcome_unknown', 'outcome_uncertain'); $this->wait($task); return; }
                     if (!$this->acceptSnapshot($task, $snapshot)) return;
                     $health->resolveIntent($account, $task->id);
@@ -352,13 +367,47 @@ class MachineProvisionService
                     $this->move($task, 'waiting_provider', 'resource_missing'); $this->wait($task); return;
                 }
                 $this->captureReplacementFailure($task, $error);
-                if (isset($account) && $account) $this->captureFailure($task, $account, $error, $task->dispatched_at === null ? 'preflight' : ($task->external_id ? 'readback' : 'create'));
+                $operation = !$task->dispatched_at ? 'preflight' : ($phase === 'create' ? 'create' : 'readback');
+                if (isset($account) && $account) $this->captureFailure($task, $account, $error, $operation);
                 $reason = $this->reason($error->getMessage());
                 if (in_array($reason, ['provider_unavailable', 'provider_rate_limited', 'reconcile_incomplete', 'replacement_evidence_pending'], true)) {
                     $this->move($task, $task->dispatched_at && !$task->external_id ? 'outcome_unknown' : $task->status, $reason);
                     $this->wait($task, $error instanceof CloudRequestFailure ? time() + $error->decision['cooldown_seconds'] : null); return;
                 }
-                $rejected = isset($task->payload['coordinated_attempt']) && app(MachineFailoverNativeBridge::class)->mayFinishRejected($task, $error);
+                $rejected = $operation !== 'readback' && isset($task->payload['coordinated_attempt']) && app(MachineFailoverNativeBridge::class)->mayFinishRejected($task, $error);
+                if (($operator ?? false) && $error instanceof CloudRequestFailure && in_array($phase,['create','preflight'],true)
+                    && MachineManualCredentialRetry::denied($error->decision) && MachineManualCredentialRetry::emptyIdentity($task)
+                    && (MachineManualChildReplacement::is($task->payload['pending_source'] ?? [])
+                        || ($permit->automaticGeneration === null && MachineFailoverAgentOnly::plannedForTask($task)))) {
+                    // A missing ID alone is not proof: once POST was sent, reconcile its original marker and credential.
+                    if (!$task->dispatched_at) { $this->markAbsent($task,'preflight',$error->decision); return; }
+                    if ($phase === 'create') {
+                        $e = $task->evidence;
+                        $e['manual_denied_post'] = ['failure'=>$error->decision,'seal'=>MachineManualCredentialRetry::seal($task,'create',$error->decision)];
+                        $this->move($task,'outcome_unknown',$reason,$e);
+                        try {
+                            $snapshot = $provider->reconcile($account,$payload['request'],$task->dispatched_at,true);
+                            if (!app(MachineFailoverRunner::class)->workerOwns($task)) return;
+                            if ($snapshot === null) $this->markAbsent($task,'create',$error->decision);
+                            elseif ($this->acceptSnapshot($task,$snapshot)) { $this->move($task,'waiting_provider'); $this->wait($task); }
+                            return;
+                        }
+                        catch (CloudRequestFailure $check) {
+                            if (!app(MachineFailoverRunner::class)->workerOwns($task)) return;
+                            if (in_array($check->decision['kind'],['rate_limited','provider_unavailable'],true)) {
+                                $this->captureFailure($task,$account,$check,'readback');
+                                $this->move($task,'outcome_unknown',$check->getMessage());
+                                $this->wait($task,time()+$check->decision['cooldown_seconds']); return;
+                            }
+                        } catch (CloudException $check) {
+                            if (!app(MachineFailoverRunner::class)->workerOwns($task)) return;
+                            if ($check->getMessage() === 'reconcile_incomplete') {
+                                $this->move($task,'outcome_unknown','reconcile_incomplete'); $this->wait($task); return;
+                            }
+                        }
+                    }
+                    $rejected = false;
+                }
                 $this->move($task, $task->dispatched_at && !$rejected ? 'needs_review' : ($reason === 'source_recovered' ? 'cancelled' : 'failed'), $reason);
             } catch (\Throwable $error) {
                 if (!app(MachineFailoverRunner::class)->workerOwns($task)) return;
@@ -526,6 +575,23 @@ class MachineProvisionService
             }
         }
         $task->evidence = $evidence; $task->save();
+    }
+
+    private function markAbsent(Task $task, string $phase, array $failure): void
+    {
+        DB::transaction(function () use ($task,$phase,$failure) {
+            $task = Task::query()->lockForUpdate()->findOrFail($task->id);
+            if (!app(MachineFailoverRunner::class)->workerOwns($task) || in_array($task->status,Task::TERMINAL,true)) return;
+            if (!MachineManualCredentialRetry::emptyIdentity($task)
+                || ($phase === 'create' && !MachineIntentJson::same(MachineManualCredentialRetry::pending($task) ?? [],$failure))) {
+                $this->move($task,'needs_review','original_intent_only'); return;
+            }
+            $e = $task->evidence ?? [];
+            $e['credential_failure'] = $failure;
+            $e['credential_failure_operation'] = $phase;
+            $e['manual_no_create'] = MachineManualCredentialRetry::seal($task,$phase,$failure);
+            $this->move($task,'failed',$this->reason($failure['code']),$e);
+        });
     }
     private function captureReplacementFailure(Task $task, CloudException $error): void
     {

@@ -628,7 +628,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
                 if ($request->method() === 'POST') {
                     $token = $request->header('Authorization')[0]; $this->posts[] = [$token, $request['label']];
                     if ($this->duringPost) ($this->duringPost)();
-                    if ($this->mode === 'reject_all' || $this->mode === 'reject' && count($this->posts) === 1) return Http::response(['errors' => [['reason' => 'fixture denial']]], 401);
+                    if ($this->mode === 'reject_all' || in_array($this->mode,['reject','reject_check_rate','reject_check_partial','reject_check_denied'],true) && count($this->posts) === 1) return Http::response(['errors' => [['reason' => 'fixture denial']]], 401);
                     if ($this->mode === 'billing' && count($this->posts) === 1) return Http::response(['errors' => [['reason' => 'fixture billing']]], 402);
                     if ($this->mode === 'quota' && count($this->posts) === 1) return Http::response(['errors' => [['reason' => 'quota exceeded']]], 422);
                     if ($this->mode === 'rate') return Http::response(['errors' => [['reason' => 'fixture rate']]], 429, ['Retry-After' => '120']);
@@ -637,6 +637,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
                         'ipv4' => [count($this->posts) === 1 ? '8.8.4.4' : '9.9.9.11'], 'ipv6' => $this->dualStack ? '2600:3c00::' . (100 + count($this->posts)) : ''];
                     $row['backups'] = ['enabled' => false];
                     if ($this->mode !== 'unknown_absent') $this->remote[$row['id']] = $row;
+                    if ($this->mode === 'reject_but_found') return Http::response([],403);
                     if (str_starts_with($this->mode, 'unknown')) return Http::response([], 503);
                     return Http::response($row);
                 }
@@ -672,6 +673,11 @@ class MachineFailoverNativeBridgeTest extends TestCase
                 }
                 if (str_contains($url, '/linode/instances?')) {
                     $filter = json_decode($request->header('X-Filter')[0] ?? '{}', true);
+                    if (isset($filter['label']) && $this->posts) {
+                        if ($this->mode === 'reject_check_partial') return Http::response(['data'=>[],'pages'=>1,'page'=>1,'results'=>1]);
+                        if ($this->mode === 'reject_check_rate') return Http::response([],429,['Retry-After'=>'140']);
+                        if ($this->mode === 'reject_check_denied') return Http::response([],403);
+                    }
                     $rows = array_values(array_filter($this->remote, fn ($row) => !isset($filter['label']) || $filter['label'] === $row['label']));
                     return Http::response(['data' => $rows, 'pages' => 1, 'page' => 1, 'results' => count($rows)]);
                 }
@@ -813,7 +819,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
     public static function jsonProviders(): array { return [['digitalocean'], ['vultr']]; }
 
     private function startSets(array $types = ['A', 'AAAA'], string $dnsProvider = 'cloudflare', int $setCount = 1, bool $legacyDns = true,
-        bool $handover = false, ?\Closure $usdo1 = null, bool $operator = false, ?\Closure $operatorRetry = null, bool $prepareOnly = false): array
+        bool $handover = false, ?\Closure $usdo1 = null, bool $operator = false, ?\Closure $operatorRetry = null, bool $prepareOnly = false, int $operatorAttempts = 1): array
     {
         foreach (['2026_11_09_180000_create_machine_failover_dns_sets.php', '2026_11_09_200000_create_machine_dns_set_runtime.php',
             '2026_11_10_010000_create_machine_native_address_proofs.php'] as $file) (require base_path('database/migrations/' . $file))->up();
@@ -833,7 +839,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
             MachineOwnedInstance::query()->where('task_id', $task->id)->update(['resource_id' => $resource->id]);
         }
         $service = app(MachineFailoverServiceRegistry::class)->save(['name' => 'Native sets fixture', 'max_parallel' => count($this->fixtures),
-            'attempt_limit' => $usdo1 || $operator ? 1 : ($operatorRetry ? 2 : 4), 'monthly_cap_usd' => 400, 'members' => array_map(fn ($f) => ['policy_id' => $f['policy']->id,
+            'attempt_limit' => $usdo1 ? 1 : ($operator ? $operatorAttempts : ($operatorRetry ? 2 : 4)), 'monthly_cap_usd' => 400, 'members' => array_map(fn ($f) => ['policy_id' => $f['policy']->id,
                 'policy_revision' => $f['policy']->revision, 'name' => $f['machine']->name, 'priority' => $f['machine']->id, 'enabled' => true]
                 + ($usdo1 ? ['attempt_limit' => 1] : []), $this->fixtures)], $this->admin->id);
         $credential = $dnsProvider === 'cloudflare' ? MachineDnsCredential::query()->first() : MachineDnsCredential::query()->create([
