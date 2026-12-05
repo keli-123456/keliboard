@@ -46,12 +46,16 @@ class MachineProvisionProviders
         }
         return $result;
     }
-    public static function templateSupported(string $provider, string $region, string $size, string $image): bool
+    // Structural guard only. Membership and compatibility are proved by MachineCloudCatalog.
+    public static function validTemplateIds(string $provider, string $region, string $size, string $image): bool
     {
-        $options = self::templateOptions($provider);
-        foreach (['regions' => $region, 'sizes' => $size, 'images' => $image] as $key => $value)
-            if (!in_array($value, $options[$key], true)) return false;
-        return true;
+        return in_array($provider, self::SUPPORTED, true) && preg_match('/^[a-z0-9-]{1,60}$/D', $region)
+            && preg_match('/^[a-z0-9][a-z0-9.-]{0,59}$/D', $size)
+            && preg_match(match ($provider) {
+                'linode' => LinodeClient::PUBLIC_IMAGE_ID_PATTERN,
+                'vultr' => '/^[1-9][0-9]{0,9}$/D',
+                default => '/^[a-z0-9-]{1,80}$/D',
+            }, $image);
     }
     public static function requestIdentity(string $provider, array $request): array
     {

@@ -1230,7 +1230,7 @@ trait TestsHandoverDispatch
         $before = $op->preview($id, $revision, $admin, $member);
         $p = $source['policy']->fresh();
         $pool = app(\App\Services\ServerMachine\Cloud\MachineFailoverCredentials::class)->pool($p->credential_group_id, $p->provider);
-        $cacheKey = 'machine-cloud:catalog:' . $pool['fingerprint'];
+        $cacheKey = 'machine-cloud:catalog:v2:' . $pool['fingerprint'];
         $catalog = Cache::get($cacheKey);
         $catalog['sizes'][] = ['id' => 'g6-standard-2', 'regions' => [$p->region], 'disk_gib' => 80];
         Cache::put($cacheKey, $catalog, 600);
@@ -1349,7 +1349,7 @@ trait TestsHandoverDispatch
         $preview = fn () => $operator->preview($service['id'], $service['revision'], $admin, $member);
         $policy = $source['policy'];
         $pool = app(\App\Services\ServerMachine\Cloud\MachineFailoverCredentials::class)->pool($policy->credential_group_id, $policy->provider);
-        $key = 'machine-cloud:catalog:' . $pool['fingerprint'];
+        $key = 'machine-cloud:catalog:v2:' . $pool['fingerprint'];
         Cache::forget($key);
         $this->mode = 'catalog_unavailable';
         $blocked = $preview();

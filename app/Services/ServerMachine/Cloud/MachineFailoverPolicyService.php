@@ -40,8 +40,9 @@ class MachineFailoverPolicyService
         $result['provisioning_providers'] = MachineProvisionProviders::SUPPORTED;
         $result['replacement_templates'] = [];
         foreach (MachineProvisionProviders::SUPPORTED as $provider) {
-            $options = MachineProvisionProviders::templateOptions($provider);
-            if (!in_array([], $options, true)) $result['replacement_templates'][$provider] = $options;
+            $result['replacement_templates'][$provider] = $result['provider_groups_available']
+                ? ['credential_catalog' => true, 'regions' => [], 'sizes' => [], 'images' => []]
+                : MachineProvisionProviders::templateOptions($provider);
         }
         $result['credential_groups'] = [];
         if ($pool->available()) {
@@ -249,7 +250,7 @@ class MachineFailoverPolicyService
         elseif ($account && !in_array($account->provider, MachineProvisionProviders::SUPPORTED, true)) $add('provider_creation_unsupported', 'blocked');
         elseif ($account && !$grouped && $account->revision !== $policy->account_revision) $add('account_changed', 'blocked');
         try { $this->bootstrap->configuredOrigin(); } catch (\Throwable) { $add('panel_origin_invalid', 'blocked'); }
-        $supported = MachineProvisionProviders::templateSupported($credentials->provider($policy) ?? '', $policy->region, $policy->size, $policy->image);
+        $supported = MachineProvisionProviders::validTemplateIds($credentials->provider($policy) ?? '', $policy->region, $policy->size, $policy->image);
         $add($supported ? 'template_supported' : 'template_unsupported', $supported ? 'passed' : 'blocked');
         if ($grouped && ($task === null || $task->dispatched_at === null)) {
             try { app(MachineCloudCatalog::class)->validateSavedTemplate($policy, $readOnlyCatalog); $add('provider_template_valid', 'passed'); }
@@ -276,7 +277,7 @@ class MachineFailoverPolicyService
         $values = $this->normalize($input);
         if ($values['isolation_confirmed'] || $values['dns_hostname'] !== '' || $values['dns_credential_id'] !== null)
             throw new CloudException('invalid_policy');
-        if (!MachineProvisionProviders::templateSupported($values['provider'], $values['region'], $values['size'], $values['image']))
+        if (!MachineProvisionProviders::validTemplateIds($values['provider'], $values['region'], $values['size'], $values['image']))
             throw new CloudException('template_unsupported');
         app(MachineFailoverCredentials::class)->pool($values['credential_group_id'], $values['provider']);
         app(MachineCloudCatalog::class)->validate($values);
@@ -312,7 +313,7 @@ class MachineFailoverPolicyService
         foreach ($numeric as $key => [$min, $max]) {
             if (!is_int($input[$key] ?? null) || $input[$key] < $min || $input[$key] > $max) throw new CloudException('invalid_policy');
         }
-        foreach (['region' => '/^[a-z0-9-]{1,60}$/D', 'size' => '/^[a-z0-9-]{1,60}$/D', 'image' => !$grouped || $input['provider'] === 'linode' ? LinodeClient::PUBLIC_IMAGE_ID_PATTERN : '/^[a-z0-9-]{1,80}$/D'] as $key => $pattern) {
+        foreach (['region' => '/^[a-z0-9-]{1,60}$/D', 'size' => '/^[a-z0-9][a-z0-9.-]{0,59}$/D', 'image' => !$grouped || $input['provider'] === 'linode' ? LinodeClient::PUBLIC_IMAGE_ID_PATTERN : '/^[a-z0-9-]{1,80}$/D'] as $key => $pattern) {
             if (!is_string($input[$key] ?? null) || !preg_match($pattern, $input[$key])) throw new CloudException('invalid_policy');
         }
         $budget = $input['monthly_limit_usd'] ?? 0;

@@ -214,7 +214,8 @@ final class NativeFailoverConcurrentFixture
                 if (str_ends_with($url, '/v4/account')) return Http::response(['euuid' => 'fixture-account-' . substr(hash('sha256', $request->header('Authorization')[0]), 0, 16)]);
                 if (str_ends_with($url, '/profile/grants')) return Http::response('', 204);
                 if (str_contains($url, '/volumes?')) return Http::response(['page' => 1, 'pages' => 1, 'results' => 0, 'data' => []]);
-                if (str_contains($url, '/regions/')) return Http::response(['id' => 'sg-sin-2', 'status' => 'ok', 'capabilities' => ['Metadata']]);
+                $rows = \Tests\Support\LinodeCatalogFixture::rows(parse_url($url, PHP_URL_PATH));
+                if ($rows !== null) return Http::response(['data'=>$rows,'page'=>1,'pages'=>1,'results'=>count($rows)]);
                 if (str_contains($url, '/images/')) return Http::response(['id' => 'linode/debian12', 'status' => 'available', 'deprecated' => false, 'capabilities' => ['cloud-init']]);
                 if (str_contains($url, '/linode/types/')) return Http::response(['id' => 'g6-standard-4', 'class' => 'standard', 'price' => ['monthly' => 48], 'region_prices' => []]);
                 if (str_contains($url, '/account/settings')) { self::barrier('preflight'); return Http::response(['backups_enabled' => false]); }

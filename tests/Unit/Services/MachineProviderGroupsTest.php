@@ -102,7 +102,7 @@ class MachineProviderGroupsTest extends TestCase
     private function rows(string $provider): array
     {
         return match ($provider) {
-            'linode' => ['regions' => [['id' => 'sg-sin-2', 'label' => 'Singapore', 'status' => 'ok', 'site_type' => 'core', 'capabilities' => ['Linodes', 'Metadata']],
+            'linode' => ['availability' => [], 'regions' => [['id' => 'sg-sin-2', 'label' => 'Singapore', 'status' => 'ok', 'site_type' => 'core', 'capabilities' => ['Linodes', 'Metadata']],
                 ['id' => 'distributed-site', 'label' => 'Distributed', 'status' => 'ok', 'site_type' => 'distributed', 'capabilities' => ['Linodes', 'Metadata']]],
                 'types' => [['id' => 'g6-standard-4', 'class' => 'standard', 'vcpus' => 4, 'memory' => 8192, 'disk' => 163840, 'price' => ['monthly' => 48]],
                     ['id' => 'g6-standard-2', 'class' => 'standard', 'vcpus' => 2, 'memory' => 4096, 'disk' => 81920]],
@@ -161,7 +161,8 @@ class MachineProviderGroupsTest extends TestCase
         $original = $policies->save($input, $this->admin->id);
         $target = $registry->save(['name' => 'Source service'], $this->admin->id);
         $request = ['service_id' => $target['id'], 'expected_revision' => 1, 'policy' => $input + ['id' => $original['id'], 'expected_revision' => 1]];
-        $this->code('template_unsupported', fn () => $registry->addSourceMember($request, $this->admin->id));
+        $absent = $request; $absent['policy']['size'] = 'g6-no-such-plan';
+        $this->code('provider_template_mismatch', fn () => $registry->addSourceMember($absent, $this->admin->id));
         $this->assertSame(1, Policy::query()->findOrFail($original['id'])->revision);
         $this->assertSame([], $registry->overview()['services'][0]['members']);
         $request['policy']['size'] = 'g6-standard-4';
@@ -181,9 +182,8 @@ class MachineProviderGroupsTest extends TestCase
         $this->code('member_in_use', fn () => $registry->addSourceMember($request, $this->admin->id));
         $this->assertSame(2, $saved->fresh()->revision);
         $overview = $policies->overview();
-        $this->assertSame(['linode' => $overview['options'],
-            'digitalocean' => ['regions' => ['sgp1'], 'sizes' => ['s-1vcpu-1gb'], 'images' => ['debian-12-x64', 'debian-13-x64']],
-            'vultr' => ['regions' => ['sgp'], 'sizes' => ['vc2-1c-1gb'], 'images' => ['2136']]], $overview['replacement_templates']);
+        foreach (['linode','digitalocean','vultr'] as $provider)
+            self::assertTrue($overview['replacement_templates'][$provider]['credential_catalog']);
         $this->assertFalse($result['execution_enabled']); $this->assertFalse($result['dns_cutover']);
         $this->assertSame(0, Task::query()->count());
         Http::assertNotSent(fn ($request) => $request->method() !== 'GET'); Bus::assertNothingDispatched();
@@ -213,7 +213,7 @@ class MachineProviderGroupsTest extends TestCase
         $forged = $edit; $forged['policy']['id'] = $a['members'][0]['policy_id'];
         $this->code('invalid_policy', fn () => $registry->addSourceMember($forged, $this->admin->id, true));
         $invalid = $request; $invalid['policy']['image'] = 'unknown';
-        $this->code('template_unsupported', fn () => $registry->addSourceMember($invalid, $this->admin->id, true));
+        $this->code('provider_template_mismatch', fn () => $registry->addSourceMember($invalid, $this->admin->id, true));
         $other = $registry->save(['name' => 'another service'], $this->admin->id);
         $this->code('member_in_use', fn () => $registry->addSourceMember(array_replace($request,
             ['service_id' => $other['id'], 'expected_revision' => 1]), $this->admin->id, true));
@@ -979,11 +979,11 @@ class MachineProviderGroupsTest extends TestCase
         $this->assertSame($provider, $saved['provider']); $this->assertFalse($saved['execution_enabled']);
         $this->assertStringNotContainsString('synthetic-never-output-secret', json_encode([$catalog, $saved]));
         $this->assertStringNotContainsString('Private snapshot', json_encode($catalog));
-        $this->assertSame($catalog, $this->catalog($provider)); Http::assertSentCount(3);
+        $this->assertSame($catalog, $this->catalog($provider)); Http::assertSentCount($provider === 'linode' ? 4 : 3);
         $result = app(MachineFailoverPolicyService::class)->rehearse($policy->id, $policy->revision, 'initial_setup');
         $this->assertNotContains('provider_creation_unsupported', array_column($result['checks'], 'code'));
         $this->assertNotContains('template_unsupported', array_column($result['checks'], 'code'));
-        $this->assertFalse($result['executed']); Http::assertSentCount(3);
+        $this->assertFalse($result['executed']); Http::assertSentCount($provider === 'linode' ? 4 : 3);
         $this->assertSame(0, Task::query()->count()); Bus::assertNothingDispatched();
         $this->assertFalse(config('machine_provision.allow_live')); $this->assertFalse(config('machine_acceptance.allow_dns')); $this->assertFalse(config('machine_failover.allow_replacement'));
     }
@@ -996,14 +996,14 @@ class MachineProviderGroupsTest extends TestCase
         $this->assertSame('linode/ubuntu24.04', $saved['image']);
         $this->assertFalse($saved['execution_enabled']);
         $this->assertNotContains($saved['image'], config('machine_provision.supported_images'));
-        Http::assertSentCount(3); Bus::assertNothingDispatched();
+        Http::assertSentCount(4); Bus::assertNothingDispatched();
     }
 
     public function test_linode_catalog_still_rejects_malformed_image_ids(): void
     {
         $this->fault = 'invalid_image_id';
         $this->code('provider_invalid', fn () => $this->catalog());
-        Http::assertSentCount(3); Bus::assertNothingDispatched();
+        Http::assertSentCount(4); Bus::assertNothingDispatched();
     }
 
     public function test_region_size_and_image_are_validated_against_the_same_provider_snapshot(): void
@@ -1035,7 +1035,7 @@ class MachineProviderGroupsTest extends TestCase
     {
         $catalog = $this->catalog('digitalocean'); $input = $this->input($catalog);
         $catalog['images'][0]['min_disk_gib'] = 80;
-        Cache::put('machine-cloud:catalog:' . $catalog['pool_fingerprint'], $catalog, 600);
+        Cache::put('machine-cloud:catalog:v2:' . $catalog['pool_fingerprint'], $catalog, 600);
         $this->code('provider_template_mismatch', fn () => app(MachineCloudCatalog::class)->validate($input));
         $this->assertSame(0, Policy::query()->count());
     }
@@ -1043,7 +1043,7 @@ class MachineProviderGroupsTest extends TestCase
     public function test_expired_or_changed_group_catalog_cannot_authorize_a_new_template(): void
     {
         $catalog = $this->catalog(); $input = $this->input($catalog);
-        $key = 'machine-cloud:catalog:' . $catalog['pool_fingerprint'];
+        $key = 'machine-cloud:catalog:v2:' . $catalog['pool_fingerprint'];
         Cache::put($key, array_replace($catalog, ['expires_at' => time() - 1]), 600);
         $this->code('catalog_expired', fn () => app(MachineCloudCatalog::class)->validate($input));
         $catalog = $this->catalog('linode', true); $input = $this->input($catalog);
@@ -1056,14 +1056,14 @@ class MachineProviderGroupsTest extends TestCase
     {
         $policy = $this->policy(); $before = $policy->getAttributes();
         $pool = app(MachineFailoverCredentials::class)->pool($this->group->id, 'linode');
-        Cache::forget('machine-cloud:catalog:' . $pool['fingerprint']);
+        Cache::forget('machine-cloud:catalog:v2:' . $pool['fingerprint']);
         $checks = app(MachineFailoverPolicyService::class)->localChecks($policy);
         $this->assertContains(['code' => 'provider_template_valid', 'status' => 'passed'], $checks);
         $this->assertNotContains('catalog_expired', array_column($checks, 'code'));
         $this->assertSame($before, $policy->fresh()->getAttributes());
-        Http::assertSentCount(6);
+        Http::assertSentCount(8);
         app(MachineFailoverPolicyService::class)->localChecks($policy);
-        Http::assertSentCount(6);
+        Http::assertSentCount(8);
         $this->code('catalog_expired', fn () => app(MachineCloudCatalog::class)->validate(array_replace($policy->toArray(), ['catalog_fingerprint' => str_repeat('0', 64)])));
         $this->assertSame(0, Task::query()->count()); Bus::assertNothingDispatched();
     }
@@ -1074,11 +1074,11 @@ class MachineProviderGroupsTest extends TestCase
     {
         $policy = $this->policy();
         $pool = app(MachineFailoverCredentials::class)->pool($this->group->id, 'linode');
-        Cache::forget('machine-cloud:catalog:' . $pool['fingerprint']);
+        Cache::forget('machine-cloud:catalog:v2:' . $pool['fingerprint']);
         $catalog = app(MachineCloudGroupService::class)->withGroup($this->group->id,
             fn () => app(MachineCloudCatalog::class)->validateSavedTemplate($policy));
         $this->assertSame($pool['fingerprint'], $catalog['pool_fingerprint']);
-        Http::assertSentCount(6);
+        Http::assertSentCount(8);
         $this->assertSame(0, Task::query()->count()); Bus::assertNothingDispatched();
     }
 
@@ -1086,7 +1086,7 @@ class MachineProviderGroupsTest extends TestCase
     {
         $policy = $this->policy(); $before = $policy->getAttributes();
         $pool = app(MachineFailoverCredentials::class)->pool($this->group->id, 'linode');
-        $key = 'machine-cloud:catalog:' . $pool['fingerprint']; Cache::forget($key);
+        $key = 'machine-cloud:catalog:v2:' . $pool['fingerprint']; Cache::forget($key);
         $this->fault = 'move';
         $this->code('credential_group_changed', fn () => app(MachineCloudCatalog::class)->validateSavedTemplate($policy));
         $this->assertNull(Cache::get($key));
@@ -1100,7 +1100,7 @@ class MachineProviderGroupsTest extends TestCase
         $catalog = $this->catalog($provider); $input = $this->input($catalog);
         $saved = app(MachineFailoverPolicyService::class)->save($input, $this->admin->id);
         $policy = Policy::query()->findOrFail($saved['id']); $before = $policy->getAttributes();
-        $key = 'machine-cloud:catalog:' . $catalog['pool_fingerprint'];
+        $key = 'machine-cloud:catalog:v2:' . $catalog['pool_fingerprint'];
         $catalog['sizes'] = [];
         Cache::put($key, $catalog, 600);
         $this->code('provider_template_mismatch', fn () => app(MachineCloudCatalog::class)->validateSavedTemplate($policy));

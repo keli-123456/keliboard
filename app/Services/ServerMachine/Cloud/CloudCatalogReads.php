@@ -7,7 +7,7 @@ trait CloudCatalogReads
 {
     public function catalog(MachineCloudAccount $account): array
     {
-        $deadline = microtime(true) + 20; $provider = $account->provider;
+        $deadline = microtime(true) + 45; $provider = $account->provider;
         $paths = match ($provider) {
             'linode' => [['/regions', 'data'], ['/linode/types', 'data'], ['/images', 'data']],
             'digitalocean' => [['/regions', 'regions'], ['/sizes', 'sizes'], ['/images', 'images']],
@@ -17,32 +17,53 @@ trait CloudCatalogReads
         $collections = [];
         foreach ($paths as [$path, $key]) $collections[] = $this->catalogPages($account, $path, $key, $deadline);
         [$regionRows, $sizeRows, $imageRows] = $collections;
-        $regions = []; $sizes = []; $images = [];
+        $regions = []; $sizes = []; $images = []; $core = []; $availability = []; $regionalSizes = [];
+        if ($provider === 'linode') {
+            foreach ($this->catalogPages($account, '/regions/availability', 'data', $deadline) as $entry) {
+                if (!is_array($entry) || !is_bool($entry['available'] ?? null)) throw new CloudException('provider_invalid');
+                $plan = $this->catalogId($entry['plan'] ?? null, plan: true);
+                $region = $this->catalogId($entry['region'] ?? null);
+                if (isset($availability[$plan][$region])) throw new CloudException('catalog_incomplete');
+                $availability[$plan][$region] = $entry['available'];
+            }
+        }
         foreach ($regionRows as $row) {
             if (!is_array($row)) throw new CloudException('provider_invalid');
             if (isset($row['capabilities']) && !is_array($row['capabilities'])) throw new CloudException('provider_invalid');
-            if ($provider === 'linode' && (($row['status'] ?? null) !== 'ok' || ($row['site_type'] ?? null) !== 'core'
-                || !in_array('Linodes', $row['capabilities'] ?? [], true) || !in_array('Metadata', $row['capabilities'] ?? [], true))) continue;
-            if ($provider === 'digitalocean' && ($row['available'] ?? null) !== true) continue;
+            $reason = match ($provider) {
+                'linode' => ($row['status'] ?? null) !== 'ok' ? 'unavailable'
+                    : (!in_array('Linodes', $row['capabilities'] ?? [], true) || !in_array('Metadata', $row['capabilities'] ?? [], true) ? 'bootstrap' : null),
+                'digitalocean' => ($row['available'] ?? null) === true ? null : 'unavailable',
+                default => null,
+            };
             $id = $this->catalogId($row[$provider === 'digitalocean' ? 'slug' : 'id'] ?? null);
             if (isset($regions[$id])) throw new CloudException('catalog_incomplete');
-            $regions[$id] = ['id' => $id, 'label' => $this->catalogLabel($row['label'] ?? $row['name'] ?? $row['city'] ?? $id)];
+            $regions[$id] = ['id' => $id, 'label' => $this->catalogLabel($row['label'] ?? $row['name'] ?? $row['city'] ?? $id), 'reason' => $reason];
+            if (($row['site_type'] ?? null) === 'core') $core[$id] = true;
+            if ($provider === 'digitalocean' && array_key_exists('sizes', $row)) {
+                if (!is_array($row['sizes']) || !array_is_list($row['sizes'])) throw new CloudException('provider_invalid');
+                $regionalSizes[$id] = array_fill_keys(array_map(fn ($plan) => $this->catalogId($plan, plan: true), $row['sizes']), true);
+            }
         }
         $ids = array_map('strval', array_keys($regions));
         foreach ($sizeRows as $row) {
             if (!is_array($row)) throw new CloudException('provider_invalid');
-            if ($provider === 'linode' && ($row['class'] ?? null) !== 'standard') continue;
-            if ($provider === 'digitalocean' && ($row['available'] ?? null) !== true) continue;
-            if ($provider === 'vultr' && !in_array($row['type'] ?? null, ['vc2', 'vhf', 'vdc'], true)) continue;
-            $id = $this->catalogId($row[$provider === 'digitalocean' ? 'slug' : 'id'] ?? null);
-            // Standard Linodes use core regions; the premium/GPU availability feed is not a complete standard-plan catalog.
-            $locations = $provider === 'linode' ? $ids : ($row[$provider === 'digitalocean' ? 'regions' : 'locations'] ?? []);
+            $id = $this->catalogId($row[$provider === 'digitalocean' ? 'slug' : 'id'] ?? null, plan: true);
+            // Explicit inventory wins. Core CPU families are not exhaustively listed in Linode's selective feed.
+            $locations = $provider === 'linode' ? array_filter($ids, fn ($region) => $availability[$id][$region]
+                ?? (!isset($availability[$id]) && isset($core[$region]) && in_array($row['class'] ?? null, ['standard', 'nanode', 'dedicated', 'highmem'], true)))
+                : ($row[$provider === 'digitalocean' ? 'regions' : 'locations'] ?? []);
+            if ($provider === 'linode') $locations = array_values($locations);
             if (!is_array($locations) || !array_is_list($locations) || count($locations) > 500) throw new CloudException('provider_invalid');
             $locations = array_values(array_intersect($ids, array_map(fn ($location) => $this->catalogId($location), $locations)));
-            if (!$locations) continue;
+            if ($provider === 'digitalocean') $locations = array_values(array_filter($locations,
+                fn ($region) => !isset($regionalSizes[$region]) || isset($regionalSizes[$region][$id])));
+            $arch = $row['arch'] ?? $row['architecture'] ?? null;
+            $reason = $arch !== null && !in_array($arch, ['amd64','x86_64','x64'], true) ? 'architecture'
+                : (($provider === 'digitalocean' && ($row['available'] ?? null) !== true) || !$locations ? 'unavailable' : null);
             $disk = $this->catalogNumber($row['disk'] ?? null);
             if (isset($sizes[$id])) throw new CloudException('catalog_incomplete');
-            $sizes[$id] = ['id' => $id, 'label' => $id, 'regions' => $locations,
+            $sizes[$id] = ['id' => $id, 'label' => $id, 'regions' => $locations, 'reason' => $reason,
                 'cpu' => $this->catalogNumber($row['vcpus'] ?? $row['vcpu_count'] ?? null),
                 'memory_mib' => $this->catalogNumber($row['memory'] ?? $row['ram'] ?? null),
                 'disk_gib' => $provider === 'linode' ? $disk / 1024 : $disk,
@@ -51,26 +72,43 @@ trait CloudCatalogReads
         foreach ($imageRows as $row) {
             if (!is_array($row)) throw new CloudException('provider_invalid');
             if (isset($row['capabilities']) && !is_array($row['capabilities'])) throw new CloudException('provider_invalid');
-            if ($provider === 'linode' && (($row['is_public'] ?? null) !== true || ($row['deprecated'] ?? true) !== false
-                || ($row['status'] ?? null) !== 'available' || !in_array('cloud-init', $row['capabilities'] ?? [], true))) continue;
-            if ($provider === 'digitalocean' && (($row['public'] ?? null) !== true || ($row['status'] ?? null) !== 'available'
-                || ($row['type'] ?? null) !== 'base' || !is_string($row['slug'] ?? null) || !str_ends_with($row['slug'], '-x64'))) continue;
-            if ($provider === 'vultr' && (($row['arch'] ?? null) !== 'x64' || !in_array($row['family'] ?? null, ['debian', 'ubuntu', 'almalinux', 'rockylinux', 'centos', 'fedora'], true))) continue;
+            if (($provider === 'linode' && ($row['is_public'] ?? null) !== true) || ($provider === 'digitalocean' && ($row['public'] ?? null) !== true)) continue;
+            $reason = match ($provider) {
+                'linode' => ($row['deprecated'] ?? true) !== false || ($row['status'] ?? null) !== 'available' ? 'unavailable'
+                    : (!in_array('cloud-init', $row['capabilities'] ?? [], true) ? 'bootstrap' : null),
+                'digitalocean' => ($row['status'] ?? null) !== 'available' || ($row['type'] ?? null) !== 'base' ? 'bootstrap'
+                    : (!str_ends_with((string) ($row['slug'] ?? ''), '-x64') ? 'architecture' : null),
+                'vultr' => ($row['arch'] ?? null) !== 'x64' ? 'architecture'
+                    : (!in_array($row['family'] ?? null, ['debian','ubuntu','almalinux','rockylinux','centos','fedora'], true) ? 'bootstrap' : null),
+            };
+            $arch = $row['arch'] ?? $row['architecture'] ?? null;
+            if ($arch !== null && !in_array($arch, ['amd64','x86_64','x64'], true)) $reason = 'architecture';
+            if ($provider === 'digitalocean' && !isset($row['slug'])) $row['slug'] = $row['id'] ?? null;
             $id = $this->catalogId($row[$provider === 'digitalocean' ? 'slug' : 'id'] ?? null, $provider === 'linode');
             $locations = $provider === 'digitalocean' ? ($row['regions'] ?? []) : $ids;
             if (!is_array($locations) || !array_is_list($locations) || count($locations) > 500) throw new CloudException('provider_invalid');
             if (isset($images[$id])) throw new CloudException('catalog_incomplete');
-            $images[$id] = ['id' => $id, 'label' => $this->catalogLabel($row['label'] ?? $row['name'] ?? $id),
-                'regions' => array_values(array_intersect($ids, array_map(fn ($location) => $this->catalogId($location), $locations))), 'min_disk_gib' => $this->catalogNumber($row['min_disk_size'] ?? 0)];
+            $images[$id] = ['id' => $id, 'label' => $this->catalogLabel($row['label'] ?? $row['name'] ?? $id), 'reason' => $reason,
+                'regions' => array_values(array_intersect($ids, array_map(fn ($location) => $this->catalogId($location), $locations))),
+                'min_disk_gib' => $provider === 'linode' ? $this->catalogNumber($row['size'] ?? 0) / 1024 : $this->catalogNumber($row['min_disk_size'] ?? 0)];
         }
         if (!$regions || !$sizes || !$images) throw new CloudException('catalog_empty');
+        $smallestImage = []; $largestDisk = [];
+        foreach ($images as $image) if (!$image['reason']) foreach ($image['regions'] as $location)
+            $smallestImage[$location] = min($smallestImage[$location] ?? INF, $image['min_disk_gib']);
+        foreach ($sizes as $size) if (!$size['reason']) foreach ($size['regions'] as $location)
+            $largestDisk[$location] = max($largestDisk[$location] ?? 0, $size['disk_gib']);
+        foreach ($regions as $id => &$region) $region['reason'] ??= !isset($largestDisk[$id]) ? 'unavailable'
+            : (!isset($smallestImage[$id]) ? 'bootstrap' : ($largestDisk[$id] < $smallestImage[$id] ? 'disk' : null));
+        unset($region);
         return ['regions' => array_values($regions), 'sizes' => array_values($sizes), 'images' => array_values($images)];
     }
 
     protected function catalogPages(MachineCloudAccount $account, string $path, string $key, float $deadline): array
     {
-        $rows = []; $cursor = null; $seen = []; $expected = null;
-        for ($page = 1; $page <= 3; $page++) {
+        $rows = []; $cursor = null; $seen = []; $expected = null; $expectedTotal = null;
+        $maxPages = in_array($path, ['/instances', '/droplets'], true) ? 3 : 200;
+        for ($page = 1; $page <= $maxPages; $page++) {
             if (microtime(true) > $deadline) throw new CloudException('catalog_incomplete');
             $query = $account->provider === 'linode' ? ['page' => $page, 'page_size' => 100] : ['per_page' => 100];
             if ($account->provider === 'digitalocean') $query['page'] = $page;
@@ -81,9 +119,15 @@ trait CloudCatalogReads
             if (!is_array($data[$key] ?? null) || !array_is_list($data[$key]) || count($data[$key]) > 100) throw new CloudException('provider_invalid');
             $rows = array_merge($rows, $data[$key]);
             if ($account->provider === 'linode') {
-                if (!is_int($data['pages'] ?? null) || $data['pages'] < 0 || $data['pages'] > 3) throw new CloudException('catalog_incomplete');
+                if (!is_int($data['pages'] ?? null) || $data['pages'] < 0 || $data['pages'] > $maxPages) throw new CloudException('catalog_incomplete');
                 if ($expected !== null && $expected !== $data['pages']) throw new CloudException('catalog_incomplete');
                 $expected = $data['pages'];
+                if ($expected > 1 || array_key_exists('results', $data)) {
+                    $total = $data['results'] ?? null;
+                    if (!is_int($total) || $total < count($rows) || $total > $expected * 100
+                        || ($expectedTotal !== null && $expectedTotal !== $total)) throw new CloudException('catalog_incomplete');
+                    $expectedTotal = $total;
+                }
                 if (isset($data['page']) && $data['page'] !== $page) throw new CloudException('catalog_incomplete');
                 if ($page >= $data['pages']) {
                     if (isset($data['results']) && $data['results'] !== count($rows)) throw new CloudException('catalog_incomplete');
@@ -92,7 +136,7 @@ trait CloudCatalogReads
                 if (!$data[$key]) throw new CloudException('catalog_incomplete');
             } else {
                 $total = $data['meta']['total'] ?? null;
-                if (!is_int($total) || $total < 0 || $total > 300) throw new CloudException('catalog_incomplete');
+                if (!is_int($total) || $total < 0 || $total > $maxPages * 100) throw new CloudException('catalog_incomplete');
                 if (($expected !== null && $expected !== $total) || count($rows) > $total) throw new CloudException('catalog_incomplete');
                 $expected = $total;
                 if (count($rows) === $total) {
@@ -101,6 +145,8 @@ trait CloudCatalogReads
                     return $rows;
                 }
                 if (!$data[$key]) throw new CloudException('catalog_incomplete');
+                if ($account->provider === 'digitalocean' && (!is_string($data['links']['pages']['next'] ?? null)
+                    || $data['links']['pages']['next'] === '')) throw new CloudException('catalog_incomplete');
                 if ($account->provider === 'vultr') {
                     $cursor = $data['meta']['links']['next'] ?? null;
                     if (!is_string($cursor) || !preg_match('~^[A-Za-z0-9+/_=-]{1,2048}$~D', $cursor) || isset($seen[$cursor])) throw new CloudException('catalog_incomplete');
@@ -111,10 +157,10 @@ trait CloudCatalogReads
         throw new CloudException('catalog_incomplete');
     }
 
-    private function catalogId(mixed $id, bool $image = false): string
+    private function catalogId(mixed $id, bool $image = false, bool $plan = false): string
     {
         if (is_int($id)) $id = (string) $id;
-        if (!is_string($id) || !preg_match($image ? LinodeClient::PUBLIC_IMAGE_ID_PATTERN : '/^[a-z0-9-]{1,80}$/D', $id)) throw new CloudException('provider_invalid');
+        if (!is_string($id) || !preg_match($image ? LinodeClient::PUBLIC_IMAGE_ID_PATTERN : ($plan ? '/^[a-z0-9][a-z0-9.-]{0,59}$/D' : '/^[a-z0-9-]{1,80}$/D'), $id)) throw new CloudException('provider_invalid');
         return $id;
     }
     private function catalogLabel(mixed $label): string

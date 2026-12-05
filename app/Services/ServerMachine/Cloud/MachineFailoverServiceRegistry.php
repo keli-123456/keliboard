@@ -238,7 +238,7 @@ class MachineFailoverServiceRegistry
             // after an older, separately saved policy edit, but never downgrade its revision.
             if ($linked && $linked->policy_revision >= $policy->revision) throw new CloudException('member_policy_changed');
             $provider = app(MachineFailoverCredentials::class)->provider($policy);
-            if ($provider === null || !MachineProvisionProviders::templateSupported($provider, $policy->region, $policy->size, $policy->image)) {
+            if ($provider === null || !MachineProvisionProviders::validTemplateIds($provider, $policy->region, $policy->size, $policy->image)) {
                 throw new CloudException('template_unsupported');
             }
             $member = $linked ?? new Member(['service_id' => $id, 'policy_id' => $policy->id, 'machine_id' => $policy->machine_id,
@@ -258,7 +258,7 @@ class MachineFailoverServiceRegistry
         if (!$member || $member->machine_id !== $policy->machine_id || $service->revision !== $edit['revision']
             || $member->policy_revision !== $policy->revision || ($values['size'] === $policy->size
                 && ($values['create_ipv6'] ?? true) === ($policy->create_ipv6 ?? true))) throw new CloudException('config_changed');
-        if (!MachineProvisionProviders::templateSupported(app(MachineFailoverCredentials::class)->provider($policy) ?? '',
+        if (!MachineProvisionProviders::validTemplateIds(app(MachineFailoverCredentials::class)->provider($policy) ?? '',
             $policy->region, $values['size'], $policy->image)) throw new CloudException('template_unsupported');
         if (($values['credential_group_id'] ?? null) !== $policy->credential_group_id || ($values['provider'] ?? null) !== $policy->provider)
             throw new CloudException('owned_identity_locked');

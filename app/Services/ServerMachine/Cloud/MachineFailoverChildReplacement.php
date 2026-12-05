@@ -112,7 +112,7 @@ final class MachineFailoverChildReplacement
             || !$policy->isolation_confirmed || !$policy->credential_group_id || !$source || $source->id !== $pin['source']
             || !$source->resource_id || $source->status !== 'active' || $source->policy_id !== $policy->id || $source->policy_revision !== $policy->revision
             || $policy->dns_credential_id || $policy->dns_credential_revision || $policy->dns_hostname || $policy->dns_scope || !$policy->failure_threshold
-            || !MachineProvisionProviders::templateSupported($policy->provider, $policy->region, $policy->size, $policy->image)
+            || !MachineProvisionProviders::validTemplateIds($policy->provider, $policy->region, $policy->size, $policy->image)
             || (Schema::hasTable('v2_machine_owned_dns') && DB::table('v2_machine_owned_dns')->where('policy_id',$policy->id)->exists()))
             throw new CloudException('initial_source_scope_changed');
         $registry = app(MachineFailoverServiceRegistry::class);

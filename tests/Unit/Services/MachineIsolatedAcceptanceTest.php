@@ -84,6 +84,8 @@ class MachineIsolatedAcceptanceTest extends TestCase
                     return Http::response($this->remote(Task::query()->firstOrFail()));
                 }
                 $this->assertSame('GET', $request->method());
+                $rows = \Tests\Support\LinodeCatalogFixture::rows(parse_url($request->url(), PHP_URL_PATH));
+                if ($rows !== null) return Http::response(['data'=>$rows,'page'=>1,'pages'=>1,'results'=>count($rows)]);
                 if (str_contains($request->url(), '/regions/')) return Http::response(['id' => 'sg-sin-2', 'capabilities' => ['Metadata'], 'status' => 'ok']);
                 if (str_contains($request->url(), '/images/')) return Http::response(['id' => 'linode/debian12', 'capabilities' => ['cloud-init'], 'status' => 'available', 'deprecated' => false]);
                 if (str_contains($request->url(), '/linode/types/')) return Http::response(['id' => 'g6-standard-4', 'class' => 'standard', 'region_prices' => [], 'price' => ['monthly' => 48]]);
@@ -161,7 +163,7 @@ class MachineIsolatedAcceptanceTest extends TestCase
         $catalog = ['fingerprint' => str_repeat('f', 64), 'expires_at' => time() + 600, 'checked_at' => time(),
             'regions' => [['id' => 'sg-sin-2']], 'sizes' => [['id' => 'g6-standard-4', 'regions' => ['sg-sin-2'], 'disk_gib' => 160]],
             'images' => [['id' => 'linode/debian12', 'regions' => ['sg-sin-2'], 'min_disk_gib' => 0]]];
-        Cache::put('machine-cloud:catalog:' . $pool['fingerprint'], $catalog, 600);
+        Cache::put('machine-cloud:catalog:v2:' . $pool['fingerprint'], $catalog, 600);
         $this->policy->fill(['account_id' => null, 'account_revision' => null, 'provider' => 'linode',
             'credential_group_id' => $group->id, 'catalog_fingerprint' => $catalog['fingerprint'], 'catalog_checked_at' => time()])->save();
     }

@@ -31,16 +31,8 @@ class LinodeProvisionClient extends LinodeClient implements ProvisionClient
     public function preflight(MachineCloudAccount $account, array $plan): void
     {
         MachineProvisionProviders::assertProvider($account, 'linode');
-        if (!in_array($plan['size'], config('machine_provision.supported_sizes', []), true)
-            || !in_array($plan['image'], config('machine_provision.supported_images', []), true)) throw new CloudException('bootstrap_unsupported');
-        $region = $this->request($account, 'GET', '/regions/' . rawurlencode($plan['region']));
-        $image = $this->request($account, 'GET', '/images/' . rawurlencode($plan['image']));
-        $type = $this->request($account, 'GET', '/linode/types/' . rawurlencode($plan['size']));
+        MachineCloudCatalog::template($plan, $this->catalog($account), 'bootstrap_unsupported');
         $settings = $this->request($account, 'GET', '/account/settings');
-        if (($region['id'] ?? null) !== $plan['region'] || ($region['status'] ?? null) !== 'ok' || !in_array('Metadata', $region['capabilities'] ?? [], true)
-            || ($image['id'] ?? null) !== $plan['image'] || !in_array('cloud-init', $image['capabilities'] ?? [], true)
-            || ($type['id'] ?? null) !== $plan['size'] || ($type['class'] ?? null) !== 'standard'
-            || ($image['deprecated'] ?? true) !== false || ($image['status'] ?? null) !== 'available') throw new CloudException('bootstrap_unsupported');
         if (!array_key_exists('backups_enabled', $settings) || !is_bool($settings['backups_enabled'])) throw new CloudException('provider_invalid');
         if ($settings['backups_enabled']) throw new CloudException('account_backups_enabled');
     }

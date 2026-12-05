@@ -59,7 +59,7 @@ class LinodeFailoverCostClient extends LinodeClient implements FailoverCostClien
         $this->pagination($volumes, 1);
         if ($volumes['results'] !== 0 || $volumes['data'] !== []) throw new CloudException('cost_addons_unverified');
         $type = $this->request($account, 'GET', '/linode/types/' . rawurlencode($row['size']));
-        if (($type['id'] ?? null) !== $row['size'] || ($type['class'] ?? null) !== 'standard' || !is_array($type['region_prices'] ?? null)) throw new CloudException('cost_price_unverified');
+        if (($type['id'] ?? null) !== $row['size'] || !is_string($type['class'] ?? null) || $type['class'] === '' || !is_array($type['region_prices'] ?? null)) throw new CloudException('cost_price_unverified');
         $price = $type['price']['monthly'] ?? null;
         $regions = array_filter($type['region_prices'], fn ($value) => is_array($value) && ($value['id'] ?? null) === $row['region']);
         if (count($regions) > 1) throw new CloudException('cost_price_unverified');

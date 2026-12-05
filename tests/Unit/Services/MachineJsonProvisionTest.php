@@ -197,15 +197,15 @@ class MachineJsonProvisionTest extends TestCase
     public static function incompatible(): array
     {
         $cases = [];
-        foreach (['digitalocean', 'vultr'] as $provider) foreach (['unapproved', 'region', 'size', 'image', 'disk'] as $fault) $cases[] = [$provider, $fault];
+        foreach (['digitalocean', 'vultr'] as $provider) foreach (['architecture', 'region', 'size', 'image', 'disk'] as $fault) $cases[] = [$provider, $fault];
         return $cases;
     }
     #[DataProvider('incompatible')]
     public function test_incompatible_templates_never_post(string $provider, string $fault): void
     {
         [$account, $plan, $client] = $this->fixture($provider);
-        if ($fault === 'unapproved') config(['machine_provision.providers.' . $provider . '.regions' => []]);
         $size = $provider === 'digitalocean' ? 'sizes' : 'plans'; $image = $provider === 'digitalocean' ? 'images' : 'os';
+        if ($fault === 'architecture') $this->catalog[$size][0]['arch'] = 'arm64';
         if ($fault === 'region') $plan['region'] = 'other-region';
         if ($fault === 'size') $this->catalog[$size][0][$provider === 'digitalocean' ? 'regions' : 'locations'] = ['other-region'];
         if ($fault === 'image') $this->catalog[$image][0][$provider === 'digitalocean' ? 'status' : 'arch'] = 'unsupported';

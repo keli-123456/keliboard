@@ -19,14 +19,7 @@ trait JsonProvisioning
     public function preflight(MachineCloudAccount $account, array $plan): void
     {
         MachineProvisionProviders::assertProvider($account, static::PROVISION_PROVIDER);
-        if (!MachineProvisionProviders::templateSupported($account->provider, $plan['region'], $plan['size'], $plan['image']))
-            throw new CloudException('bootstrap_unsupported');
-        $catalog = $this->catalog($account);
-        $region = collect($catalog['regions'])->firstWhere('id', $plan['region']);
-        $size = collect($catalog['sizes'])->firstWhere('id', $plan['size']);
-        $image = collect($catalog['images'])->firstWhere('id', $plan['image']);
-        if (!$region || !$size || !$image || !in_array($plan['region'], $size['regions'], true) || !in_array($plan['region'], $image['regions'], true)
-            || $size['disk_gib'] < $image['min_disk_gib']) throw new CloudException('bootstrap_unsupported');
+        MachineCloudCatalog::template($plan, $this->catalog($account), 'bootstrap_unsupported');
         if ($account->provider === 'digitalocean') {
             $body = $this->request($account, 'GET', '/account');
             if (($body['account']['status'] ?? null) !== 'active') throw new CloudException('provider_forbidden');
@@ -104,7 +97,7 @@ trait JsonProvisioning
         $provider = static::PROVISION_PROVIDER; $identity = MachineProvisionProviders::requestIdentity($provider, $request);
         if (!preg_match('/^keli-[a-f0-9]{32}$/D', $identity['label']) || !is_array($request['tags'] ?? null) || count($request['tags']) !== 1
             || !isset($request['tags'][0]) || !is_string($request['tags'][0]) || !preg_match('/^keli-create-[a-f0-9]{24}$/D', $request['tags'][0])) throw new CloudException('invalid_plan');
-        if ($checkTemplate && !MachineProvisionProviders::templateSupported($provider, $identity['region'], $identity['size'], $identity['image']))
+        if ($checkTemplate && !MachineProvisionProviders::validTemplateIds($provider, $identity['region'], $identity['size'], $identity['image']))
             throw new CloudException('bootstrap_unsupported');
         $expected = $provider === 'digitalocean' ? ['name', 'region', 'size', 'image', 'tags', 'backups', 'ipv6', 'monitoring', 'user_data']
             : ['label', 'hostname', 'region', 'plan', 'os_id', 'tags', 'backups', 'ddos_protection', 'activation_email', 'enable_ipv6', 'disable_public_ipv4', 'user_data'];

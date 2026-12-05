@@ -112,9 +112,8 @@ class MachineProvisionTest extends TestCase
                 return $post ? $post($request) : Http::response($this->remote($request->data()));
             }
             if ($reads && ($response = $reads($request)) !== null) return $response;
-            if (str_contains($request->url(), '/regions/')) return Http::response(['id' => 'sg-sin-2', 'capabilities' => ['Metadata'], 'status' => 'ok']);
-            if (str_contains($request->url(), '/images/')) return Http::response(['id' => 'linode/debian12', 'capabilities' => ['cloud-init'], 'status' => 'available', 'deprecated' => false]);
-            if (str_contains($request->url(), '/linode/types/')) return Http::response(['id' => 'g6-standard-4', 'class' => 'standard', 'region_prices' => [], 'price' => ['monthly' => 48]]);
+            $rows = \Tests\Support\LinodeCatalogFixture::rows(parse_url($request->url(), PHP_URL_PATH));
+            if ($rows !== null) return Http::response(['data'=>$rows,'page'=>1,'pages'=>1,'results'=>count($rows)]);
             if (str_contains($request->url(), '/account/settings')) return Http::response(['backups_enabled' => false]);
             $task = Task::query()->firstOrFail();
             if (str_contains($request->url(), '/instances/987')) return Http::response($this->remote($task->payload['request'], ['created' => $task->provider_created_at ?? gmdate('Y-m-d\TH:i:s', $task->dispatched_at)]));
@@ -653,8 +652,9 @@ class MachineProvisionTest extends TestCase
     public function test_preflight_blocks_incompatible_or_unapproved_charges(string $field, array $body, string $reason): void
     {
         $task = $this->task();
-        $fragment = ['region' => '/regions/', 'image' => '/images/', 'type' => '/linode/types/', 'settings' => '/account/settings'][$field];
-        $this->fake(null, fn ($request) => str_contains($request->url(), $fragment) ? Http::response($body) : null);
+        $path = ['region' => '/v4/regions', 'image' => '/v4/images', 'settings' => '/v4/account/settings'][$field];
+        $this->fake(null, fn ($request) => parse_url($request->url(), PHP_URL_PATH) === $path ? Http::response(
+            $field === 'settings' ? $body : ['data'=>[$body + ['is_public'=>true,'site_type'=>'core']], 'pages'=>1]) : null);
         $this->poll($task); $this->assertSame('failed', $task->status); $this->assertSame($reason, $task->reason);
         $this->assertNull($task->dispatched_at); $this->assertSame(0, $this->postCalls);
     }
@@ -663,19 +663,20 @@ class MachineProvisionTest extends TestCase
     {
         foreach ([[], ['price' => ['monthly' => 10000], 'region_prices' => [['id' => 'sg-sin-2', 'monthly' => 20000]]],
             ['price' => ['monthly' => 'unknown'], 'region_prices' => null]] as $quote) {
-            $this->fake(null, fn ($request) => str_contains($request->url(), '/linode/types/')
-                ? Http::response(['id' => 'g6-standard-4', 'class' => 'standard'] + $quote) : null);
+            $this->fake(null, fn ($request) => parse_url($request->url(), PHP_URL_PATH) === '/v4/linode/types'
+                ? Http::response(['data'=>[['id'=>'g6-standard-4','class'=>'standard','disk'=>163840,'vcpus'=>4,'memory'=>8192] + $quote],'pages'=>1]) : null);
             $plan = $this->plan(['monthly_limit_usd' => 0]);
             $this->provider->preflight($this->account, ProvisionPlan::normalize($plan));
         }
         $this->assertSame(0, $this->postCalls);
     }
 
-    public function test_unreviewed_sizes_and_images_never_reach_provider(): void
+    public function test_sizes_and_images_absent_from_fresh_catalog_never_dispatch(): void
     {
+        $this->fake();
         $this->code('bootstrap_unsupported', fn () => $this->provider->preflight($this->account, ProvisionPlan::normalize($this->plan(['size' => 'unknown-architecture']))));
         $this->code('bootstrap_unsupported', fn () => $this->provider->preflight($this->account, ProvisionPlan::normalize($this->plan(['image' => 'linode/unknown']))));
-        Http::assertNothingSent();
+        $this->assertSame(0, $this->postCalls);
     }
 
     public function test_incomplete_provider_pagination_only_waits_until_deadline(): void

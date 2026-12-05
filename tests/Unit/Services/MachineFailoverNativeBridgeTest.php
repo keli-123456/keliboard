@@ -133,7 +133,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
             app(MachineCloudCredentialHealth::class)->verify($account->id, 1, $this->admin->id); $accounts[] = $account;
         }
         $pool = app(MachineFailoverCredentials::class)->pool($group->id, $provider); $fingerprint = hash('sha256', 'synthetic-catalog-' . $n);
-        Cache::put('machine-cloud:catalog:' . $pool['fingerprint'], ['checked_at' => time(), 'expires_at' => time() + 600, 'fingerprint' => $fingerprint,
+        Cache::put('machine-cloud:catalog:v2:' . $pool['fingerprint'], ['checked_at' => time(), 'expires_at' => time() + 600, 'fingerprint' => $fingerprint,
             'regions' => [['id' => $region]], 'sizes' => [['id' => $size, 'regions' => [$region], 'disk_gib' => 80]],
             'images' => [['id' => $image, 'regions' => [$region], 'min_disk_gib' => 4]]], 600);
         $credential = MachineDnsCredential::query()->create(['name' => 'Synthetic DNS ' . $n, 'provider' => 'cloudflare', 'revision' => 1, 'credentials' => ['api_token' => 'synthetic-dns-' . $n]]);
@@ -644,13 +644,14 @@ class MachineFailoverNativeBridgeTest extends TestCase
                 if (str_ends_with($url, '/profile/grants')) return $this->mode === 'restricted_account' ? Http::response(['linode' => []]) : Http::response('', 204);
                 $catalogPath = parse_url($url, PHP_URL_PATH);
                 $catalog = [
+                    '/v4/regions/availability' => [],
                     '/v4/regions' => [['id' => 'sg-sin-2', 'status' => 'ok', 'site_type' => 'core', 'capabilities' => ['Linodes', 'Metadata']]],
                     '/v4/linode/types' => [['id' => 'g6-standard-4', 'class' => 'standard', 'disk' => 163840, 'memory' => 8192, 'vcpus' => 4]],
                     '/v4/images' => [['id' => 'linode/debian12', 'is_public' => true, 'deprecated' => false, 'status' => 'available', 'capabilities' => ['cloud-init']]],
                 ];
                 if (isset($catalog[$catalogPath])) {
                     if ($this->mode === 'catalog_unavailable') return Http::response(['errors' => [['reason' => 'private-provider-details']]], 503);
-                    return Http::response(['page' => 1, 'pages' => 1, 'results' => 1, 'data' => $catalog[$catalogPath]]);
+                    return Http::response(['page' => 1, 'pages' => 1, 'results' => count($catalog[$catalogPath]), 'data' => $catalog[$catalogPath]]);
                 }
                 if (str_contains($url, '/volumes?')) return Http::response(['page' => 1, 'pages' => 1, 'results' => 0, 'data' => []]);
                 if (str_contains($url, '/regions/')) return Http::response(['id' => 'sg-sin-2', 'status' => 'ok', 'capabilities' => ['Metadata']]);

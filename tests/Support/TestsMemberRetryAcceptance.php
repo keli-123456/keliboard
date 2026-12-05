@@ -29,7 +29,7 @@ trait TestsMemberRetryAcceptance
         $a['accounts'][1]->fill(['group_id' => null])->save();
         $pool = app(MachineFailoverCredentials::class)->pool($account->group_id, 'linode');
         $catalog = hash('sha256', 'r35-synthetic-catalog');
-        Cache::put('machine-cloud:catalog:' . $pool['fingerprint'], ['checked_at' => time(), 'expires_at' => time() + 600,
+        Cache::put('machine-cloud:catalog:v2:' . $pool['fingerprint'], ['checked_at' => time(), 'expires_at' => time() + 600,
             'fingerprint' => $catalog, 'regions' => [['id' => 'sg-sin-2']],
             'sizes' => [['id' => 'g6-standard-4', 'regions' => ['sg-sin-2'], 'disk_gib' => 80]],
             'images' => [['id' => 'linode/debian12', 'regions' => ['sg-sin-2'], 'min_disk_gib' => 4]]], 600);

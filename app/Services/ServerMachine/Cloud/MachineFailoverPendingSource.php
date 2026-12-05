@@ -159,7 +159,7 @@ final class MachineFailoverPendingSource
             throw new CloudException('config_changed');
         $template = $row['policy'];
         if (!empty($template['dns_hostname']) || !empty($template['dns_credential_id']) || empty($template['credential_group_id'])
-            || !MachineProvisionProviders::templateSupported($template['provider'], $template['region'], $template['size'], $template['image'])
+            || !MachineProvisionProviders::validTemplateIds($template['provider'], $template['region'], $template['size'], $template['image'])
             || !MachineFailoverMember::query()->where('service_id', $svc->id)->where('machine_id', $template['machine_id'])->exists()
             || MachineFailoverMember::query()->where('machine_id', $template['machine_id'])->where('service_id', '!=', $svc->id)->exists())
             throw new CloudException('initial_source_scope_changed');
