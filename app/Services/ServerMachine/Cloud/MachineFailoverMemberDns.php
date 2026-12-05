@@ -25,7 +25,19 @@ final class MachineFailoverMemberDns
 
     public static function scope(array $pin): array
     {
-        return array_intersect_key($pin, array_flip(['set_id','set_revision','credential_id','credential_revision','hostname','ttl','id','member_id']));
+        return array_intersect_key($pin, array_flip(['set_id','set_revision','credential_id','credential_revision','hostname','ttl','id','member_id','provider','zone']));
+    }
+
+    public static function matchesProvider(array $pin, string $provider, ?string $zone): bool
+    {
+        // Existing Aliyun receipts predate provider pins. They must never authorize a Cloudflare zone.
+        return ($pin['provider'] ?? 'aliyun') === $provider && ($provider === 'aliyun'
+            || ($provider === 'cloudflare' && is_string($zone) && preg_match('/^[a-f0-9]{32}$/D',$zone) && ($pin['zone'] ?? null) === $zone));
+    }
+
+    public static function marker(string $hash, int $member): string
+    {
+        return 'keli-set-'.substr(hash('sha256',$hash.':'.$member),0,48);
     }
 
     public function syncTtls(array $snapshot, object $scan): void
@@ -64,7 +76,7 @@ final class MachineFailoverMemberDns
                         throw new CloudException('run_active');
                 if (MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()) throw new CloudException('dns_writer_busy');
                 $c = MachineDnsCredential::query()->useWritePdo()->findOrFail($pin['credential_id']);
-                if ($saved['id'] !== $pin['set_id'] || $saved['hostname'] !== $pin['hostname'] || $saved['provider'] !== 'aliyun'
+                if ($saved['id'] !== $pin['set_id'] || $saved['hostname'] !== $pin['hostname'] || !self::matchesProvider($pin,$saved['provider'],$saved['zone'])
                     || $c->provider !== $saved['provider'] || $c->id !== $saved['credential_id'] || $c->revision !== $pin['credential_revision']
                     || $c->revision !== $saved['credential_revision']) throw new CloudException('member_dns_scope_changed');
                 $write = function ($action) use ($c,$saved) {
@@ -104,8 +116,9 @@ final class MachineFailoverMemberDns
                         || $instance->policy_revision !== $policy->revision
                         || (app(MachineNativeDnsAdmission::class)->sourcePin($policy,$instance)['addresses']['A'] ?? null) !== $instance->ip)
                         throw new CloudException('member_dns_acceptance_unverified');
+                    $marker = self::marker($hash,$child->id);
                     MachineManagedDnsTtl::reconcile($this->provider,$c,$saved,$hash.':'.$child->id.':'.$peer->task_id,$peer->record_id,
-                        'A',$instance->ip,hash('sha256',''),$old,$pin['slot_marker'],$write,function () use ($peers,$peer,$saved) {
+                        'A',$instance->ip,hash('sha256',$saved['provider'] === 'cloudflare' ? $marker : ''),$old,$marker,$write,function () use ($peers,$peer,$saved) {
                             if ($peers()->where('member_id',$peer->member_id)->where('scope_hash',$peer->scope_hash)
                                 ->where('record_id',$peer->record_id)->where('task_id',$peer->task_id)->where('publication_ttl',$peer->publication_ttl)
                                 ->update(['publication_ttl'=>$saved['ttl'],'verified_at'=>time()]) !== 1) throw new CloudException('dns_ownership_changed');
@@ -155,7 +168,7 @@ final class MachineFailoverMemberDns
                 $anchor = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$pin['member_id']];
                 if ($set['id'] !== $pin['set_id'] || $set['revision'] !== $pin['set_revision'] || $set['hostname'] !== $pin['hostname']
                     || $set['credential_id'] !== $pin['credential_id'] || $set['credential_revision'] !== $pin['credential_revision']
-                    || $set['ttl'] !== $pin['ttl'] || $set['provider'] !== 'aliyun'
+                    || $set['ttl'] !== $pin['ttl'] || !self::matchesProvider($pin,$set['provider'],$set['zone'])
                     || !Instance::query()->whereKey($anchor['instance']['id'])->where('status','active')->exists())
                     throw new CloudException('member_dns_scope_changed');
                 $child = Member::query()->useWritePdo()->where('service_id',$child->service_id)->where('enabled',true)
@@ -233,7 +246,8 @@ final class MachineFailoverMemberDns
         foreach ($rows as $i => $row) {
             if ($row['id'] !== $peer->record_id) continue;
             if ($row['id'] === $pin['id'] || $row['hostname'] !== $pin['hostname'] || $row['type'] !== 'A' || $row['line'] !== 'default'
-                || $row['ttl'] !== (int)($peer->publication_ttl ?? $pin['ttl']) || $row['marker'] !== '' || $row['locked'] || $row['proxied']
+                || $row['ttl'] !== (int)($peer->publication_ttl ?? $pin['ttl']) || $row['locked'] || $row['proxied']
+                || $row['marker'] !== (($pin['provider'] ?? null) === 'cloudflare' ? self::marker($peer->scope_hash,(int)$peer->member_id) : '')
                 || $row['content'] !== $peer->published_ip) throw new CloudException('dns_ownership_changed');
             unset($rows[$i]);
             return $rows;
@@ -246,6 +260,7 @@ final class MachineFailoverMemberDns
         ?int $anchorTtl = null, bool $planned = false): void
     {
         if (DB::transactionLevel() !== 0) throw new CloudException('member_dns_unconfirmed');
+        if (!self::matchesProvider($pin,$set['provider'],$set['zone'])) throw new CloudException('member_dns_scope_changed');
         MachineManagedDnsTtl::assertSettled($set['id']);
         $all = $this->provider->inspectRecordSet($credential,$set);
         $peers = DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get();
@@ -269,12 +284,13 @@ final class MachineFailoverMemberDns
             || $anchor[0]['hostname'] !== $set['hostname'] || $anchor[0]['ttl'] !== ($anchorTtl ?? $pin['ttl']) || $anchor[0]['locked'] || $anchor[0]['proxied']
             || !hash_equals($pin['remark_hash'],hash('sha256',$anchor[0]['marker']))) throw new CloudException('managed_dns_identity_changed');
         $rows = array_values(array_filter($rows,fn ($r) => $r['id'] !== $pin['id']));
-        if ($inherited || ($planned && $requiredRecordId !== null)) {
+        if ($inherited || ($planned && $requiredRecordId !== null) || $set['provider'] === 'cloudflare') {
             // Unrelated records are read back unchanged; never adopt a matching address without our own returned ID.
             $reserved = [$ip,$anchorIp,...$peers->pluck('published_ip')->all(),...$peers->pluck('desired_ip')->all()];
             foreach ($rows as $record) {
                 if ($record['id'] === ($self->record_id ?? null)) continue;
-                if ($record['type'] === 'CNAME' || ($record['type'] === 'A' && $record['line'] === 'default'
+                if (($set['provider'] === 'cloudflare' && $record['marker'] === self::marker($hash,$member))
+                    || $record['type'] === 'CNAME' || ($record['type'] === 'A' && $record['line'] === 'default'
                     && in_array($record['content'],$reserved,true))) throw new CloudException('dns_foreign_record');
             }
             $rows = array_values(array_filter($rows,fn ($r) => $r['id'] === ($self->record_id ?? null)));
@@ -310,7 +326,7 @@ final class MachineFailoverMemberDns
         if ($claimed !== 1) throw new CloudException('member_dns_unconfirmed');
         $after = ['hostname'=>$set['hostname'],'type'=>'A','line'=>'default','ttl'=>$set['ttl'],'content'=>$ip,
             // The wire codec requires a slot identifier; Aliyun Add/Update do not transmit a remark.
-            'marker'=>'keli-set-'.substr(hash('sha256',$hash.':'.$member),0,48),'locked'=>false,'proxied'=>false];
+            'marker'=>self::marker($hash,$member),'locked'=>false,'proxied'=>false];
         $action = ['kind'=>$self ? 'update' : 'create','before'=>$before,'after'=>$after];
         $this->dispatch = [$credential->id,$credential->revision,$set,$action];
         try { $id = $this->provider->publishMemberA($credential,$set,$action,$this); }
@@ -320,7 +336,8 @@ final class MachineFailoverMemberDns
         if (!$self && (clone $table)->whereNull('record_id')->update(['record_id'=>$id]) !== 1) throw new CloudException('member_dns_unconfirmed');
         // Read back the entire set: no missing, replaced, or newly introduced peer is a success.
         $verified = $this->provider->inspectRecordSet($credential,$set);
-        $verified = self::removePeer($verified,(object)['record_id'=>$id,'published_ip'=>$ip,'publication_ttl'=>$set['ttl']],$pin);
+        $verified = self::removePeer($verified,(object)['record_id'=>$id,'published_ip'=>$ip,'publication_ttl'=>$set['ttl'],
+            'scope_hash'=>$hash,'member_id'=>$member],$pin);
         $unchanged = array_filter($all,fn ($r) => $r['id'] !== $id);
         if (!MachineIntentJson::same(array_column($verified,null,'id'),array_column($unchanged,null,'id')))
             throw new CloudException('dns_ownership_changed');

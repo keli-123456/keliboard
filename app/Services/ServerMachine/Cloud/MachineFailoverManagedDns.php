@@ -38,13 +38,19 @@ final class MachineFailoverManagedDns
         $set = $this->oneA($snapshot, $member);
         $this->assertNoLegacyWriter($set['hostname']);
         $credential = MachineDnsCredential::query()->useWritePdo()->find($set['credential_id']);
-        if (!$credential || $credential->revision !== $set['credential_revision'] || $credential->provider !== 'aliyun')
+        if (!$credential || $credential->revision !== $set['credential_revision'] || $credential->provider !== $set['provider'])
             throw new CloudException('dns_credential_changed');
         try {
             $rows = $this->provider->inspectRecordSet($credential, $set);
         } catch (DnsException) { throw new CloudException('dns_inventory_unconfirmed'); }
         $binding = $this->find($scope['service_id']);
-        if ($binding) $rows = MachineFailoverMemberDns::anchorRows($scope['service_id'], $binding->payload['pin'], $rows);
+        if ($binding) {
+            if (!MachineFailoverMemberDns::matchesProvider($binding->payload['pin'],$set['provider'],$set['zone']))
+                throw new CloudException('managed_dns_scope_changed');
+            $rows = MachineFailoverMemberDns::anchorRows($scope['service_id'], $binding->payload['pin'], $rows);
+        }
+        $recordId = $binding?->payload['pin']['id'] ?? $scope['record_id'] ?? null;
+        if ($set['provider'] === 'cloudflare' && is_string($recordId)) $rows = $this->cloudflareAnchor($rows,$recordId);
         $record = $this->singleRecord($rows);
         $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member];
         if ($record['ttl'] !== ($binding?->payload['publication_ttl'] ?? $set['ttl']) || $record['content'] !== $source['addresses']['A']
@@ -54,6 +60,7 @@ final class MachineFailoverManagedDns
             'member_id' => $member, 'hostname' => $set['hostname'], 'credential_id' => $set['credential_id'],
             'credential_revision' => $set['credential_revision'], 'ttl' => $set['ttl'], 'remark_hash' => hash('sha256', $record['marker']),
             'slot_marker' => $set['slots'][0]['marker']];
+        if ($set['provider'] === 'cloudflare') $pin += ['provider'=>'cloudflare','zone'=>$set['zone']];
         return ['pin' => $pin, 'baseline_sha256' => MachineFailoverHandoverEvidence::hash([$scope['context_hash'], $pin, $record['content']])];
     }
 
@@ -110,7 +117,7 @@ final class MachineFailoverManagedDns
         $scope = ['service_id' => $service['id'], 'service_revision' => $service['revision'],
             'context_hash' => $this->registry->fingerprint($snapshot),
             'release' => $release->only(['id', 'component', 'platform', 'version', 'sha256', 'binary_sha256'])];
-        $review = $this->review($scope, $member);
+        $review = $this->review($scope + ['record_id'=>$policy['record_id'] ?? null], $member);
         if (($policy['record_id'] ?? null) !== $review['pin']['id']
             || ($policy['hostname'] ?? null) !== $review['pin']['hostname'])
             throw new CloudException('managed_dns_identity_changed');
@@ -178,7 +185,10 @@ final class MachineFailoverManagedDns
         if ($anchored ? !hash_equals($binding->payload['settings_scope'], $this->settingsScope($snapshot, $member))
             : !$this->exactContext($binding, $snapshot))
             throw new CloudException('managed_dns_scope_changed');
-        $this->assertNoLegacyWriter($this->oneA($snapshot, $member)['hostname']);
+        $set = $this->oneA($snapshot, $member);
+        if (!MachineFailoverMemberDns::matchesProvider($binding->payload['pin'],$set['provider'],$set['zone']))
+            throw new CloudException('managed_dns_scope_changed');
+        $this->assertNoLegacyWriter($set['hostname']);
         if ($automaticGeneration !== null) {
             if (!$anchored || !isset($snapshot['member_dns_scope']) || !app()->runningInConsole()) throw new CloudException('managed_dns_scope_changed');
             $this->assertAutomationOwnsBinding($binding, $admin, $automaticGeneration);
@@ -365,8 +375,9 @@ final class MachineFailoverManagedDns
     {
         MachineManagedDnsTtl::assertSettled($set['id']);
         $pin = $binding->payload['pin'];
-        $record = $this->singleRecord(MachineFailoverMemberDns::anchorRows($binding->service_id, $pin, $rows));
-        if ($set['provider'] !== 'aliyun' || $set['id'] !== $pin['set_id'] || $set['revision'] !== $pin['set_revision']
+        $rows = MachineFailoverMemberDns::anchorRows($binding->service_id, $pin, $rows);
+        $record = $this->singleRecord($set['provider'] === 'cloudflare' ? $this->cloudflareAnchor($rows,$pin['id']) : $rows);
+        if (!MachineFailoverMemberDns::matchesProvider($pin,$set['provider'],$set['zone']) || $set['id'] !== $pin['set_id'] || $set['revision'] !== $pin['set_revision']
             || $set['credential_id'] !== $pin['credential_id'] || $set['credential_revision'] !== $pin['credential_revision']
             || $record['hostname'] !== $pin['hostname'] || $record['ttl'] !== ($binding->payload['publication_ttl'] ?? $pin['ttl']) || $record['id'] !== $pin['id']
             || !hash_equals($pin['remark_hash'], hash('sha256', $record['marker'])))
@@ -384,7 +395,7 @@ final class MachineFailoverManagedDns
             && DB::table(MachineFailoverMemberDns::TABLE)->useWritePdo()->where('service_id',$binding->service_id)
                 ->where(fn ($q) => $q->where('published_ip',$address)->orWhere('desired_ip',$address))->exists())
             throw new CloudException('dns_shared_address');
-        if (($action['kind'] ?? null) !== 'update' || $set['provider'] !== 'aliyun' || $set['id'] !== $pin['set_id']
+        if (($action['kind'] ?? null) !== 'update' || !MachineFailoverMemberDns::matchesProvider($pin,$set['provider'],$set['zone']) || $set['id'] !== $pin['set_id']
             || ($knownId !== null && $knownId !== $pin['id'])
             || $set['revision'] !== $pin['set_revision'] || $set['credential_id'] !== $pin['credential_id']
             || $set['credential_revision'] !== $pin['credential_revision']
@@ -404,7 +415,7 @@ final class MachineFailoverManagedDns
         if (count($sets) !== 1 || count($set['slots'] ?? []) !== 1 || count($snapshot['members']) !== 1
             || $snapshot['service']['max_parallel'] !== 1
             || ($snapshot['members'][0]['id'] ?? null) !== $member || ($slot['member_id'] ?? null) !== $member
-            || ($set['provider'] ?? null) !== 'aliyun' || ($slot['type'] ?? null) !== 'A' || ($slot['line'] ?? null) !== 'default')
+            || !in_array($set['provider'] ?? null,['aliyun','cloudflare'],true) || ($slot['type'] ?? null) !== 'A' || ($slot['line'] ?? null) !== 'default')
             throw new CloudException('managed_dns_single_a_required');
         return $set;
     }
@@ -416,6 +427,20 @@ final class MachineFailoverManagedDns
             || ($record['locked'] ?? true) || ($record['proxied'] ?? true))
             throw new CloudException('managed_dns_single_a_required');
         return $record;
+    }
+
+    // The primary slot may coexist with unrelated records. A hostname or matching IP is not ownership.
+    private function cloudflareAnchor(array $rows,string $id): array
+    {
+        $selected = array_values(array_filter($rows,fn ($row) => $row['id'] === $id));
+        if (count($selected) !== 1) throw new CloudException('managed_dns_identity_changed');
+        $anchor = $this->singleRecord($selected);
+        foreach ($rows as $row) {
+            if ($row['id'] !== $id && ($row['type'] === 'CNAME'
+                || ($row['type'] === 'A' && $row['content'] === $anchor['content'])))
+                throw new CloudException('dns_foreign_record');
+        }
+        return $selected;
     }
 
     private function assertNoLegacyWriter(string $hostname): void

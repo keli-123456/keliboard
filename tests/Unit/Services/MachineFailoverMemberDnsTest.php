@@ -158,6 +158,77 @@ class MachineFailoverMemberDnsTest extends TestCase
         } finally { Http::clearResolvedInstance(\Illuminate\Http\Client\Factory::class); }
     }
 
+    public function test_cloudflare_join_and_replace_only_the_verified_members_record(): void
+    {
+        (require base_path('database/migrations/2026_12_04_233000_track_inherited_member_a.php'))->up();
+        $zone = str_repeat('c',32);
+        $this->credential->provider = 'cloudflare';
+        $this->credential->credentials = ['api_token'=>'fixture'];
+        $this->publisher = new Publisher(new DnsProviderClient());
+        $this->set = array_replace($this->set,['provider'=>'cloudflare','zone'=>$zone,'ttl'=>120]);
+        $anchor = str_repeat('a',32); $manual = str_repeat('b',32);
+        $this->pin = array_replace($this->pin,['provider'=>'cloudflare','zone'=>$zone,'id'=>$anchor,'ttl'=>120]);
+        $row = ['id'=>$anchor,'name'=>$this->set['hostname'],'type'=>'A','ttl'=>120,'content'=>'1.1.1.1','comment'=>'keep','proxied'=>false];
+        $original = $records = [$anchor=>$row,$manual=>['id'=>$manual,'content'=>'9.9.9.9','comment'=>'manual']+$row];
+        $calls = [];
+        Http::swap(new \Illuminate\Http\Client\Factory()); Http::preventStrayRequests();
+        Http::fake(function ($request) use (&$records,&$calls,$zone) {
+            $base = '/client/v4/zones/'.$zone.'/dns_records';
+            $path = parse_url($request->url(),PHP_URL_PATH);
+            self::assertSame('api.cloudflare.com', parse_url($request->url(),PHP_URL_HOST));
+            if ($request->method() === 'GET') {
+                self::assertSame($base,$path);
+                return Http::response(['success'=>true,'result_info'=>['page'=>1,'per_page'=>50,'total_pages'=>1,'total_count'=>count($records)],'result'=>array_values($records)]);
+            }
+            $data = $request->data();
+            if ($request->method() === 'POST') {
+                self::assertSame($base,$path);
+                $id = sprintf('%032x',count($records));
+                $records[$id] = ['id'=>$id]+$data;
+            } else {
+                self::assertSame('PATCH',$request->method());
+                $id = basename($path);
+                self::assertSame($base.'/'.$id,$path);
+                self::assertArrayNotHasKey('comment',$data);
+                $records[$id] = array_replace($records[$id],$data);
+            }
+            $calls[] = [$request->method(),$id];
+            return Http::response(['success'=>true,'result'=>['id'=>$id]]);
+        });
+        try {
+            $join = fn ($member,$ip) => $this->publish($member,$ip,inherited:true);
+            $join(21,'8.8.8.8'); $join(21,'8.8.8.8'); $join(22,'8.8.4.4');
+            $id = $calls[0][1]; $other = $calls[1][1];
+            $peer = $records[$other]; $mark = $records[$id]['comment'];
+            $join(21,'1.0.0.1');
+            self::assertSame([['POST',$id],['POST',$other],['PATCH',$id]],$calls);
+            self::assertSame([$original[$anchor],$original[$manual],$peer],[$records[$anchor],$records[$manual],$records[$other]]);
+            self::assertSame(['1.0.0.1',120,false,$mark],[$records[$id]['content'],$records[$id]['ttl'],$records[$id]['proxied'],$records[$id]['comment']]);
+            $managed = app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class);
+            $binding = new \App\Models\MachineFailoverManagedRecord(['service_id'=>9,'payload'=>['pin'=>$this->pin]]);
+            $inventory = (new DnsProviderClient())->inspectRecordSet($this->credential,$this->set);
+            $primary = $managed->applyIdentity($binding,$this->set,$inventory);
+            self::assertSame([$anchor],array_column($primary,'id'));
+            $action = ['kind'=>'update','member_id'=>17,'before'=>$primary[0],'after'=>['content'=>'1.1.1.2']+$primary[0]];
+            $managed->assertUpdate($binding,$this->set,$action);
+            $wire = (new \App\Services\ServerMachine\Dns\MachineDnsRecordSetProvider())->mutation($this->set,$action);
+            self::assertSame(['content'=>'1.1.1.2','ttl'=>120],$wire['parameters']);
+            self::assertStringEndsWith('/'.$anchor,$wire['path']);
+            $this->denied('dns_shared_address',fn () => $managed->assertUpdate($binding,$this->set,
+                array_replace($action,['after'=>['content'=>'1.0.0.1']+$primary[0]])));
+            $this->denied('managed_dns_identity_changed',fn () => $managed->applyIdentity($binding,['zone'=>str_repeat('d',32)]+$this->set,$inventory));
+            $records[$manual]['comment'] = $mark;
+            $this->denied('dns_foreign_record',fn () => $join(21,'1.0.0.2'));
+            $records[$manual] = $original[$manual];
+            $records[$id]['proxied'] = true;
+            $this->denied('dns_ownership_changed',fn () => $join(21,'1.0.0.2'));
+            $records[$id]['proxied'] = false;
+            $records[$id]['comment'] = 'edited';
+            $this->denied('dns_ownership_changed',fn () => $join(21,'8.8.8.8'));
+            self::assertCount(3,$calls);
+        } finally { Http::clearResolvedInstance(\Illuminate\Http\Client\Factory::class); }
+    }
+
     public function test_lost_update_response_recovers_by_id_and_exact_readback_without_a_write(): void
     {
         $this->publish(21,'8.8.8.8');

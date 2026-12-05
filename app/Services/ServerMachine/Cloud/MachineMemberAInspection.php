@@ -19,10 +19,11 @@ final class MachineMemberAInspection
 
     public static function scope(MachineFailoverDnsSet $set): ?array
     {
-        if ($set->provider !== 'aliyun' || !Schema::hasTable(MachineFailoverMemberDns::TABLE)) return null;
+        if (!Schema::hasTable(MachineFailoverMemberDns::TABLE)) return null;
         $binding = app(MachineFailoverManagedDns::class)->find($set->service_id);
         $pin = $binding?->payload['pin'] ?? [];
         if (($pin['set_id'] ?? null) !== $set->id) return null;
+        if (!MachineFailoverMemberDns::matchesProvider($pin,$set->provider,$set->zone)) throw new CloudException('member_dns_scope_changed');
         $rows = DB::table(MachineFailoverMemberDns::TABLE)->where('service_id', $set->service_id)->orderBy('member_id')->limit(11)->get();
         if ($rows->isEmpty() && !MachineMemberIpv6Sync::independentOfA($pin) && !MachineMemberIpv6Sync::ownsSavedScope($set)) return null;
         if ($rows->count() > 9 || $pin['credential_id'] !== $set->credential_id
@@ -95,13 +96,15 @@ final class MachineMemberAInspection
         $alias = in_array('CNAME', array_column($records, 'type'), true);
         $ips = array_count_values(array_column(array_filter($records, fn ($r) => $r['type'] === 'A' && $r['line'] === 'default'), 'content'));
         $expected = array_count_values(array_column($addresses, 'A'));
+        $cfScope = ($pin['provider'] ?? null) === 'cloudflare' ? MachineFailoverHandoverEvidence::hash(MachineFailoverMemberDns::scope($pin)) : null;
         $rows = [];
         foreach ($owners as $member => $owner) {
             $id = $owner['id'];
             $claims = $id === null ? [] : array_values(array_filter($records, fn ($r) => $r['id'] === $id));
             $r = $claims[0] ?? null;
             $ip = $addresses[$member]['A'] ?? null;
-            $remark = $r && ($member === $anchor ? hash_equals($pin['remark_hash'], hash('sha256', $r['marker'])) : $r['marker'] === '');
+            $remark = $r && ($member === $anchor ? hash_equals($pin['remark_hash'], hash('sha256', $r['marker']))
+                : $r['marker'] === ($cfScope === null ? '' : MachineFailoverMemberDns::marker($cfScope,$member)));
             [$state, $reason] = match (true) {
                 !$members[$member]['enabled'] => ['unconfirmed', 'member_disabled'],
                 $alias => ['conflict', 'alias_conflict'],

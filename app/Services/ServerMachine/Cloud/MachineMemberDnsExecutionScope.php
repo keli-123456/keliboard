@@ -15,7 +15,7 @@ final class MachineMemberDnsExecutionScope
     public static function project(array $snapshot, MachineFailoverDnsSet $set): array
     {
         $wire = $snapshot['dns_sets'][0];
-        if ($set->provider !== 'aliyun' || !$wire['slots'] || count($snapshot['members']) !== 1
+        if (!in_array($set->provider,['aliyun','cloudflare'],true) || !$wire['slots'] || count($snapshot['members']) !== 1
             || $snapshot['service']['max_parallel'] !== 1 || !Schema::hasColumn('v2_machine_failover_member','auto_joined_at')) return $snapshot;
         if (count($wire['slots']) === 1 && !MachineMemberIpv6Sync::hasTtlEdit($set)) return $snapshot;
         $scope = MachineMemberAInspection::scope($set);

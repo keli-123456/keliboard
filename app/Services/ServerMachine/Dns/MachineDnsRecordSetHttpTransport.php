@@ -20,8 +20,20 @@ class MachineDnsRecordSetHttpTransport implements MachineDnsRecordSetTransport
     {
         $this->gate->assertAllowed('dns_set_write');
         $managed = app(MachineFailoverManagedDns::class);
-        if ($binding = $managed->forRun($run)) $managed->assertUpdate($binding, $set, $action, $knownId);
-        return $this->client->recordSetWrite($this->credential($set), $set, $action, $knownId);
+        $credential = $this->credential($set);
+        if ($binding = $managed->forRun($run)) {
+            $managed->assertUpdate($binding, $set, $action, $knownId);
+            if ($set['provider'] === 'cloudflare') {
+                $rows = $this->client->recordSetInventory($credential,$set);
+                $current = $managed->applyIdentity($binding,$set,$rows)[0];
+                if ($current['content'] !== ($action['before']['content'] ?? null)) throw new CloudException('dns_ownership_changed');
+                foreach ($rows as $row) {
+                    if ($row['id'] !== $current['id'] && $row['type'] === 'A' && $row['content'] === $action['after']['content'])
+                        throw new CloudException('dns_shared_address');
+                }
+            }
+        }
+        return $this->client->recordSetWrite($credential, $set, $action, $knownId);
     }
     public function verifyTtl(array $set, array $wire): void
     {

@@ -437,13 +437,13 @@ trait TestsHandoverDispatch
         self::assertSame($original, $this->records);
     }
 
-    private function plannedOperator(bool $bound = false, ?int $healthyAt = null): array
+    private function plannedOperator(bool $bound = false, ?int $healthyAt = null,string $dnsProvider='aliyun'): array
     {
         $this->nodeReadiness = true;
         $this->runtimeSchema();
         $source = $this->fixtures[0];
         if (!$bound) DB::table('v2_server')->where('machine_id', $source['machine']->id)->delete();
-        $service = $this->startSets(['A'], 'aliyun', legacyDns: false, operator: true);
+        $service = $this->startSets(['A'], $dnsProvider, legacyDns: false, operator: true);
         $this->sourceReport($source, true, $healthyAt);
         $this->enableOperatorWorker();
         config(['machine_failover.runner_enabled' => false]);
@@ -474,18 +474,19 @@ trait TestsHandoverDispatch
         return [$key, $this->records[$key]];
     }
 
-    private function enrollManualRecord(array $service, MachineFailoverOperator $operator, int $member): array
+    private function enrollManualRecord(array $service, MachineFailoverOperator $operator, int $member,bool $cf=false): array
     {
         (require base_path('database/migrations/2026_12_01_000000_create_machine_failover_managed_records.php'))->up();
-        $key = array_key_first(array_filter($this->records, fn ($row) => isset($row['DomainName'])));
-        $this->records[$key]['Remark'] = 'operator-maintained';
+        $note = $cf ? 'comment' : 'Remark';
+        $key = array_key_first(array_filter($this->records, fn ($row) => $cf ? ($row['name'] ?? '') === 'native-sets.example.test' : isset($row['DomainName'])));
+        $this->records[$key][$note] = 'operator-maintained';
         $original = $this->records[$key];
         $admin = $this->admin->id;
         $id = $service['id'];
         $preview = fn () => $operator->preview($id, $service['revision'], $admin, $member);
         self::assertArrayNotHasKey('enrollment', $preview());
         $policy = ['admin_id' => $admin, 'member_id' => $member, 'service_revision' => $service['revision'],
-            'release_id' => $this->release->id, 'hostname' => 'native-sets.example.test', 'record_id' => $original['RecordId']];
+            'release_id' => $this->release->id, 'hostname' => 'native-sets.example.test', 'record_id' => $original[$cf ? 'id' : 'RecordId']];
         config(['machine_failover.manual_record_enrollment_scopes' => [$id => ['record_id' => '999999'] + $policy]]);
         self::assertSame('managed_dns_identity_changed', $preview()['blocker']);
         config(['machine_failover.manual_record_enrollment_scopes' => [$id => $policy]]);
@@ -495,7 +496,7 @@ trait TestsHandoverDispatch
         $token = $view['enrollment']['confirmation'];
         $this->code('operator_confirmation_invalid', fn () => $operator->enroll($id, $token, $admin + 1));
         $this->code('operator_confirmation_invalid', fn () => $operator->start($id, $token, $admin));
-        $this->records[$key]['Remark'] = 'inventory-changed';
+        $this->records[$key][$note] = 'inventory-changed';
         $this->code('managed_dns_scope_changed', fn () => $operator->enroll($id, $token, $admin));
         self::assertSame(0, ManagedRecord::query()->count());
         $this->records[$key] = $original;
@@ -518,7 +519,8 @@ trait TestsHandoverDispatch
 
     public static function plannedDnsCases(): array
     {
-        return [[false, false], [true, false], [false, true], [false, false, true], [false, false, true, true]];
+        return [[false, false], [true, false], [false, true], [false, false, true], [false, false, true, true],
+            'cloudflare existing A with manual sibling'=>[false,false,true,true,true]];
     }
 
     public static function manualMemberQuotaCases(): array
@@ -597,14 +599,19 @@ trait TestsHandoverDispatch
     }
 
     #[DataProvider('plannedDnsCases')]
-    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns, bool $manage = false, bool $manual = false): void
+    public function test_planned_operator_replaces_a_healthy_source_only_after_three_reports_and_ipv4(bool $bound, bool $changedBeforeDns, bool $manage = false, bool $manual = false,bool $cf=false): void
     {
-        [$service, $source, $operator, $member] = $this->plannedOperator($bound);
+        [$service, $source, $operator, $member] = $this->plannedOperator($bound,dnsProvider:$cf ? 'cloudflare' : 'aliyun');
+        if ($cf) {
+            $sibling = ['id'=>str_repeat('f',32),'name'=>'native-sets.example.test','type'=>'A','content'=>'1.0.0.1',
+                'ttl'=>120,'proxied'=>false,'locked'=>false,'comment'=>'manual sibling'];
+            $this->records[$sibling['id']] = $sibling;
+        }
         $admin = $this->admin->id;
         $preview = fn (?int $target = null) => $operator->preview($service['id'], $service['revision'], $admin, $target);
         $this->handoverSchema();
         self::assertNotNull($preview($member)['blocker']);
-        if ($manual) [$recordKey, $original] = $this->enrollManualRecord($service, $operator, $member);
+        if ($manual) [$recordKey, $original] = $this->enrollManualRecord($service, $operator, $member,$cf);
         elseif ($manage) [$recordKey, $original] = $this->managedRecord($service);
         else $this->issueHandover($service['id'], $service['revision'], createSchema: false, operator: true);
         self::assertSame('operator_no_eligible_members', $preview()['blocker']);
@@ -654,7 +661,8 @@ trait TestsHandoverDispatch
         self::assertSame($changedBeforeDns ? 'active' : 'retained',
             MachineOwnedInstance::query()->where('task_id', $source['source']->id)->value('status'));
         if ($manage) {
-            self::assertSame($this->records[$recordKey], array_replace($original, ['Value' => $ip]));
+            self::assertSame($this->records[$recordKey], array_replace($original, [($cf ? 'content' : 'Value') => $ip]));
+            if ($cf) self::assertSame($sibling,$this->records[$sibling['id']]);
             $grant = Grant::query()->sole();
             self::assertSame(ManagedRecord::query()->sole()->id, $grant->stop_receipt['managed_record_id']);
             self::assertNull($grant->writer_slot);
@@ -1425,7 +1433,7 @@ trait TestsHandoverDispatch
         $start();
         app()->instance(ProvisionBootstrap::class, new class extends ProvisionBootstrap {
             public function build(\App\Models\ServerMachine $machine, string $origin, string $task, string $installation,
-                string $secret, ?\App\Services\ServerMachine\Cloud\MachineUsdo1LaunchScope $usdo1 = null): string
+                string $secret, ?\App\Services\ServerMachine\Cloud\MachineUsdo1LaunchScope $usdo1 = null, bool $managedFirstInstall = false): string
             {
                 throw new \App\Services\ServerMachine\Cloud\CloudException('bootstrap_templates_missing');
             }

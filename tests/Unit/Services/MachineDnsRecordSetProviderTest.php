@@ -73,7 +73,7 @@ class MachineDnsRecordSetProviderTest extends TestCase
             $this->assertSame($row['marker'], MachineDnsRecordSetProvider::canonicalAliyunMarker($claim['parameters']['Remark']));
         } else {
             $this->assertStringStartsWith('/zones/' . str_repeat('a', 32) . '/dns_records/', $wire['path']);
-            $this->assertFalse($wire['parameters']['proxied']); $this->assertSame($row['marker'], $wire['parameters']['comment']);
+            $this->assertSame(['content'=>$after['content'],'ttl'=>$set['ttl']], $wire['parameters']);
         }
         $this->assertStringNotContainsString('secret', json_encode($wire));
     }

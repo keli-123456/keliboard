@@ -232,10 +232,11 @@ class MachineProviderGroupsTest extends TestCase
         'planned child with automation enabled and inherited DNS slots'=>['member_a_set',false,false,true,true],
         'rotate inherited member with explicit dual-stack slots'=>['member_a_set',true],
         'first publication into existing dual-stack layout'=>['member_a_set',false,true],
+        'cloudflare first publication into existing dual-stack layout'=>['member_a_set',false,true,false,false,'cloudflare'],
         'first publication with only the enrolled anchor'=>['member_a_set',false,true,true]]; }
 
     #[DataProvider('firstScans')]
-    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false): void
+    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun'): void
     {
         if ($scenario === 'member_a_set')
             (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
@@ -257,7 +258,7 @@ class MachineProviderGroupsTest extends TestCase
         (require base_path('database/migrations/2026_11_09_180000_create_machine_failover_dns_sets.php'))->up();
         $time = ['created_at' => time(), 'updated_at' => time()];
         $set = DB::table('v2_machine_failover_dns_set')->insertGetId($time + ['service_id' => $sid, 'credential_id' => 99,
-            'credential_revision' => 1, 'provider' => 'aliyun', 'zone' => 'example.test', 'zone_name' => 'example.test',
+            'credential_revision' => 1, 'provider' => $dnsProvider, 'zone' => $dnsProvider === 'cloudflare' ? str_repeat('c',32) : 'example.test', 'zone_name' => 'example.test',
             'hostname' => 'original.example.test', 'scope' => str_repeat('f',64), 'ttl' => 600, 'updated_by' => $this->admin->id]);
         DB::table('v2_machine_failover_dns_slot')->insert($time + ['set_id' => $set,'member_id' => $a['members'][0]['id'],
             'type' => 'A', 'line' => 'default', 'marker' => 'keli-set-'.str_repeat('c',48)]);
@@ -513,11 +514,12 @@ class MachineProviderGroupsTest extends TestCase
             '2026_11_07_180000_create_machine_failover_native_journal'] as $name)
             (require base_path("database/migrations/$name.php"))->up();
         $set = $scope['dns_sets'][0];
-        DB::table('v2_machine_dns_credential')->insert(['id'=>99,'name'=>'synthetic','provider'=>'aliyun','credentials'=>'unused',
+        DB::table('v2_machine_dns_credential')->insert(['id'=>99,'name'=>'synthetic','provider'=>$set['provider'],'credentials'=>'unused',
             'revision'=>1,'created_at'=>time(),'updated_at'=>time()]);
         $pin = ['id'=>'500','set_id'=>$set['id'],'set_revision'=>$set['revision'],'member_id'=>$set['slots'][0]['member_id'],
             'hostname'=>$set['hostname'],'credential_id'=>99,'credential_revision'=>1,'ttl'=>600,
             'remark_hash'=>hash('sha256','original'),'slot_marker'=>$set['slots'][0]['marker']];
+        if ($set['provider'] === 'cloudflare') $pin = ['id'=>sprintf('%032x',500),'provider'=>'cloudflare','zone'=>$set['zone']]+$pin;
         \App\Models\MachineFailoverManagedRecord::query()->create(['id'=>(string)Str::uuid(),'service_id'=>$sid,'active_service_id'=>$sid,
             'service_revision'=>$scope['service']['revision'],'admin_id'=>$this->admin->id,'enrolled_at'=>time(),
             'context_hash'=>app(MachineFailoverServiceRegistry::class)->fingerprint($scope),'proof_hash'=>str_repeat('c',64),
@@ -554,11 +556,14 @@ class MachineProviderGroupsTest extends TestCase
         $binding = \App\Models\MachineFailoverManagedRecord::query()->sole();
         $pin = $binding->payload['pin'];
         $ledger = DB::table($publisher::TABLE);
+        $cf = $set->provider === 'cloudflare';
+        $ttl = $cf ? 120 : 1;
+        $rid = fn (int $n) => $cf ? sprintf('%032x',$n) : (string)$n;
         $slots=[[$pin['member_id'],'AAAA']];
         if (!$onlyAnchor) {
             $p = Policy::findOrFail($child->policy_id)->replicate(); $p->slot='existing-peer'; $p->save();
             $peer = $child->fresh()->replicate(); $peer->policy_id=$p->id; $peer->save();
-            $ledger->insert(['member_id'=>$peer->id,'service_id'=>$sid,'record_id'=>'501','task_id'=>'previous-task','verified_at'=>time(),
+            $ledger->insert(['member_id'=>$peer->id,'service_id'=>$sid,'record_id'=>$rid(501),'task_id'=>'previous-task','verified_at'=>time(),
                 'scope_hash'=>\App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence::hash($publisher::scope($pin)),
                 'published_ip'=>'9.9.9.9','desired_ip'=>'9.9.9.9']);
             array_push($slots,[$peer->id,'A'],[$peer->id,'AAAA']);
@@ -568,7 +573,7 @@ class MachineProviderGroupsTest extends TestCase
         }
         foreach ($slots as [$owner,$type])
             \App\Models\MachineFailoverDnsSlot::create(['set_id'=>$set->id,'member_id'=>$owner,'line'=>'default','type'=>$type,'marker'=>'keli-set-'.bin2hex(random_bytes(24))]);
-        $set->update(['ttl'=>1,'revision'=>$set->revision+1]);
+        $set->update(['ttl'=>$ttl,'revision'=>$set->revision+1]);
         $settings = DB::table($ipv6::SETTINGS)->where('set_id',$set->id);
         $settings->insert(['set_id'=>$set->id,'scope_hash'=>$ipv6::scope($set),'enabled'=>false,'generation'=>1,'admin_id'=>$this->admin->id]);
         $context = $registry->fingerprint($registry->latestSnapshot($sid));
@@ -577,22 +582,29 @@ class MachineProviderGroupsTest extends TestCase
         $auto->update(['context_hash'=>$context,'binding_id'=>$binding->id]);
         $base=['hostname'=>$set->hostname,'line'=>'default','type'=>'A','ttl'=>$pin['ttl'],'locked'=>false,'proxied'=>false,'marker'=>''];
         $rows=[
-            ['id'=>'500','content'=>$anchor->ip,'marker'=>'original']+$base, ['id'=>'501','content'=>'9.9.9.9']+$base,
-            ['id'=>'502','content'=>'1.1.1.1','marker'=>'manual','ttl'=>900]+$base,
-            ['id'=>'503','type'=>'AAAA','content'=>'2606:4700::1112','marker'=>'manual']+$base,
+            ['id'=>$pin['id'],'content'=>$anchor->ip,'marker'=>'original']+$base, ['id'=>$rid(501),'content'=>'9.9.9.9']+$base,
+            ['id'=>$rid(502),'content'=>'1.1.1.1','marker'=>'manual','ttl'=>900]+$base,
+            ['id'=>$rid(503),'type'=>'AAAA','content'=>'2606:4700::1112','marker'=>'manual']+$base,
         ];
+        if ($cf) $rows[1]['marker'] = $publisher::marker($ledger->value('scope_hash'),$peer->id);
         $original=$rows; $writes=[];
         $provider=$this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
         $provider->method('inspectRecordSet')->willReturnCallback(function () use (&$rows) { return $rows; });
-        $create=function ($c,$wire,$action,$writer) use (&$rows,&$writes) {
+        $create=function ($c,$wire,$action,$writer) use (&$rows,&$writes,$cf,$rid,$ttl) {
             $writer->consume($c,$wire,$action);
-            self::assertSame(['create',null,1],[$action['kind'],$action['before'],$action['after']['ttl']]);
+            self::assertSame(['create',null,$ttl],[$action['kind'],$action['before'],$action['after']['ttl']]);
             $request=app(\App\Services\ServerMachine\Dns\MachineDnsRecordSetProvider::class)->mutation($wire,$action);
-            self::assertSame('AddDomainRecord',$request['action']);
-            self::assertSame(['DomainName'=>$wire['zone'],'RR'=>substr($wire['hostname'],0,-strlen('.'.$wire['zone'])),
-                'Type'=>$action['after']['type'],'Value'=>$action['after']['content'],'TTL'=>1,'Line'=>'default'],$request['parameters']);
-            $id=(string)(510+count($writes)); $writes[]=$action['after']['type'];
-            $rows[]=['id'=>$id,'marker'=>'']+$action['after']; return $id;
+            if ($cf) {
+                self::assertSame(['POST','/zones/'.$wire['zone'].'/dns_records'],[$request['method'],$request['path']]);
+                self::assertSame(['type'=>$action['after']['type'],'name'=>$wire['hostname'],'content'=>$action['after']['content'],
+                    'ttl'=>$ttl,'proxied'=>false,'comment'=>$action['after']['marker']],$request['parameters']);
+            } else {
+                self::assertSame('AddDomainRecord',$request['action']);
+                self::assertSame(['DomainName'=>$wire['zone'],'RR'=>substr($wire['hostname'],0,-strlen('.'.$wire['zone'])),
+                    'Type'=>$action['after']['type'],'Value'=>$action['after']['content'],'TTL'=>1,'Line'=>'default'],$request['parameters']);
+            }
+            $id=$rid(510+count($writes)); $writes[]=$action['after']['type'];
+            $rows[]=['id'=>$id,'marker'=>$cf ? $action['after']['marker'] : '']+$action['after']; return $id;
         };
         $provider->method('publishMemberA')->willReturnCallback($create);
         $provider->method('publishMemberIpv6')->willReturnCallback($create);

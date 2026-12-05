@@ -292,10 +292,13 @@ class MachineFailoverDnsSetsTest extends TestCase
             self::assertSame(in_array($method,['GET','POST'],true) ? $base : "$base/$known",$path);
             if ($method === 'GET') return Http::response($this->cloudflareInventory(array_values($records)));
             if ($method === 'DELETE') unset($records[$known]);
-            else {
-                self::assertContains($method,['POST','PATCH']); self::assertSame('AAAA',$request['type']);
+            elseif ($method === 'POST') {
+                self::assertSame('AAAA',$request['type']);
                 self::assertMatchesRegularExpression('/^keli-set-[a-f0-9]{48}$/D',$request['comment']);
                 $records[$known] = ['id'=>$known]+$request->data();
+            } else {
+                self::assertSame('PATCH',$method); self::assertEqualsCanonicalizing(['content','ttl'],array_keys($request->data()));
+                $records[$known] = array_replace($records[$known],$request->data());
             }
             $written[] = $method;
             return Http::response(['success'=>true,'result'=>['id'=>$known]]);
@@ -420,14 +423,17 @@ class MachineFailoverDnsSetsTest extends TestCase
         $this->code('config_changed', fn () => $this->inspect($view)); Http::assertSentCount(1); Bus::assertNothingDispatched();
     }
 
-    public static function sharedInspectionModes(): array { return [[false,false],[true,false],[true,true]]; }
+    public static function sharedInspectionModes(): array { return [[false,false],[true,false],[true,true],[true,true,'cloudflare']]; }
 
     #[DataProvider('sharedInspectionModes')]
-    public function test_shared_machine_inspection_includes_scoped_publications_without_creating_slots(bool $checkIpv6,bool $paired): void
+    public function test_shared_machine_inspection_includes_scoped_publications_without_creating_slots(bool $checkIpv6,bool $paired,string $providerName='aliyun'): void
     {
         foreach (['2026_12_03_230000_scope_failover_members_to_independent_policies', '2026_12_01_000000_create_machine_failover_managed_records',
             '2026_12_04_120000_create_failover_member_a_publications'] as $name) (require base_path("database/migrations/$name.php"))->up();
-        $input = $this->input('aliyun');
+        $cf = $providerName === 'cloudflare';
+        $rid = fn (int $n) => $cf ? sprintf('%032x',$n) : (string)$n;
+        $input = $this->input($providerName);
+        $input['ttl'] = 600;
         $input['members'] = [['member_id' => $this->service['members'][0]['id'], 'types' => ['A'], 'lines' => ['default']]];
         $view = $this->dns->save($input, $this->admin->id);
         $set = $view['sets'][0]; $slot = Slot::query()->sole();
@@ -443,16 +449,21 @@ class MachineFailoverDnsSetsTest extends TestCase
                 'active_policy_id' => $p->id, 'status' => 'active', 'task_id' => "task-$id", 'ip' => $ip, 'release_id' => 1,
                 'version' => '1', 'binary_sha256' => str_repeat('c', 64), 'installation_id' => $id]);
             $reports[$id] = ['installation_id' => $id, 'at' => time(), 'ips' => [['ip' => $ip, 'observed' => false]]];
-            $rows[] = ['id' => (string)(500 + $index), 'hostname' => $set['hostname'], 'type' => 'A', 'line' => 'default',
+            $rows[] = ['id' => $rid(500 + $index), 'hostname' => $set['hostname'], 'type' => 'A', 'line' => 'default',
                 'ttl' => 600, 'content' => $ip, 'marker' => $index ? '' : 'original', 'proxied' => false, 'locked' => false];
         }
-        $pin = ['id'=>'500','member_id'=>$a->id,'set_id'=>$set['id'],'set_revision'=>$set['revision'],'credential_id'=>$this->ali->id,
+        $pin = ['id'=>$rid(500),'member_id'=>$a->id,'set_id'=>$set['id'],'set_revision'=>$set['revision'],'credential_id'=>$set['credential_id'],
             'credential_revision'=>1,'ttl'=>600,'hostname'=>$set['hostname'],'slot_marker'=>$slot->marker,'remark_hash'=>hash('sha256','original')];
+        if ($cf) {
+            $pin += ['provider'=>'cloudflare','zone'=>$input['zone']];
+            $hash = \App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence::hash(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::scope($pin));
+            $rows[1]['marker'] = 'keli-set-'.substr(hash('sha256',$hash.':'.$b->id),0,48);
+        }
         \App\Models\MachineFailoverManagedRecord::create(['id'=>(string)\Illuminate\Support\Str::uuid(),'service_id'=>$a->service_id,
             'active_service_id'=>$a->service_id,'service_revision'=>$view['service_revision'],'admin_id'=>$this->admin->id,'enrolled_at'=>time(),
             'proof_hash'=>str_repeat('c',64),'context_hash'=>str_repeat('d',64),'payload'=>['pin'=>$pin]]);
         $ledger = DB::table(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::TABLE);
-        $ledger->insert(['member_id'=>$b->id,'service_id'=>$b->service_id,'record_id'=>'501','task_id'=>$instances[$b->policy_id]->task_id,
+        $ledger->insert(['member_id'=>$b->id,'service_id'=>$b->service_id,'record_id'=>$rid(501),'task_id'=>$instances[$b->policy_id]->task_id,
             'published_ip'=>'9.9.9.9','desired_ip'=>'9.9.9.9','verified_at'=>time(),
             'scope_hash'=>\App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence::hash(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::scope($pin))]);
         $owned = $this->createMock(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class);
@@ -483,7 +494,7 @@ class MachineFailoverDnsSetsTest extends TestCase
                 (require base_path("database/migrations/$name.php"))->up();
             $sync = app(\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::class);
             if ($paired) {
-                DnsSet::whereKey($set['id'])->update(['ttl'=>1,'revision'=>$set['revision']+1]);
+                DnsSet::whereKey($set['id'])->update(['ttl'=>$cf ? 120 : 1,'revision'=>$set['revision']+1]);
                 foreach ([[$a,'AAAA'],[$b,'A'],[$b,'AAAA']] as [$m,$type])
                     Slot::create(['set_id'=>$set['id'],'member_id'=>$m->id,'type'=>$type,'line'=>'default','marker'=>'keli-set-'.bin2hex(random_bytes(24))]);
                 $view=$this->dns->overview($a->service_id,$view['service_revision'],$this->admin->id);
@@ -505,13 +516,13 @@ class MachineFailoverDnsSetsTest extends TestCase
             }
             $change = fn ($on,$gen,$proof=null) => $sync->configure($this->admin->id,$a->service_id,$view['service_revision'],$set['id'],$set['revision'],$gen,$on,$proof);
             $writes = [];
-            $provider->method('publishMemberIpv6')->willReturnCallback(function ($cred,$wire,$action,$publisher) use (&$rows,&$writes) {
+            $provider->method('publishMemberIpv6')->willReturnCallback(function ($cred,$wire,$action,$publisher) use (&$rows,&$writes,$cf,$rid) {
                 $publisher->consume($cred,$wire,$action);
-                $id = $action['before']['id'] ?? (string)(500+count($rows));
+                $id = $action['before']['id'] ?? $rid(500+count($rows));
                 $index = $action['kind'] === 'create' ? count($rows) : array_search($id,array_column($rows,'id'),true);
                 self::assertNotFalse($index);
                 if ($action['kind'] === 'delete') array_splice($rows,$index,1);
-                else $rows[$index] = ['id'=>$id,'marker'=>''] + $action['after'];
+                else $rows[$index] = ['id'=>$id,'marker'=>$cf ? $action['after']['marker'] : ''] + $action['after'];
                 $writes[] = [$action['kind'],$id];
                 return $id;
             });
@@ -551,7 +562,7 @@ class MachineFailoverDnsSetsTest extends TestCase
                     self::assertSame($before,$rows);
                 }
                 $memberDns = \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::class;
-                self::assertSame(['500'],array_column($memberDns::anchorRows($a->service_id,$pin,$rows),'id'));
+                self::assertSame([$rid(500)],array_column($memberDns::anchorRows($a->service_id,$pin,$rows),'id'));
                 $changed = $rows; $changed[2]['marker'] = 'other-owner';
                 $this->code('ipv6_ownership_unconfirmed',fn () => $memberDns::anchorRows($a->service_id,$pin,$changed));
                 $this->code('ipv6_ownership_unconfirmed',fn () => $memberDns::anchorRows($a->service_id,$pin,array_slice($rows,0,3)));

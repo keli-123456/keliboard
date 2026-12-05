@@ -36,7 +36,8 @@ final class MachineMemberIpv6Sync
         // After opt-out, manual AAAA may remain. They must not block this same pinned A writer.
         if (!$s) return false;
         $set = DnsSet::query()->useWritePdo()->find($pin['set_id']);
-        return $set && $set->revision === $pin['set_revision'] && $set->hostname === $pin['hostname']
+        return $set && MachineFailoverMemberDns::matchesProvider($pin,$set->provider,$set->zone)
+            && $set->revision === $pin['set_revision'] && $set->hostname === $pin['hostname']
             && $set->credential_id === $pin['credential_id'] && $set->credential_revision === $pin['credential_revision']
             && $set->ttl === $pin['ttl'] && $s->scope_hash === self::scope($set);
     }
@@ -352,6 +353,9 @@ final class MachineMemberIpv6Sync
         }
         MachineManagedDnsTtl::assertSettled($set->id);
         $inventory = $this->provider->inspectRecordSet($c,$wire);
+        $marker = $this->marker($set,$member);
+        if ($set->provider === 'cloudflare' && collect($inventory)->contains(fn ($row) =>
+            $row['marker'] === $marker && $row['id'] !== ($r->record_id ?? null))) throw new CloudException('ipv6_ownership_unconfirmed');
         $before = $r ? $this->exact($set,$r,$inventory) : null;
         if ($r && $r->state !== 'verified' && !($r->state === 'withdraw' && $ip === null)) {
             // After a lost write response only read back the known ID. Never repeat an uncertain mutation.
@@ -363,7 +367,6 @@ final class MachineMemberIpv6Sync
         if ($r && $ip === $r->address) return;
         if ($ip && collect($inventory)->contains(fn ($v) => $v['type'] === 'CNAME'
             || ($v['type'] === 'AAAA' && $v['line'] === 'default' && $v['content'] === $ip))) throw new CloudException('dns_foreign_record');
-        $marker = $this->marker($set,$member);
         $after = $ip ? ['hostname'=>$set->hostname,'type'=>'AAAA','line'=>'default','ttl'=>$set->ttl,'content'=>$ip,'marker'=>$marker,'locked'=>false,'proxied'=>false] : null;
         $action = ['kind'=>!$r ? 'create' : ($ip ? 'update' : 'delete'),'before'=>$before,'after'=>$after];
         if (!$ip) $action['before']['marker'] = $marker; // The Aliyun delete codec requires a slot; the wire sends only RecordId.

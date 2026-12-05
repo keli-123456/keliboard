@@ -85,8 +85,12 @@ class MachineDnsRecordSetProvider
             if ($kind === 'claim' || $record['line'] !== 'default') throw new CloudException('invalid_dns_set');
             return ['method' => $kind === 'delete' ? 'DELETE' : ($kind === 'create' ? 'POST' : 'PATCH'),
                 'path' => '/zones/' . $set['zone'] . '/dns_records' . ($kind === 'create' ? '' : '/' . $id),
-                'parameters' => $kind === 'delete' ? [] : ['type' => $record['type'], 'name' => $set['hostname'], 'content' => $record['content'],
-                    'ttl' => $set['ttl'], 'proxied' => false, 'comment' => $record['marker']]];
+                'parameters' => match ($kind) {
+                    'delete' => [],
+                    'update' => ['content'=>$record['content'],'ttl'=>$set['ttl']],
+                    'create' => ['type'=>$record['type'],'name'=>$set['hostname'],'content'=>$record['content'],
+                        'ttl'=>$set['ttl'],'proxied'=>false,'comment'=>$record['marker']],
+                }];
         }
         $rr = $set['hostname'] === $set['zone'] ? '@' : substr($set['hostname'], 0, -strlen('.' . $set['zone']));
         return ['method' => 'POST', 'action' => match ($kind) { 'create' => 'AddDomainRecord', 'update' => 'UpdateDomainRecord',
