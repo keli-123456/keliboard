@@ -703,7 +703,7 @@ class MachineController extends Controller
 
     private function buildPanelInstallScript(string $baseURL, ServerMachine $machine, string $agent): string
     {
-        return app(\App\Services\ServerMachine\MachineInstallScript::class)->render($baseURL, $machine, $agent);
+        return app(\App\Services\ServerMachine\MachineInstallScript::class)->renderPanelCopy($baseURL, $machine, $agent);
     }
     private function buildNativeUninstallCommand(string $baseURL): string
     {

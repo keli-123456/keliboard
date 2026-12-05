@@ -19,6 +19,8 @@ MACHINE_ID_ARG=""
 MACHINE_TOKEN_ARG=""
 MACHINE_NAME_ARG=""
 PANEL_FIRST_INSTALL=""
+PANEL_COPY_INSTALL=false
+PANEL_COPY_FRESH=false
 RELEASE_BASE_URL_ARG="${KELINODE_RELEASE_BASE_URL:-}"
 ACTION="install"
 PURGE_CONFIG="false"
@@ -85,6 +87,8 @@ parse_args() {
             --panel-first-install)
                 [[ "${2:-}" =~ ^[a-f0-9]{32}$ ]] || keli_install_exit 1 "$LINENO"
                 PANEL_FIRST_INSTALL="$2"; shift 2 ;;
+            --panel-copy-install)
+                PANEL_COPY_INSTALL=true; shift ;;
             --release-base-url)
                 RELEASE_BASE_URL_ARG="${2:-}"; shift 2 ;;
             --skip-geo-rules)
@@ -609,9 +613,44 @@ panel_first_identity_matches() {
        ! "$MACHINE_TOKEN_ARG$MACHINE_NAME_ARG" =~ [[:cntrl:]] ]]
 }
 
-# Never merge an implicit terminal grant into an existing installation or profile list.
-write_panel_first_config() (
-    panel_first_identity_matches || keli_install_exit 1 "$LINENO"
+# The archive installs its binary and creates CONFIG_DIR before configuration.
+# Decide freshness before unpacking, then recheck the directory before publishing.
+safe_install_dir() {
+    [[ ! -L "$1" ]] || return 1
+    [[ -e "$1" ]] || return 0
+    [[ -d "$1" && -O "$1" && -r "$1" && -x "$1" ]] || return 1
+    local mode
+    mode=$(stat -c %a -- "$1") && [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 022) == 0 ))
+}
+
+empty_install_dir() (
+    safe_install_dir "$1" || return 1
+    shopt -s dotglob nullglob
+    local entries=("$1"/*)
+    [[ ${#entries[@]} == 0 ]]
+)
+
+prepare_panel_copy() {
+    [[ "$PANEL_COPY_INSTALL" == true ]] || return 0
+    [[ -z "$PANEL_FIRST_INSTALL" && ! -L "$CONFIG_FILE" ]] &&
+        safe_install_dir "$CONFIG_DIR" && safe_install_dir "$INSTALL_DIR" || keli_install_exit 1 "$LINENO"
+    if empty_install_dir "$CONFIG_DIR" && empty_install_dir "$INSTALL_DIR" &&
+        [[ "$MACHINE_URL_ARG" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ && "$MACHINE_ID_ARG" =~ ^[1-9][0-9]*$ &&
+           ! "$MACHINE_TOKEN_ARG$MACHINE_NAME_ARG" =~ [[:cntrl:]] ]]; then
+        PANEL_COPY_FRESH=true
+        VERSION_ARG=v0.1.391
+        printf 'Fresh installation: enabling terminal capability for %s, machine %s; panel access is controlled separately.\n' "$MACHINE_URL_ARG" "$MACHINE_ID_ARG"
+    elif [[ -z "$VERSION_ARG" && -f "$CONFIG_FILE" && -x "$INSTALL_DIR/$BINARY_NAME" ]] &&
+        grep -Eq '^[[:space:]]+managed_terminal:[[:space:]]*$' "$CONFIG_FILE"; then
+        # A copied reinstall must not fall back to a default release that predates scoped terminals.
+        local installed
+        installed=$(normalize_version_label "$(installed_native_node_version)")
+        [[ "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || keli_install_exit 1 "$LINENO"
+        VERSION_ARG="v$installed"
+    fi
+}
+
+write_scoped_first_config() (
     local staged
     staged=$(mktemp "$CONFIG_DIR/.first-config.XXXXXXXX")
     trap 'rm -f -- "$staged"' EXIT
@@ -626,7 +665,14 @@ write_machine_config() {
     local existing_profiles merged_profiles new_config backup profile_count machine_url machine_name
 
     if [[ -n "$PANEL_FIRST_INSTALL" ]]; then
-        write_panel_first_config
+        panel_first_identity_matches || keli_install_exit 1 "$LINENO"
+        write_scoped_first_config
+        return
+    fi
+    if [[ "$PANEL_COPY_FRESH" == true ]]; then
+        mkdir -p -m 0700 -- "$CONFIG_DIR"
+        empty_install_dir "$CONFIG_DIR" || keli_install_exit 1 "$LINENO"
+        write_scoped_first_config
         return
     fi
 
@@ -660,6 +706,10 @@ write_machine_config() {
              }
          }' "$existing_profiles" > "$merged_profiles"
 
+    if [[ "$PANEL_COPY_INSTALL" == true && -s "$existing_profiles" ]] && cmp -s "$existing_profiles" "$merged_profiles"; then
+        rm -f "$existing_profiles" "$merged_profiles" "$new_config"
+        return
+    fi
     write_machine_config_from_profiles "$merged_profiles" > "$new_config"
     if [[ -f "$CONFIG_FILE" ]] && cmp -s "$new_config" "$CONFIG_FILE"; then
         rm -f "$existing_profiles" "$merged_profiles" "$new_config"
@@ -1025,6 +1075,7 @@ main() {
     keli_install_stage lock
     WORK_DIR="$(mktemp -d)"
     acquire_lock
+    prepare_panel_copy
     if [[ -n "$PANEL_FIRST_INSTALL" ]]; then
         keli_install_stage identity
         panel_first_identity_matches && [[ ! -e "$INSTALL_DIR/$BINARY_NAME" && ! -L "$INSTALL_DIR/$BINARY_NAME" ]] ||

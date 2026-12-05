@@ -128,6 +128,94 @@ SH;
         self::assertSame($multi, file_get_contents($config));
     }
 
+    public function test_only_https_native_panel_copy_requests_a_local_fresh_install_grant(): void
+    {
+        $machine = (new ServerMachine())->forceFill(['id' => 21, 'name' => 'example', 'token' => 'fixture']);
+        $service = new MachineInstallScript();
+        $origin = 'https://panel.example.test:8443';
+        $copy = $service->renderPanelCopy($origin . '/', $machine, 'kelinode-rs');
+        self::assertStringContainsString('args+=(--panel-copy-install)', $copy);
+        self::assertStringContainsString($origin . '/api/v2/server/machine/kelinode-rs/install.sh', $copy);
+        self::assertStringNotContainsString('--panel-first-install', $copy);
+        foreach ([$service->render($origin, $machine, 'kelinode-rs'),
+                  $service->render($origin, $machine, 'kelinode-rs', $this->identity),
+                  $service->renderPanelCopy($origin, $machine, 'kelinode'),
+                  $service->renderPanelCopy('http://panel.example.test', $machine, 'kelinode-rs')] as $other) {
+            self::assertStringNotContainsString('--panel-copy-install', $other);
+        }
+    }
+
+    private function runCopyInstaller(string $pre = ':', string $post = ':', string $origin = 'https://panel.example.test'): Process
+    {
+        $script = str_replace("\r\n", "\n", file_get_contents(resource_path('server-machine/kelinode-rs-install.sh')));
+        $entry = "\nmain \"\$@\"\n";
+        self::assertStringEndsWith($entry, $script);
+        file_put_contents($this->directory . '/functions.sh', substr($script, 0, -strlen($entry)));
+        $shell = "source ./functions.sh\nCONFIG_DIR=./node; CONFIG_FILE=./node/config.yml; INSTALL_DIR=./bin\n"
+            . $pre . "\n" . 'parse_args "$@"; validate_args; prepare_panel_copy' . "\n"
+            . 'printf "fresh=%s version=%s\n" "$PANEL_COPY_FRESH" "$VERSION_ARG"' . "\n"
+            . $post . "\nwrite_machine_config";
+        return tap(new Process([$this->bash, '-c', $shell, 'test', '--panel-copy-install', '--machine-url', $origin,
+            '--machine-id', '21', '--machine-name', 'fixture', '--machine-token', 'fixture'], $this->directory), fn ($p) => $p->run());
+    }
+
+    public function test_copy_fresh_scopes_terminal_and_retry_preserves_config_without_claiming_an_identity(): void
+    {
+        $first = $this->runCopyInstaller(':', 'mkdir -p "$CONFIG_DIR" "$INSTALL_DIR"; printf "#!/bin/sh\n" > "$INSTALL_DIR/kelinode"; chmod +x "$INSTALL_DIR/kelinode"; echo v0.1.391 > "$INSTALL_DIR/.kelinode-rs_version"');
+        self::assertTrue($first->isSuccessful(), $first->getErrorOutput());
+        self::assertStringContainsString('fresh=true version=v0.1.391', $first->getOutput());
+        $path = $this->directory . '/node/config.yml';
+        $original = file_get_contents($path);
+        $yaml = Yaml::parse($original);
+        self::assertCount(1, $yaml['machine']['profiles']);
+        self::assertSame(['enabled' => true, 'managed_terminal' => [
+            'panel_origin' => 'https://panel.example.test', 'machine_id' => 21]], $yaml['realtime']);
+        self::assertFileDoesNotExist($this->directory . '/node/report-instance-id');
+        $again = $this->runCopyInstaller();
+        self::assertTrue($again->isSuccessful(), $again->getErrorOutput());
+        self::assertStringContainsString('fresh=false version=v0.1.391', $again->getOutput());
+        self::assertSame($original, file_get_contents($path));
+        // A different panel has its own machine credential, even if its local machine ID is also 21.
+        file_put_contents($path, str_replace('"fixture"', '"other-fixture"', $original));
+        $second = $this->runCopyInstaller(':', ':', 'https://second.example.test');
+        self::assertTrue($second->isSuccessful(), $second->getErrorOutput());
+        $multi = Yaml::parseFile($path);
+        self::assertCount(2, $multi['machine']['profiles']);
+        self::assertArrayNotHasKey('realtime', $multi);
+    }
+
+    #[DataProvider('copyInstallResidue')]
+    public function test_copy_does_not_grant_on_previous_installation_or_overwrite_late_configuration(string $pre, string $post, bool $blocked): void
+    {
+        $result = $this->runCopyInstaller($pre, $post);
+        self::assertSame(!$blocked, $result->isSuccessful(), $result->getErrorOutput());
+        $raw = file_get_contents($this->directory . '/node/config.yml');
+        self::assertStringNotContainsString('managed_terminal', $raw);
+        if ($blocked) self::assertSame("old-config\n", $raw);
+    }
+
+    public function test_existing_single_profile_keeps_explicit_local_denial_on_reinstall(): void
+    {
+        $first = $this->runCopyInstaller('mkdir bin; touch bin/kelinode');
+        self::assertTrue($first->isSuccessful(), $first->getErrorOutput());
+        $path = $this->directory . '/node/config.yml';
+        file_put_contents($path, "\nrealtime:\n  enabled: true\n  terminal_enabled: false\n", FILE_APPEND);
+        $before = file_get_contents($path);
+        $again = $this->runCopyInstaller();
+        self::assertTrue($again->isSuccessful(), $again->getErrorOutput());
+        self::assertSame($before, file_get_contents($path));
+    }
+
+    public static function copyInstallResidue(): array
+    {
+        return [
+            'existing report identity' => ['mkdir node; echo existing > node/report-instance-id', ':', false],
+            'previous binary without config' => ['mkdir bin; touch bin/kelinode', ':', false],
+            'hidden config residue' => ['mkdir node; touch node/.backup', ':', false],
+            'configuration appeared after preflight' => [':', 'mkdir node; echo old-config > node/config.yml', true],
+        ];
+    }
+
     private function runBootstrap(int $callbackExit = 0, string $prefix = ''): Process
     {
         // Only the generated bootstrap runs: installer and curl are inert local fixtures.
