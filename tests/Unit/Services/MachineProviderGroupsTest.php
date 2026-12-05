@@ -632,6 +632,71 @@ class MachineProviderGroupsTest extends TestCase
         self::assertCount($onlyAnchor ? 3 : 5,$inspection['rows']); self::assertCount(1,$inspection['ipv6_rows']);
         self::assertSame(['A'=>'match','AAAA'=>'match'],collect([...$inspection['rows'],...$inspection['ipv6_rows']])
             ->where('member_id',$child->id)->pluck('state','type')->all());
+        if ($onlyAnchor) {
+            // Legacy paired layout: both A receipts are at 600, the saved set and owned AAAA are already at 1.
+            (require base_path('database/migrations/2026_12_05_010000_track_managed_dns_ttl.php'))->up();
+            $pin['ttl']=600;
+            $allowed=$publisher::scope($pin);
+            config(['machine_failover.member_a_sets'=>[$sid=>$allowed]]);
+            foreach (['A','AAAA'] as $type)
+                \App\Models\MachineFailoverDnsSlot::create(['set_id'=>$set->id,'member_id'=>$child->id,'line'=>'default',
+                    'type'=>$type,'marker'=>'keli-set-'.bin2hex(random_bytes(24))]);
+            $ledger->update(['inherited'=>false,'publication_ttl'=>null,
+                'scope_hash'=>\App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence::hash($allowed)]);
+            $binding->update(['payload'=>['pin'=>$pin]+$binding->payload]);
+            $context=$registry->fingerprint($registry->latestSnapshot($sid));
+            $binding->update(['context_hash'=>$context]); $auto->update(['context_hash'=>$context]);
+            $rows[0]['ttl']=$rows[4]['ttl']=600;
+            $v6Ledger=DB::table($ipv6::RECORDS);
+            $v6Ledger->insert(['set_id'=>$set->id,'member_id'=>$pin['member_id'],'record_id'=>'512','state'=>'verified','address'=>'2606:4700::1114']);
+            $rows[]=['id'=>'512','type'=>'AAAA','content'=>'2606:4700::1114','ttl'=>1]+$base;
+            $expected=$rows; $expected[0]['ttl']=$expected[4]['ttl']=1;
+            $updates=[];
+            $client=$this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
+            $client->method('inspectRecordSet')->willReturnCallback(function () use (&$rows) { return array_reverse($rows); });
+            $client->expects(self::never())->method('publishMemberIpv6');
+            $minimum=null;
+            $client->method('aliyunDomainMinTtl')->willReturnCallback(function () use (&$minimum) { return $minimum; });
+            $client->method('publishMemberA')->willReturnCallback(function ($c,$wire,$action,$writer) use (&$updates,&$rows) {
+                $writer->consume($c,$wire,$action);
+                $request=app(\App\Services\ServerMachine\Dns\MachineDnsRecordSetProvider::class)->mutation($wire,$action);
+                self::assertSame('UpdateDomainRecord',$request['action']);
+                $p=$request['parameters']; self::assertArrayNotHasKey('Remark',$p);
+                $id=$p['RecordId']; $index=array_search($id,array_column($rows,'id'),true);
+                self::assertSame([$rows[$index]['content'],'default',1],[$p['Value'],$p['Line'],$p['TTL']]);
+                $rows[$index]['ttl']=$p['TTL']; $updates[]=$id; return $id;
+            });
+            app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$client);
+            $scan(); self::assertSame([],$updates);
+            self::assertSame('dns_ttl_unverified',DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid)->first()->blocker);
+            $minimum=60; $scan(); self::assertSame([],$updates);
+            self::assertSame('dns_ttl_below_minimum',DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid)->first()->blocker);
+            $minimum=1; $rows[0]['marker']='manual takeover'; $scan();
+            self::assertSame([],$updates);
+            self::assertSame('dns_ownership_changed',DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid)->first()->blocker);
+            $rows[0]['marker']=$expected[0]['marker']; $scan();
+            self::assertSame(['500'],$updates);
+            self::assertNull($ledger->value('publication_ttl'));
+            $scan(); $scan(); $check();
+            $credential=\App\Models\MachineDnsCredential::query()->findOrFail($set->credential_id);
+            foreach ([$pin['member_id']=>'2606:4700::1114',$child->id=>$v6] as $id=>$address)
+                (new \ReflectionMethod($ipv6,'reconcile'))->invoke(app($ipv6),$set,$credential,$id,$address);
+            self::assertSame(['500','510'],$updates,(string)$auto->value('blocker'));
+            self::assertSame($expected,$rows);
+            self::assertSame(1,$binding->fresh()->payload['publication_ttl']);
+            self::assertSame($pin,$binding->fresh()->payload['pin']);
+            self::assertSame(1,(int)$ledger->value('publication_ttl'));
+            self::assertSame($context,$registry->fingerprint($registry->latestSnapshot($sid)));
+            $wire=app(\App\Services\ServerMachine\Cloud\MachineFailoverDnsRegistry::class)
+                ->snapshot($set->id,$scope['service']['revision'],$pin['set_revision'],native:true);
+            self::assertSame(1,$wire['set']['ttl']);
+            $update=['kind'=>'update','member_id'=>$pin['member_id'],'before'=>$rows[0],
+                'after'=>array_replace($rows[0],['content'=>'8.8.4.4','marker'=>$pin['slot_marker']])];
+            $managed=app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class);
+            $managed->assertUpdate($binding->fresh(),$wire['set'],$update);
+            $update['after']['ttl']=600;
+            $this->code('managed_dns_identity_changed',fn () => $managed->assertUpdate($binding->fresh(),$wire['set'],$update));
+        }
     }
 
     private function exerciseNoDnsRotation($service,$member,$seed,$sibling,array $report,callable $scan,?callable $afterPublish=null): void

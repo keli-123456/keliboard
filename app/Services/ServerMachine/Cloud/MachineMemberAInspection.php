@@ -20,7 +20,8 @@ final class MachineMemberAInspection
     public static function scope(MachineFailoverDnsSet $set): ?array
     {
         if ($set->provider !== 'aliyun' || !Schema::hasTable(MachineFailoverMemberDns::TABLE)) return null;
-        $pin = app(MachineFailoverManagedDns::class)->find($set->service_id)?->payload['pin'] ?? [];
+        $binding = app(MachineFailoverManagedDns::class)->find($set->service_id);
+        $pin = $binding?->payload['pin'] ?? [];
         if (($pin['set_id'] ?? null) !== $set->id) return null;
         $rows = DB::table(MachineFailoverMemberDns::TABLE)->where('service_id', $set->service_id)->orderBy('member_id')->limit(11)->get();
         if ($rows->isEmpty() && !MachineMemberIpv6Sync::independentOfA($pin) && !MachineMemberIpv6Sync::ownsSavedScope($set)) return null;
@@ -33,19 +34,35 @@ final class MachineMemberAInspection
             if ($row->scope_hash !== $hash || (int)$row->member_id === $pin['member_id']) throw new CloudException('member_dns_scope_changed');
             $peers[(int)$row->member_id] = ['id' => $row->record_id, 'task' => $row->task_id, 'ip' => $row->published_ip,
                 'verified' => $row->verified_at > 0 && $row->published_ip !== null && $row->published_ip === $row->desired_ip]
-                + (!empty($row->inherited) ? ['inherited'=>true,'ttl'=>(int)$row->publication_ttl] : []);
+                + (!empty($row->inherited) ? ['inherited'=>true] : [])
+                + (isset($row->publication_ttl) ? ['ttl'=>(int)$row->publication_ttl] : []);
         }
         $explicit = [];
         if ($pin['set_revision'] !== $set->revision || $pin['ttl'] !== $set->ttl) {
-            // Read old A ownership against its recorded TTL. The newly saved TTL applies only to new AAAA.
+            // Validate against the enrollment layout; the mutable publication TTL is not a new identity.
             if ($set->revision <= $pin['set_revision']) throw new CloudException('member_dns_scope_changed');
             $fields = ['id','member_id','type','line','marker'];
             $slots = MachineFailoverDnsSlot::where('set_id',$set->id)->orderBy('id')->limit(21)->get($fields)
                 ->map(fn ($slot) => $slot->only($fields))->all();
-            $explicit = self::pairedSlots($pin, array_keys(self::configuredPeers($peers,$slots)), $slots);
+            $explicit = self::savedSlots($set,$pin,$peers,$slots);
             if (!$explicit) throw new CloudException('member_dns_scope_changed');
         }
-        return ['pin' => $pin, 'peers' => $peers] + ($explicit ? ['explicit'=>$explicit] : []);
+        return ['pin' => $pin, 'peers' => $peers,'anchor_ttl'=>$binding->payload['publication_ttl'] ?? $pin['ttl']] + ($explicit ? ['explicit'=>$explicit] : []);
+    }
+
+    public static function savedSlots(MachineFailoverDnsSet $set,array $pin,array $peers,array $slots): array
+    {
+        $ids = array_keys(self::configuredPeers($peers,$slots));
+        $paired = self::pairedSlots($pin,$ids,$slots);
+        if ($paired || !MachineMemberIpv6Sync::hasTtlEdit($set) || count($slots) !== count($ids)+1) return $paired;
+        $layout = [];
+        foreach ($slots as $slot) {
+            $id = $slot['member_id'];
+            if ($slot['type'] !== 'A' || $slot['line'] !== 'default' || isset($layout[$id])
+                || ($id === $pin['member_id'] ? $slot['marker'] !== $pin['slot_marker'] : !in_array($id,$ids,true))) return [];
+            $layout[$id] = ['A'=>$slot['id']];
+        }
+        return $layout;
     }
 
     // Implicit publications extend inventory, not the administrator's saved execution layout.
@@ -73,7 +90,7 @@ final class MachineMemberAInspection
         $pin = $scope['pin']; $anchor = $pin['member_id'];
         if ($slot['member_id'] !== $anchor || $slot['type'] !== 'A' || $slot['line'] !== 'default' || $slot['marker'] !== $pin['slot_marker'])
             throw new CloudException('member_dns_scope_changed');
-        $owners = [$anchor => ['id' => $pin['id']]] + $scope['peers'];
+        $owners = [$anchor => ['id' => $pin['id'],'ttl'=>$scope['anchor_ttl'] ?? $pin['ttl']]] + $scope['peers'];
         $ids = array_count_values(array_filter(array_column($owners, 'id'), 'is_string'));
         $alias = in_array('CNAME', array_column($records, 'type'), true);
         $ips = array_count_values(array_column(array_filter($records, fn ($r) => $r['type'] === 'A' && $r['line'] === 'default'), 'content'));

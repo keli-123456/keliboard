@@ -47,7 +47,7 @@ final class MachineFailoverManagedDns
         if ($binding) $rows = MachineFailoverMemberDns::anchorRows($scope['service_id'], $binding->payload['pin'], $rows);
         $record = $this->singleRecord($rows);
         $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member];
-        if ($record['ttl'] !== $set['ttl'] || $record['content'] !== $source['addresses']['A']
+        if ($record['ttl'] !== ($binding?->payload['publication_ttl'] ?? $set['ttl']) || $record['content'] !== $source['addresses']['A']
             || (str_starts_with($record['marker'], 'keli-') && $record['marker'] !== $set['slots'][0]['marker']))
             throw new CloudException('managed_dns_identity_changed');
         $pin = ['id' => $record['id'], 'set_id' => $set['id'], 'set_revision' => $set['revision'],
@@ -363,11 +363,12 @@ final class MachineFailoverManagedDns
 
     public function applyIdentity(Binding $binding, array $set, array $rows): array
     {
+        MachineManagedDnsTtl::assertSettled($set['id']);
         $pin = $binding->payload['pin'];
         $record = $this->singleRecord(MachineFailoverMemberDns::anchorRows($binding->service_id, $pin, $rows));
         if ($set['provider'] !== 'aliyun' || $set['id'] !== $pin['set_id'] || $set['revision'] !== $pin['set_revision']
             || $set['credential_id'] !== $pin['credential_id'] || $set['credential_revision'] !== $pin['credential_revision']
-            || $record['hostname'] !== $pin['hostname'] || $record['ttl'] !== $pin['ttl'] || $record['id'] !== $pin['id']
+            || $record['hostname'] !== $pin['hostname'] || $record['ttl'] !== ($binding->payload['publication_ttl'] ?? $pin['ttl']) || $record['id'] !== $pin['id']
             || !hash_equals($pin['remark_hash'], hash('sha256', $record['marker'])))
             throw new CloudException('managed_dns_identity_changed');
         // The journal uses the registered slot identity; the provider remark is never changed.
@@ -376,6 +377,7 @@ final class MachineFailoverManagedDns
 
     public function assertUpdate(Binding $binding, array $set, array $action, ?string $knownId = null): void
     {
+        MachineManagedDnsTtl::assertSettled($set['id']);
         $pin = $binding->payload['pin'];
         $address = $action['after']['content'] ?? null;
         if (is_string($address) && Schema::hasTable(MachineFailoverMemberDns::TABLE)
@@ -387,7 +389,8 @@ final class MachineFailoverManagedDns
             || $set['revision'] !== $pin['set_revision'] || $set['credential_id'] !== $pin['credential_id']
             || $set['credential_revision'] !== $pin['credential_revision']
             || ($action['before']['id'] ?? null) !== $pin['id'] || ($action['member_id'] ?? null) !== $pin['member_id']
-            || ($action['after']['hostname'] ?? null) !== $pin['hostname'] || ($action['after']['ttl'] ?? null) !== $pin['ttl']
+            || ($action['after']['hostname'] ?? null) !== $pin['hostname'] || ($action['after']['ttl'] ?? null) !== ($binding->payload['publication_ttl'] ?? $pin['ttl'])
+            || $set['ttl'] !== ($binding->payload['publication_ttl'] ?? $pin['ttl'])
             || ($action['after']['marker'] ?? null) !== $pin['slot_marker']
             || ($action['after']['type'] ?? null) !== 'A' || ($action['after']['line'] ?? null) !== 'default')
             throw new CloudException('managed_dns_identity_changed');

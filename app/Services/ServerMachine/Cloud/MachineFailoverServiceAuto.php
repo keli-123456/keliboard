@@ -129,6 +129,12 @@ final class MachineFailoverServiceAuto
                 && hash_equals((string) $row->context_hash, $this->registry->fingerprint($snapshot));
             $observer = app(MachineFailoverObserver::class);
             $qualified = [];
+            if ($scopeVerified) {
+                try { app(MachineFailoverMemberDns::class)->syncTtls($snapshot,$row); }
+                catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
+                    $reason = preg_match('/^[a-z0-9_]{1,64}$/D',$error->getMessage()) ? $error->getMessage() : 'member_dns_unconfirmed';
+                } catch (\Illuminate\Contracts\Cache\LockTimeoutException) { $reason = 'dns_writer_busy'; }
+            }
             if (Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at')) {
                 if ($scopeVerified) {
                     try { app(MachineFailoverPendingSource::class)->enrollUntouched($row); }

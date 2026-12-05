@@ -28,6 +28,93 @@ final class MachineFailoverMemberDns
         return array_intersect_key($pin, array_flip(['set_id','set_revision','credential_id','credential_revision','hostname','ttl','id','member_id']));
     }
 
+    public function syncTtls(array $snapshot, object $scan): void
+    {
+        $service = (int)$scan->service_id;
+        $saved = $snapshot['member_dns_scope']['saved_set'] ?? null;
+        if (!$saved || !isset(config('machine_failover.member_a_sets')[$service])
+            || !Schema::hasTable(MachineManagedDnsTtl::PENDING)) return;
+        $managed = app(MachineFailoverManagedDns::class);
+        $binding = $managed->find($service);
+        $pin = $binding?->payload['pin'] ?? [];
+        if (!$binding || $binding->id !== $scan->binding_id || !MachineIntentJson::same(self::scope($pin),config('machine_failover.member_a_sets')[$service]))
+            throw new CloudException('member_dns_scope_changed');
+        $peers = fn () => DB::table(self::TABLE)->useWritePdo()->where('service_id',$service);
+        if (($binding->payload['publication_ttl'] ?? $pin['ttl']) === $saved['ttl']
+            && !$peers()->whereNotNull('record_id')->whereRaw('COALESCE(publication_ttl, ?) <> ?',[$pin['ttl'],$saved['ttl']])->exists()) return;
+
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $registry->locked(fn () => Cache::lock('machine-dns:hostname:'.hash('sha256',$pin['hostname']),120)->block(2,
+            fn () => Cache::lock('machine-dns:credential:'.$pin['credential_id'],120)->block(2,
+            function () use ($service,$managed,$binding,$pin,$saved,$peers,$scan,$registry) {
+                MachineFailoverOperatorPermit::requireEnabled();
+                $current = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id',$service)->first();
+                $active = $managed->find($service);
+                if (!$current || !$current->enabled || $current->generation !== $scan->generation || $active?->id !== $binding->id
+                    || $current->binding_id !== $active->id) throw new CloudException('member_dns_scope_changed');
+                $snapshot = $registry->snapshot($service,(int)$current->service_revision);
+                if (!hash_equals($current->context_hash,$registry->fingerprint($snapshot))
+                    || !MachineIntentJson::same($snapshot['member_dns_scope']['saved_set'] ?? [],$saved))
+                    throw new CloudException('config_changed');
+                $registry->actor((int)$current->admin_id);
+                $managed->assertCurrent($active,$snapshot,(int)$current->admin_id,$pin['member_id']);
+                app(MachineFailoverHandover::class)->assertSettledForManaged($service);
+                foreach (['run','execution','dns_run'] as $name)
+                    if (DB::table('v2_machine_failover_'.$name)->where('service_id',$service)->where('status','running')->exists())
+                        throw new CloudException('run_active');
+                if (MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()) throw new CloudException('dns_writer_busy');
+                $c = MachineDnsCredential::query()->useWritePdo()->findOrFail($pin['credential_id']);
+                if ($saved['id'] !== $pin['set_id'] || $saved['hostname'] !== $pin['hostname'] || $saved['provider'] !== 'aliyun'
+                    || $c->provider !== $saved['provider'] || $c->id !== $saved['credential_id'] || $c->revision !== $pin['credential_revision']
+                    || $c->revision !== $saved['credential_revision']) throw new CloudException('member_dns_scope_changed');
+                $write = function ($action) use ($c,$saved) {
+                    $this->dispatch = [$c->id,$c->revision,$saved,$action];
+                    try { return $this->provider->publishMemberA($c,$saved,$action,$this); }
+                    finally { $this->dispatch = null; }
+                };
+                $old = $active->payload['publication_ttl'] ?? $pin['ttl'];
+                if ($old !== $saved['ttl']) {
+                    $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$pin['member_id']];
+                    if (!Instance::query()->useWritePdo()->whereKey($source['instance']['id'])->where('status','active')->exists())
+                        throw new CloudException('member_dns_acceptance_unverified');
+                    if ($peers()->where(fn ($q) => $q->where('record_id',$pin['id'])->orWhere('desired_ip',$source['addresses']['A'])
+                        ->orWhere('published_ip',$source['addresses']['A']))->exists()) throw new CloudException('dns_ownership_changed');
+                    MachineManagedDnsTtl::reconcile($this->provider,$c,$saved,$active->id,$pin['id'],'A',$source['addresses']['A'],
+                        $pin['remark_hash'],$old,$pin['slot_marker'],$write,function () use ($active,$saved) {
+                            $active->fill(['payload'=>array_replace($active->payload,['publication_ttl'=>$saved['ttl']])])->saveOrFail();
+                        });
+                    return; // Bound provider work per lock lease; the next check advances the next member.
+                }
+                $hash = MachineFailoverHandoverEvidence::hash(self::scope($pin));
+                foreach ($peers()->orderBy('member_id')->get() as $peer) {
+                    $old = (int)($peer->publication_ttl ?? $pin['ttl']);
+                    if (!$peer->record_id || $old === $saved['ttl']) continue;
+                    $child = Member::query()->where('service_id',$service)->where('enabled',true)->whereNotNull('auto_joined_at')->find($peer->member_id);
+                    if (!$child) continue;
+                    $owner = $snapshot['member_dns_scope']['owners'][$child->id] ?? null;
+                    $instances = Instance::query()->useWritePdo()->where('active_policy_id',$child->policy_id)->where('status','active')->limit(2)->get();
+                    if ($instances->count() !== 1) throw new CloudException('member_dns_acceptance_unverified');
+                    $instance = $instances->first();
+                    if ($peer->scope_hash !== $hash || $peer->record_id === $pin['id'] || !$peer->verified_at
+                        || $peer->task_id !== $instance->task_id || $peer->desired_ip !== $instance->ip || $peer->published_ip !== $instance->ip
+                        || ($owner !== null ? $owner !== $peer->record_id : !$peer->inherited)
+                        || !MachineMemberDnsExecutionScope::allowsChild($snapshot,$child)) throw new CloudException('dns_ownership_changed');
+                    $policy = Policy::query()->findOrFail($child->policy_id);
+                    if ($policy->machine_id !== $child->machine_id || $policy->revision !== $child->policy_revision
+                        || $instance->policy_revision !== $policy->revision
+                        || (app(MachineNativeDnsAdmission::class)->sourcePin($policy,$instance)['addresses']['A'] ?? null) !== $instance->ip)
+                        throw new CloudException('member_dns_acceptance_unverified');
+                    MachineManagedDnsTtl::reconcile($this->provider,$c,$saved,$hash.':'.$child->id.':'.$peer->task_id,$peer->record_id,
+                        'A',$instance->ip,hash('sha256',''),$old,$pin['slot_marker'],$write,function () use ($peers,$peer,$saved) {
+                            if ($peers()->where('member_id',$peer->member_id)->where('scope_hash',$peer->scope_hash)
+                                ->where('record_id',$peer->record_id)->where('task_id',$peer->task_id)->where('publication_ttl',$peer->publication_ttl)
+                                ->update(['publication_ttl'=>$saved['ttl'],'verified_at'=>time()]) !== 1) throw new CloudException('dns_ownership_changed');
+                        });
+                    return;
+                }
+            })));
+    }
+
     public function sync(Member $child, object $scan): void
     {
         $allowed = config('machine_failover.member_a_sets')[$child->service_id] ?? null;
@@ -98,7 +185,8 @@ final class MachineFailoverMemberDns
                     || \App\Services\ServerMachine\MachineEntryProbe::publicIp($ip) !== $ip) throw new CloudException('member_dns_acceptance_unverified');
                 $credential = MachineDnsCredential::query()->findOrFail($set['credential_id']);
                 $this->publish($child->service_id,$child->id,$task->id,$ip,$hash,$credential,$set,$pin,$anchor['addresses']['A'],
-                    $layout['owners'][$child->id] ?? null,$inherited,$layout['saved_set']['ttl'] ?? $set['ttl']);
+                    $layout['owners'][$child->id] ?? null,$inherited,$layout['saved_set']['ttl'] ?? $set['ttl'],
+                    $managed->find($child->service_id)?->payload['publication_ttl'] ?? $pin['ttl']);
             })));
     }
 
@@ -144,9 +232,11 @@ final class MachineFailoverMemberDns
     }
 
     private function publish(int $service, int $member, string $task, string $ip, string $hash, MachineDnsCredential $credential,
-        array $set, array $pin, string $anchorIp, ?string $requiredRecordId = null, bool $inherited = false, ?int $savedTtl = null): void
+        array $set, array $pin, string $anchorIp, ?string $requiredRecordId = null, bool $inherited = false, ?int $savedTtl = null,
+        ?int $anchorTtl = null): void
     {
         if (DB::transactionLevel() !== 0) throw new CloudException('member_dns_unconfirmed');
+        MachineManagedDnsTtl::assertSettled($set['id']);
         $all = $this->provider->inspectRecordSet($credential,$set);
         $peers = DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get();
         $self = null;
@@ -166,7 +256,7 @@ final class MachineFailoverMemberDns
         if ($anchorIp === $ip) throw new CloudException('dns_shared_address');
         $anchor = array_values(array_filter($rows,fn ($r) => $r['id'] === $pin['id']));
         if (count($anchor) !== 1 || $anchor[0]['content'] !== $anchorIp || $anchor[0]['type'] !== 'A' || $anchor[0]['line'] !== 'default'
-            || $anchor[0]['hostname'] !== $set['hostname'] || $anchor[0]['ttl'] !== $set['ttl'] || $anchor[0]['locked'] || $anchor[0]['proxied']
+            || $anchor[0]['hostname'] !== $set['hostname'] || $anchor[0]['ttl'] !== ($anchorTtl ?? $pin['ttl']) || $anchor[0]['locked'] || $anchor[0]['proxied']
             || !hash_equals($pin['remark_hash'],hash('sha256',$anchor[0]['marker']))) throw new CloudException('managed_dns_identity_changed');
         $rows = array_values(array_filter($rows,fn ($r) => $r['id'] !== $pin['id']));
         if ($inherited) {
@@ -200,7 +290,7 @@ final class MachineFailoverMemberDns
         } elseif ($rows) throw new CloudException('dns_foreign_record');
 
         // Commit intent before the only outbound mutation. Even a process death must not replay it.
-        // The anchor and existing peers keep their enrolled TTL. Only a new inherited ID uses the saved TTL.
+        // Address changes preserve the last verified TTL; TTL-only reconciliation is separate.
         $set['ttl'] = (int)($self->publication_ttl ?? ($inherited ? ($savedTtl ?? $set['ttl']) : $set['ttl']));
         $claimed = $self
             ? (clone $table)->where('record_id',$self->record_id)->where('desired_ip',$self->desired_ip)

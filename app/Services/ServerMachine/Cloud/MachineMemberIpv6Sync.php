@@ -47,6 +47,13 @@ final class MachineMemberIpv6Sync
             && self::settings($set->id)->value('scope_hash') === self::scope($set);
     }
 
+    public static function hasTtlEdit(DnsSet $set): bool
+    {
+        if (!Schema::hasTable(self::SETTINGS)) return false;
+        $settings = self::settings($set->id)->first();
+        return isset($settings->marker_scope) && $settings->scope_hash === self::scope($set);
+    }
+
     /** A different saved revision may only hide individually verified sibling records from the A planner. */
     public function withoutOwnedIpv6(array $pin, array $rows): array
     {
@@ -66,7 +73,7 @@ final class MachineMemberIpv6Sync
             $peer = $scope['peers'][$member] ?? [];
             $derived = !isset($scope['explicit'][$member]) && !empty($peer['inherited']) && $peer['id'] && $peer['ip'];
             if ($record->state !== 'verified' || !$id || ($ids[$id] ?? 0) !== 1 || isset($owned[$id])
-                || (!isset($scope['explicit'][$member]['AAAA']) && !$derived) || !$this->exact($set,$record,$rows))
+                || (!isset($scope['explicit'][$member]['A']) && !$derived) || !$this->exact($set,$record,$rows))
                 throw new CloudException('ipv6_ownership_unconfirmed');
             $owned[$id] = true;
         }
@@ -116,8 +123,33 @@ final class MachineMemberIpv6Sync
 
     public static function assertEditable(DnsSet $set): void
     {
+        MachineManagedDnsTtl::assertSettled($set->id);
         if (Schema::hasTable(self::SETTINGS) && (self::settings($set->id)->where('enabled',true)->exists() || self::records($set->id)->exists()))
             throw new CloudException('disable_ipv6_sync_first');
+    }
+
+    // Called inside the settings transaction after checking that every slot and identity field is unchanged.
+    public static function prepareTtlEdit(DnsSet $set,int $admin): void
+    {
+        MachineManagedDnsTtl::assertSettled($set->id);
+        if (\App\Models\MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()
+            || self::records($set->id)->where('state','!=','verified')->exists()) throw new CloudException('dns_writer_busy');
+        $s = self::settings($set->id)->first();
+        $old = self::scope($set);
+        if ($s && $s->scope_hash !== $old || !$s && self::records($set->id)->exists()) throw new CloudException('config_changed');
+        if (!$s) {
+            $binding = app(MachineFailoverManagedDns::class)->find($set->service_id);
+            $pin = $binding?->payload['pin'] ?? [];
+            if (($pin['set_id'] ?? null) !== $set->id || $pin['set_revision'] !== $set->revision || $pin['ttl'] !== $set->ttl) return;
+            self::settings($set->id)->insert(['set_id'=>$set->id,'enabled'=>false,'generation'=>0,'admin_id'=>$admin,'scope_hash'=>$old]);
+        }
+        self::settings($set->id)->whereNull('marker_scope')->update(['marker_scope'=>$old]);
+        self::records($set->id)->whereNull('publication_ttl')->update(['publication_ttl'=>$set->ttl]);
+    }
+
+    public static function finishTtlEdit(DnsSet $set): void
+    {
+        self::settings($set->id)->update(['scope_hash'=>self::scope($set),'next_check'=>0,'generation'=>DB::raw('generation + 1')]);
     }
 
     private function locked(DnsSet $set, callable $work): mixed
@@ -143,6 +175,7 @@ final class MachineMemberIpv6Sync
         $this->services->actor($admin);
         $set = DnsSet::query()->where('service_id',$service)->findOrFail($id);
         return $this->locked($set,function ($set) use ($admin,$service,$revision,$setRevision,$generation,$enable,$confirmation) {
+            MachineManagedDnsTtl::assertSettled($set->id);
             $this->services->actor($admin);
             app(MachineFailoverDnsRegistry::class)->service($service,$revision);
             $view = self::view($set);
@@ -256,7 +289,8 @@ final class MachineMemberIpv6Sync
 
     private function marker(DnsSet $set,int $member): string
     {
-        return 'keli-set-'.substr(hash('sha256',self::scope($set).':AAAA:'.$member),0,48);
+        $scope = self::settings($set->id)->first()->marker_scope ?? self::scope($set);
+        return 'keli-set-'.substr(hash('sha256',$scope.':AAAA:'.$member),0,48);
     }
 
     private function exact(DnsSet $set,object $r,array $rows): ?array
@@ -264,7 +298,7 @@ final class MachineMemberIpv6Sync
         $row = null;
         foreach ($rows as $record) if ($record['id'] === $r->record_id) { $row = $record; break; }
         if (!$row) return null;
-        if ($row['type'] !== 'AAAA' || $row['hostname'] !== $set->hostname || $row['ttl'] !== $set->ttl || $row['line'] !== 'default'
+        if ($row['type'] !== 'AAAA' || $row['hostname'] !== $set->hostname || $row['ttl'] !== (int)($r->publication_ttl ?? $set->ttl) || $row['line'] !== 'default'
             || $row['locked'] || $row['proxied'] || $row['marker'] !== ($set->provider === 'aliyun' ? '' : $this->marker($set,(int)$r->member_id))
             || $row['content'] !== $r->address) throw new CloudException('ipv6_ownership_unconfirmed');
         return $row;
@@ -277,6 +311,22 @@ final class MachineMemberIpv6Sync
         if (!$r && !$ip) return;
         if ($r && !$r->record_id) throw new CloudException('ipv6_ownership_unconfirmed');
         $wire = $set->toArray();
+        if ($ip !== null && $r && $r->state === 'verified' && isset($r->publication_ttl) && (int)$r->publication_ttl !== $set->ttl) {
+            $marker = $this->marker($set,$member);
+            MachineManagedDnsTtl::reconcile($this->provider,$c,$wire,self::scope($set).':'.$member,$r->record_id,'AAAA',$r->address,
+                hash('sha256',$set->provider === 'aliyun' ? '' : $marker),(int)$r->publication_ttl,$marker,
+                function ($action) use ($c,$wire) {
+                    $this->dispatch = [$c->id,$c->revision,$wire,$action];
+                    try { return $this->provider->publishMemberIpv6($c,$wire,$action,$this); }
+                    finally { $this->dispatch = null; }
+                },function () use ($table,$r,$set) {
+                    if ((clone $table)->where('record_id',$r->record_id)->where('address',$r->address)->where('state','verified')
+                        ->where('publication_ttl',$r->publication_ttl)->update(['publication_ttl'=>$set->ttl]) !== 1)
+                        throw new CloudException('ipv6_ownership_unconfirmed');
+                });
+            return;
+        }
+        MachineManagedDnsTtl::assertSettled($set->id);
         $inventory = $this->provider->inspectRecordSet($c,$wire);
         $before = $r ? $this->exact($set,$r,$inventory) : null;
         if ($r && $r->state !== 'verified' && !($r->state === 'withdraw' && $ip === null)) {

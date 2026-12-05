@@ -105,7 +105,6 @@ class MachineFailoverDnsRegistry
                         throw new CloudException('invalid_dns_set');
                     $set = isset($input['id']) ? DnsSet::query()->findOrFail($input['id']) : new DnsSet();
                     if ($set->exists && ($set->service_id !== $service->id || $set->revision !== $input['expected_revision'])) throw new CloudException('config_changed');
-                    if ($set->exists) MachineMemberIpv6Sync::assertEditable($set);
                     if (!$set->exists && DnsSet::query()->where('service_id', $service->id)->count() >= 5) throw new CloudException('dns_set_limit');
                     $values = ['credential_id' => $credential->id, 'credential_revision' => $credential->revision, 'provider' => $credential->provider,
                         'zone' => $zone, 'zone_name' => $zoneName, 'hostname' => $hostname, 'ttl' => $input['ttl']];
@@ -126,8 +125,20 @@ class MachineFailoverDnsRegistry
                         }
                         foreach ($row['lines'] as $line) foreach ($row['types'] as $type) $slots[] = ['member_id' => $row['member_id'], 'line' => $line, 'type' => $type];
                     }
+                    $ttlEdit = false;
+                    if ($set->exists) {
+                        $fields = ['member_id','line','type'];
+                        $shape = static fn ($rows) => collect($rows)->map(fn ($r) => implode(':',[$r['member_id'],$r['line'],$r['type']]))->sort()->values()->all();
+                        $original = $set->only(array_keys($values));
+                        $ttlEdit = $set->ttl !== $ttl && array_replace($original,['ttl'=>$ttl]) === $values
+                            && $shape($slots) === $shape(Slot::where('set_id',$set->id)->get($fields)->toArray())
+                            && Schema::hasTable(MachineManagedDnsTtl::PENDING);
+                        if ($ttlEdit) MachineMemberIpv6Sync::prepareTtlEdit($set,$admin);
+                        else MachineMemberIpv6Sync::assertEditable($set);
+                    }
                     $set->fill($values + ['service_id' => $service->id, 'scope' => hash('sha256', $hostname), 'updated_by' => $admin,
                         'revision' => $set->exists ? $set->revision + 1 : 1])->save();
+                    if ($ttlEdit) MachineMemberIpv6Sync::finishTtlEdit($set);
                     $keep = [];
                     foreach ($slots as $slot) {
                         $row = Slot::query()->firstOrCreate(['set_id' => $set->id] + $slot, ['marker' => 'keli-set-' . bin2hex(random_bytes(24))]); $keep[] = $row->id;
@@ -173,7 +184,8 @@ class MachineFailoverDnsRegistry
             if ($enrolled['revision'] !== $revision || !MachineIntentJson::same($saved,array_diff_key($snapshot['set'],['service_id'=>true]) + ['slots'=>$snapshot['slots']]))
                 throw new CloudException('dns_context_changed');
             $snapshot['set']['revision'] = $revision;
-            $snapshot['set']['ttl'] = $enrolled['ttl'];
+            $binding = app(MachineFailoverManagedDns::class)->find($service->id);
+            $snapshot['set']['ttl'] = $binding?->payload['publication_ttl'] ?? $enrolled['ttl'];
             $snapshot['slots'] = $enrolled['slots'];
             $snapshot['members'] = array_values(array_filter($snapshot['members'],fn ($m) => $m['id'] === $snapshot['slots'][0]['member_id']));
         } elseif ($set->revision !== $revision) throw new CloudException('config_changed');

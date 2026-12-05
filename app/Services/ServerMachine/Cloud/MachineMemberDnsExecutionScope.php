@@ -15,15 +15,16 @@ final class MachineMemberDnsExecutionScope
     public static function project(array $snapshot, MachineFailoverDnsSet $set): array
     {
         $wire = $snapshot['dns_sets'][0];
-        if ($set->provider !== 'aliyun' || count($wire['slots']) < 2 || count($snapshot['members']) !== 1
+        if ($set->provider !== 'aliyun' || !$wire['slots'] || count($snapshot['members']) !== 1
             || $snapshot['service']['max_parallel'] !== 1 || !Schema::hasColumn('v2_machine_failover_member','auto_joined_at')) return $snapshot;
+        if (count($wire['slots']) === 1 && !MachineMemberIpv6Sync::hasTtlEdit($set)) return $snapshot;
         $scope = MachineMemberAInspection::scope($set);
         if (empty($scope['explicit']) || !MachineMemberIpv6Sync::ownsSavedScope($set)) return $snapshot;
         $pin = $scope['pin'];
         $anchor = $snapshot['members'][0];
         $peers = MachineMemberAInspection::configuredPeers($scope['peers'],$wire['slots']);
         if (!is_string($pin['id']) || $pin['id'] === '' || $anchor['id'] !== $pin['member_id']
-            || MachineMemberAInspection::pairedSlots($pin,array_keys($peers),$wire['slots']) !== $scope['explicit'])
+            || MachineMemberAInspection::savedSlots($set,$pin,$scope['peers'],$wire['slots']) !== $scope['explicit'])
             throw new CloudException('member_dns_scope_changed');
         $owners = [$anchor['id'] => $pin['id']];
         $members = MachineFailoverMember::query()->useWritePdo()->where('service_id',$set->service_id)

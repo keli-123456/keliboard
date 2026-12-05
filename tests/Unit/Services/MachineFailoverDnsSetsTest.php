@@ -196,6 +196,56 @@ class MachineFailoverDnsSetsTest extends TestCase
         ];
     }
 
+    public function test_ttl_only_edit_keeps_enabled_ipv6_ids_and_recovers_a_lost_reply_without_a_second_write(): void
+    {
+        foreach (['2026_12_04_180000_add_failover_member_ipv6','2026_11_18_000000_create_machine_failover_handover_grants',
+            '2026_12_05_010000_track_managed_dns_ttl'] as $name) (require base_path("database/migrations/$name.php"))->up();
+        $input=$this->input('aliyun');
+        foreach ($input['members'] as &$m) $m['types']=['A'];
+        unset($m);
+        $view=$this->dns->save($input,$this->admin->id);
+        $set=DnsSet::query()->findOrFail($view['sets'][0]['id']);
+        $sync=\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::class;
+        $member=$input['members'][0]['member_id']; $ip='2606:4700::1112';
+        DB::table($sync::SETTINGS)->insert(['set_id'=>$set->id,'enabled'=>true,'generation'=>3,'scope_hash'=>$sync::scope($set),'admin_id'=>$this->admin->id]);
+        $ledger=DB::table($sync::RECORDS);
+        $ledger->insert(['set_id'=>$set->id,'member_id'=>$member,'record_id'=>'111','state'=>'verified','address'=>$ip]);
+        $base=['hostname'=>$set->hostname,'line'=>'default','type'=>'AAAA','locked'=>false,'proxied'=>false,'ttl'=>600,'marker'=>''];
+        $manual=['id'=>'222','content'=>'2606:4700::1113','marker'=>'manual']+$base;
+        $rows=[['id'=>'111','content'=>$ip]+$base,$manual];
+        $client=$this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
+        $client->method('aliyunDomainMinTtl')->willReturn(1);
+        $client->method('inspectRecordSet')->willReturnCallback(function () use (&$rows) { return $rows; });
+        $client->expects(self::once())->method('publishMemberIpv6')->willReturnCallback(function ($c,$wire,$action,$writer) use (&$rows,$ip) {
+            $writer->consume($c,$wire,$action);
+            $request=app(MachineDnsRecordSetProvider::class)->mutation($wire,$action);
+            self::assertSame('UpdateDomainRecord',$request['action']);
+            self::assertSame(['RecordId'=>'111','RR'=>'shared','Type'=>'AAAA','Value'=>$ip,'TTL'=>1,'Line'=>'default'],$request['parameters']);
+            $rows[0]['ttl']=1;
+            throw new CloudException('dns_outcome_unknown');
+        });
+        app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$client);
+        $input['id']=$set->id; $input['service_revision']=$view['service_revision']; $input['expected_revision']=$set->revision; $input['ttl']=1;
+        $different=$input; $different['members'][0]['lines']=['telecom'];
+        $this->code('disable_ipv6_sync_first',fn () => $this->dns->save($different,$this->admin->id));
+        $this->dns->save($input,$this->admin->id);
+        $set->refresh();
+        self::assertSame(1,$set->ttl);
+        self::assertTrue($sync::view($set)['enabled']);
+        self::assertSame(600,(int)$ledger->value('publication_ttl'));
+        $apply=fn () => (new \ReflectionMethod($sync,'reconcile'))->invoke(app($sync),$set,$this->ali,$member,$ip);
+        $rows[0]['marker']='foreign'; $this->code('dns_ownership_changed',$apply);
+        $rows[0]['marker']=''; $rows[0]['ttl']=1; $this->code('dns_ownership_changed',$apply);
+        $rows[0]['ttl']=600; $this->code('dns_outcome_unknown',$apply);
+        self::assertSame(600,(int)$ledger->value('publication_ttl'));
+        $rows[1]['ttl']=60; $this->code('dns_ttl_readback_unconfirmed',$apply);
+        self::assertSame(600,(int)$ledger->value('publication_ttl'));
+        $rows[1]=$manual; $apply(); $apply();
+        self::assertSame(1,(int)$ledger->value('publication_ttl'));
+        self::assertSame($manual,$rows[1]);
+        self::assertFalse(DB::table(\App\Services\ServerMachine\Cloud\MachineManagedDnsTtl::PENDING)->exists());
+    }
+
     #[DataProvider('ipv6Deliveries')]
     public function test_ipv6_check_only_reads_the_set_for_a_dedicated_delivery(?string $connection, ?string $queue, bool $accepted): void
     {
