@@ -59,9 +59,14 @@ final class MachineReleaseDistributionService
             return $this->customBaseUrl() . '/' . trim($component, '/') . '/install.sh';
         }
         if ($source === self::SOURCE_PANEL) {
-            return $this->panelApiBaseUrl($panelBaseUrl) . '/server/machine/' . trim($component, '/') . '/install.sh';
+            return $this->panelInstallScriptUrl($panelBaseUrl, $component);
         }
         return 'https://raw.githubusercontent.com/keli-123456/kelinode-rs/main/script/install.sh';
+    }
+
+    public function panelInstallScriptUrl(string $panelBaseUrl, string $component = 'kelinode-rs'): string
+    {
+        return $this->panelApiBaseUrl($panelBaseUrl) . '/server/machine/' . trim($component, '/') . '/install.sh';
     }
 
     private function panelApiBaseUrl(string $panelBaseUrl): string

@@ -18,6 +18,7 @@ MACHINE_URL_ARG=""
 MACHINE_ID_ARG=""
 MACHINE_TOKEN_ARG=""
 MACHINE_NAME_ARG=""
+PANEL_FIRST_INSTALL=""
 RELEASE_BASE_URL_ARG="${KELINODE_RELEASE_BASE_URL:-}"
 ACTION="install"
 PURGE_CONFIG="false"
@@ -81,6 +82,9 @@ parse_args() {
                 MACHINE_TOKEN_ARG="${2:-}"; shift 2 ;;
             --machine-name)
                 MACHINE_NAME_ARG="${2:-}"; shift 2 ;;
+            --panel-first-install)
+                [[ "${2:-}" =~ ^[a-f0-9]{32}$ ]] || keli_install_exit 1 "$LINENO"
+                PANEL_FIRST_INSTALL="$2"; shift 2 ;;
             --release-base-url)
                 RELEASE_BASE_URL_ARG="${2:-}"; shift 2 ;;
             --skip-geo-rules)
@@ -594,8 +598,37 @@ write_machine_config_from_profiles() {
     }
 }
 
+panel_first_identity_matches() {
+    local marker="$CONFIG_DIR/report-instance-id"
+    [[ -d "$CONFIG_DIR" && ! -L "$CONFIG_DIR" && -O "$CONFIG_DIR" &&
+       -f "$marker" && ! -L "$marker" && -O "$marker" &&
+       "$(cat "$marker")" == "$PANEL_FIRST_INSTALL" &&
+       ! -e "$CONFIG_FILE" && ! -L "$CONFIG_FILE" &&
+       "$MACHINE_URL_ARG" =~ ^https://[a-zA-Z0-9.-]+$ &&
+       "$MACHINE_ID_ARG" =~ ^[1-9][0-9]*$ && -n "$MACHINE_TOKEN_ARG" &&
+       ! "$MACHINE_TOKEN_ARG$MACHINE_NAME_ARG" =~ [[:cntrl:]] ]]
+}
+
+# Never merge an implicit terminal grant into an existing installation or profile list.
+write_panel_first_config() (
+    panel_first_identity_matches || keli_install_exit 1 "$LINENO"
+    local staged
+    staged=$(mktemp "$CONFIG_DIR/.first-config.XXXXXXXX")
+    trap 'rm -f -- "$staged"' EXIT
+    write_machine_config_from_profiles <(printf '%s\t%s\t%s\t%s\t15\n' \
+        "$(machine_profile_name)" "$MACHINE_URL_ARG" "$MACHINE_TOKEN_ARG" "$MACHINE_ID_ARG") > "$staged"
+    printf '\nrealtime:\n  enabled: true\n  managed_terminal:\n    panel_origin: %s\n    machine_id: %s\n' \
+        "$(yaml_quote "$MACHINE_URL_ARG")" "$MACHINE_ID_ARG" >> "$staged"
+    ln -T -- "$staged" "$CONFIG_FILE"
+)
+
 write_machine_config() {
     local existing_profiles merged_profiles new_config backup profile_count machine_url machine_name
+
+    if [[ -n "$PANEL_FIRST_INSTALL" ]]; then
+        write_panel_first_config
+        return
+    fi
 
     mkdir -p "$CONFIG_DIR"
     existing_profiles="$(mktemp)"
@@ -992,6 +1025,11 @@ main() {
     keli_install_stage lock
     WORK_DIR="$(mktemp -d)"
     acquire_lock
+    if [[ -n "$PANEL_FIRST_INSTALL" ]]; then
+        keli_install_stage identity
+        panel_first_identity_matches && [[ ! -e "$INSTALL_DIR/$BINARY_NAME" && ! -L "$INSTALL_DIR/$BINARY_NAME" ]] ||
+            keli_install_exit 1 "$LINENO"
+    fi
     keli_install_stage base_dependencies
     install_base_packages
     keli_install_optional_ping

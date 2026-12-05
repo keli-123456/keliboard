@@ -41,7 +41,7 @@ class MachineProvisionBootstrapTest extends TestCase
     {
         app()->instance(MachineInstallScript::class, new class($exit, $large, $script) extends MachineInstallScript {
             public function __construct(private int $exit, private bool $large, private ?string $script) {}
-            public function render(string $url, ServerMachine $machine, string $agent): string
+            public function render(string $url, ServerMachine $machine, string $agent, ?string $firstInstallation = null): string
             {
                 if ($this->script !== null) return $this->script;
                 return "#!/usr/bin/env bash\n" . ($this->large ? str_repeat("# Preserved synthetic installer comment\n", 800) : '')
@@ -60,6 +60,72 @@ class MachineProvisionBootstrapTest extends TestCase
             file_put_contents($this->directory . '/private/' . basename($file['path']), $content);
         }
         return $files;
+    }
+
+    public function test_only_managed_cloud_init_passes_a_first_install_identity(): void
+    {
+        $machine = (new ServerMachine())->forceFill(['id' => 37, 'name' => 'new machine', 'token' => 'fixture']);
+        $origin = 'https://panel.example.test';
+        foreach ([false, true] as $managed) {
+            $data = (new ProvisionBootstrap())->build($machine, $origin, '10000000-0000-4000-8000-000000000001',
+                $this->identity, str_repeat('c', 64), managedFirstInstall: $managed);
+            $file = Yaml::parse($data)['write_files'][0];
+            $body = ($file['encoding'] ?? '') === 'gz+b64' ? gzdecode(base64_decode($file['content'], true)) : $file['content'];
+            if ($managed) {
+                self::assertStringContainsString('args+=(--version v0.1.390 --panel-first-install "' . $this->identity . '")', $body);
+                self::assertStringContainsString($origin . '/api/v2/server/machine/kelinode-rs/install.sh', $body);
+            } else {
+                self::assertStringNotContainsString('--panel-first-install', $body);
+                self::assertStringNotContainsString('--version v0.1.390', $body);
+            }
+        }
+        self::assertStringNotContainsString('--panel-first-install', (new MachineInstallScript())->render($origin, $machine, 'kelinode-rs'));
+    }
+
+    public function test_managed_config_is_single_profile_create_only_and_manual_merge_does_not_inherit_grant(): void
+    {
+        $script = str_replace("\r\n", "\n", file_get_contents(resource_path('server-machine/kelinode-rs-install.sh')));
+        $entry = "\nmain \"\$@\"\n";
+        self::assertStringEndsWith($entry, $script);
+        file_put_contents($this->directory . '/functions.sh', substr($script, 0, -strlen($entry)));
+        mkdir($this->directory . '/node');
+        $config = $this->directory . '/node/config.yml';
+        $invoke = function (bool $managed, int $id = 37) {
+            $shell = <<<'SH'
+source ./functions.sh
+CONFIG_DIR=./node; CONFIG_FILE=./node/config.yml
+parse_args "$@"
+validate_args
+write_machine_config
+SH;
+            $args = [$this->bash, '-c', $shell, 'test', '--machine-url', 'https://panel' . $id . '.example.test',
+                '--machine-id', (string) $id, '--machine-token', 'fixture-' . $id];
+            if ($managed) array_push($args, '--panel-first-install', $this->identity);
+            $proc = new Process($args, $this->directory);
+            $proc->run();
+            return $proc;
+        };
+        self::assertFalse($invoke(true)->isSuccessful());
+        self::assertFileDoesNotExist($config);
+        file_put_contents($this->directory . '/node/report-instance-id', str_repeat('b', 32));
+        self::assertFalse($invoke(true)->isSuccessful());
+        file_put_contents($this->directory . '/node/report-instance-id', $this->identity);
+        $first = $invoke(true);
+        self::assertTrue($first->isSuccessful(), $first->getErrorOutput());
+        $original = file_get_contents($config);
+        $yaml = Yaml::parse($original);
+        self::assertSame(['enabled' => true, 'managed_terminal' => [
+            'panel_origin' => 'https://panel37.example.test', 'machine_id' => 37]], $yaml['realtime']);
+        self::assertCount(1, $yaml['machine']['profiles']);
+        self::assertSame('https://panel37.example.test', $yaml['machine']['profiles'][0]['url']);
+        self::assertFalse($invoke(true)->isSuccessful());
+        self::assertSame($original, file_get_contents($config));
+        self::assertTrue($invoke(false, 38)->isSuccessful());
+        $multi = file_get_contents($config);
+        self::assertCount(2, Yaml::parse($multi)['machine']['profiles']);
+        self::assertArrayNotHasKey('realtime', Yaml::parse($multi));
+        self::assertFalse($invoke(true, 38)->isSuccessful());
+        self::assertSame($multi, file_get_contents($config));
     }
 
     private function runBootstrap(int $callbackExit = 0, string $prefix = ''): Process

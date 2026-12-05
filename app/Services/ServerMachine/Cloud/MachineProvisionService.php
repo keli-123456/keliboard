@@ -61,7 +61,7 @@ class MachineProvisionService
         $account = MachineCloudAccount::query()->findOrFail($plan['account_id']);
         if (!$machine->is_active) throw new CloudException('invalid_plan');
         $provider = $this->provider->client($account, $plan); $id = (string) Str::uuid();
-        $data = $this->bootstrap->build($machine, $plan['panel_origin'], $id, bin2hex(random_bytes(16)), bin2hex(random_bytes(32)));
+        $data = $this->bootstrap->build($machine, $plan['panel_origin'], $id, bin2hex(random_bytes(16)), bin2hex(random_bytes(32)), managedFirstInstall: true);
         $request = $provider->buildRequest($plan, $id, 'keli-create-' . bin2hex(random_bytes(12)), $data);
         if ($account->provider !== 'linode') $data = $account->provider === 'vultr' ? base64_decode($request['user_data'], true) : $request['user_data'];
         return ['plan' => ProvisionPlan::summary($plan), 'bootstrap_bytes' => strlen($data),
@@ -171,7 +171,7 @@ class MachineProvisionService
             app(MachineProvisionLimits::class)->assertAvailable($account, null, $attempt?->id);
             $id = (string) Str::uuid(); $installation = bin2hex(random_bytes(16)); $secret = bin2hex(random_bytes(32));
             $marker = 'keli-create-' . bin2hex(random_bytes(12));
-            $data = $this->bootstrap->build($machine, $plan['panel_origin'], $id, $installation, $secret, $usdo1);
+            $data = $this->bootstrap->build($machine, $plan['panel_origin'], $id, $installation, $secret, $usdo1, managedFirstInstall: $isolated === null);
             $request = $provider->buildRequest($plan, $id, $marker, $data);
             $task = DB::transaction(function () use ($id, $key, $admin, $account, $machine, $plan, $hash, $installation, $secret, $marker, $request, $replacement, $isolated, $attempt, $usdo1, $initial, $pending) {
                 $replacementId = $replacement === null ? null : MachineReplacementTask::query()->create($replacement + [

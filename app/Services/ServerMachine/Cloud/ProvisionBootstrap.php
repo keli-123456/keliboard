@@ -66,7 +66,7 @@ class ProvisionBootstrap
     }
 
     public function build(ServerMachine $machine, string $origin, string $task, string $installation, string $secret,
-        ?MachineUsdo1LaunchScope $usdo1 = null): string
+        ?MachineUsdo1LaunchScope $usdo1 = null, bool $managedFirstInstall = false): string
     {
         $origin = $this->origin($origin);
         self::requireTemplates();
@@ -76,7 +76,8 @@ class ProvisionBootstrap
         $private = $usdo1?->privateCallback;
         if ($usdo1 && !$private) throw new CloudException('usdo1_private_callback_unconfigured');
         $directory = '/var/lib/kelinode-provision/' . $task;
-        $install = str_replace(["\r\n", "\r"], "\n", app(MachineInstallScript::class)->render($origin, $machine, 'kelinode-rs'));
+        $install = str_replace(["\r\n", "\r"], "\n", app(MachineInstallScript::class)->render($origin, $machine,
+            'kelinode-rs', $managedFirstInstall && !$usdo1 ? $installation : null));
         $diagnostics = strtr((string) file_get_contents(resource_path('server-machine/provision-diagnostics.sh')),
             ['{{DIRECTORY}}' => $directory, '{{IDENTITY}}' => $installation, '{{TASK}}' => $task]);
         $script = <<<'SH'

@@ -7,6 +7,14 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class ServerMachine extends Model
 {
+    public const ONLINE_WINDOW_SECONDS = 300;
+
+    public function reportStatus(): string
+    {
+        $seen = (int) $this->last_seen_at;
+        return $seen <= 0 ? 'never' : (time() - $seen <= self::ONLINE_WINDOW_SECONDS ? 'online' : 'offline');
+    }
+
     protected static function booted(): void
     {
         static::deleting(function (ServerMachine $machine): void {

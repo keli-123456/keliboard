@@ -27,7 +27,6 @@ class MachineController extends Controller
 {
     private const NATIVE_NODE_INSTALL_VERSION = 'latest';
     private const PANEL_RELEASE_MIN_AGENT_VERSION = '0.1.309';
-    private const MACHINE_ONLINE_WINDOW_SECONDS = 300;
 
     public function fetch(Request $request)
     {
@@ -886,12 +885,12 @@ class MachineController extends Controller
     {
         $lastSeenAt = (int) ($machine->last_seen_at ?? 0);
         $ageSeconds = $lastSeenAt > 0 ? max(0, time() - $lastSeenAt) : null;
-        $isOnline = $ageSeconds !== null && $ageSeconds <= self::MACHINE_ONLINE_WINDOW_SECONDS;
+        $status = $machine->reportStatus();
 
-        $machine->setAttribute('is_online', $isOnline);
-        $machine->setAttribute('online_status', $lastSeenAt <= 0 ? 'never' : ($isOnline ? 'online' : 'offline'));
+        $machine->setAttribute('is_online', $status === 'online');
+        $machine->setAttribute('online_status', $status);
         $machine->setAttribute('last_seen_age_seconds', $ageSeconds);
-        $machine->setAttribute('online_threshold_seconds', self::MACHINE_ONLINE_WINDOW_SECONDS);
+        $machine->setAttribute('online_threshold_seconds', ServerMachine::ONLINE_WINDOW_SECONDS);
 
         return $machine;
     }

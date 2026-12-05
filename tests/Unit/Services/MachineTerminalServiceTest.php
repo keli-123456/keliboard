@@ -19,8 +19,8 @@ use Tests\TestCase;
 
 class TerminalTestService extends MachineTerminalService
 {
-    public array $agent = ['terminal_protocol' => 1, 'terminal_enabled' => true];
-    protected function capability(int $machineId): array { return $this->agent; }
+    public ?array $agent = ['terminal_protocol' => 1, 'terminal_enabled' => true];
+    protected function capability(int $machineId): ?array { return $this->agent; }
 }
 class TerminalTestBridge extends MachineTerminalBridge
 {
@@ -101,6 +101,41 @@ final class MachineTerminalServiceTest extends TestCase
     {
         $browser=$this->browser(); $agent=$this->agent(); $this->bridge->message($agent,'{"type":"ready"}');
         return [$browser,$agent];
+    }
+
+    public function test_report_control_connection_and_local_consent_are_distinct_from_panel_permission(): void
+    {
+        $this->machine->last_seen_at = time();
+        $this->machine->terminal_enabled = false;
+        foreach ([[null, null, null], [[], false, null], [['terminal_protocol' => 0], true, null],
+            [['terminal_protocol' => 1, 'terminal_enabled' => false], true, null],
+            [['terminal_protocol' => 1, 'terminal_enabled' => false, 'terminal_consent' => false], true, false],
+            [['terminal_protocol' => 1, 'terminal_enabled' => false, 'terminal_consent' => true], true, true],
+            [['terminal_protocol' => 1, 'terminal_enabled' => true], true, true]] as [$snapshot, $wss, $local]) {
+            $this->service->agent = $snapshot;
+            $p = $this->service->profile($this->machine);
+            self::assertSame('online', $p['report_status']);
+            self::assertSame($wss, $p['wss_connected']);
+            self::assertSame($local, $p['local_terminal_enabled']);
+            self::assertFalse($p['runtime_ready']);
+        }
+        $this->machine->last_seen_at = time() - ServerMachine::ONLINE_WINDOW_SECONDS - 1;
+        self::assertSame('offline', $this->service->profile($this->machine)['report_status']);
+        $this->machine->last_seen_at = null;
+        self::assertSame('never', $this->service->profile($this->machine)['report_status']);
+    }
+
+    public function test_unbound_candidate_control_authentication_does_not_grant_an_admin_terminal(): void
+    {
+        $this->machine->update(['terminal_enabled' => false]);
+        $auth = new \App\Services\NodeRealtime\NodeRealtimeAuthenticator();
+        $ping = ['node_type' => 'v2node', 'node_id' => '0', 'machine_id' => $this->machine->id,
+            'token' => $this->machine->token, 'instance_id' => str_repeat('a', 32)];
+        $accepted = $auth->authenticate($ping);
+        self::assertSame($this->machine->id, $accepted['machine']->id);
+        self::assertNull($accepted['server']);
+        self::assertNull($auth->authenticate(array_replace($ping, ['token' => 'incorrect'])));
+        $this->rejected('session_revoked', fn () => $this->packet());
     }
 
     public function test_ticket_is_encrypted_origin_bound_and_one_use(): void

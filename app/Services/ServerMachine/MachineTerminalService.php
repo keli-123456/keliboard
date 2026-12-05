@@ -24,12 +24,14 @@ class MachineTerminalService
             || ($expiration > 0 && $token->created_at->lte(now()->subMinutes($expiration)))) throw new SshTerminalException('session_revoked', 403);
     }
 
-    protected function capability(int $machineId): array
+    protected function capability(int $machineId): ?array
     {
         $path = storage_path('app/ws-server/connections.json');
-        if (!is_file($path) || time() - filemtime($path) > 45 || filesize($path) > 2097152) return [];
-        $snapshot = json_decode((string) file_get_contents($path), true);
-        $rows = array_values(array_filter((array) ($snapshot['connections'] ?? []), fn ($row) => (int) ($row['machine_id'] ?? 0) === $machineId));
+        clearstatcache(true, $path);
+        if (!is_readable($path) || !is_file($path) || time() - filemtime($path) > 45 || filesize($path) > 2097152) return null;
+        $snapshot = json_decode((string) @file_get_contents($path), true);
+        if (!is_array($snapshot['connections'] ?? null)) return null;
+        $rows = array_values(array_filter($snapshot['connections'], fn ($row) => is_array($row) && (int) ($row['machine_id'] ?? 0) === $machineId));
         foreach ($rows as $row) if (($row['terminal_protocol'] ?? 0) === 1 && ($row['terminal_enabled'] ?? false) === true) return $row;
         return $rows[0] ?? [];
     }
@@ -40,8 +42,12 @@ class MachineTerminalService
         $state = !$agent ? 'offline' : (($agent['terminal_protocol'] ?? 0) !== 1 ? 'upgrade_required'
             : (!(bool) ($agent['terminal_enabled'] ?? false) ? 'local_disabled' : 'ready'));
         if (!$this->enabled()) $state = 'global_disabled';
-        if (app(MachineIdentityGuard::class)->conflicted((int) $machine->id)) $state = 'identity_conflict';
+        $conflict = app(MachineIdentityGuard::class)->conflicted((int) $machine->id);
+        if ($conflict) $state = 'identity_conflict';
         return ['machine_id' => $machine->id, 'enabled' => (bool) $machine->terminal_enabled,
+            'report_status' => $machine->reportStatus(), 'wss_connected' => $agent === null ? null : $agent !== [],
+            'local_terminal_enabled' => !$conflict && ($agent['terminal_protocol'] ?? 0) === 1
+                ? ($agent['terminal_consent'] ?? (($agent['terminal_enabled'] ?? false) === true ? true : null)) : null,
             'agent_state' => $state, 'runtime_ready' => $state === 'ready' && (bool) $machine->terminal_enabled && (bool) $machine->is_active,
             'session_seconds' => 1200, 'idle_seconds' => 600, 'cpu_percent' => 10, 'memory_mib' => 64];
     }

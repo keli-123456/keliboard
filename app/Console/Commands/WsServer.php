@@ -252,8 +252,10 @@ class WsServer extends Command
                 $connection->xboard_server_id = $serverInfo ? (int) $serverInfo->id : 0;
                 $connection->xboard_machine_id = isset($auth['machine']) ? (int) $auth['machine']->id : null;
                 $connection->xboard_terminal_protocol = ($payload['terminal_protocol'] ?? null) === 1 ? 1 : 0;
+                $connection->xboard_terminal_consent = is_bool($payload['terminal_consent'] ?? null) ? $payload['terminal_consent'] : null;
                 $connection->xboard_terminal_enabled = $connection->xboard_machine_id !== null
-                    && $connection->xboard_terminal_protocol === 1 && ($payload['terminal_enabled'] ?? false) === true;
+                    && $connection->xboard_terminal_protocol === 1 && ($payload['terminal_enabled'] ?? false) === true
+                    && $connection->xboard_terminal_consent !== false;
                 $connection->xboard_node_type = $auth['is_v2node'] ? 'v2node' : ($auth['normalized_node_type'] ?? null);
                 $connection->xboard_is_v2node = (bool) $auth['is_v2node'];
                 $connection->xboard_group_ids = $this->normalizeIntList((array) ($serverInfo->group_ids ?? []));
@@ -390,6 +392,7 @@ class WsServer extends Command
                 'installation_id' => $connection->xboard_installation_id ?? null,
                 'terminal_protocol' => (int) ($connection->xboard_terminal_protocol ?? 0),
                 'terminal_enabled' => (bool) ($connection->xboard_terminal_enabled ?? false),
+                'terminal_consent' => $connection->xboard_terminal_consent ?? null,
                 'node_type' => $connection->xboard_node_type ?? null,
                 'group_ids' => $this->normalizeIntList((array) ($connection->xboard_group_ids ?? [])),
                 'authenticated_at' => $this->formatTimestamp((int) ($connection->xboard_authenticated_at ?? 0)),
