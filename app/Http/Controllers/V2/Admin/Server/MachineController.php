@@ -51,7 +51,7 @@ class MachineController extends Controller
         $now = now()->timestamp;
         $freshSince = $now - \App\Services\UserOnlineService::nodeDataExpirySeconds();
         $panelReleases = $this->releaseDistribution()->source() === MachineReleaseDistributionService::SOURCE_PANEL;
-        $groupsByMachine = [];
+        $groupsByMachine = $terminalGroups = [];
         foreach ($machines as $machine) {
             $machine->setAttribute('servers_count', (int) $machine->servers_count + (int) ($replicaCounts[$machine->id] ?? 0));
             $machine->setAttribute('identity_conflict', $conflicts[$machine->id]);
@@ -61,6 +61,7 @@ class MachineController extends Controller
             $activeGroups = array_values(array_filter($groups, fn ($group) => $group['last_seen_at'] >= $freshSince));
             $displayGroups = $activeGroups ?: $groups;
             $groupsByMachine[$machine->id] = $displayGroups;
+            $terminalGroups[$machine->id] = array_filter($groups, fn ($g) => $g['installation_id'] !== null && $g['last_seen_at'] >= $now - 86400);
             $machine->setAttribute('bound_nodes', $overview['nodes'][$machine->id] ?? []);
             $machine->setAttribute('node_activity', $overview['activity'][$machine->id] ?? null);
             $machine->setAttribute('search_addresses', array_values(array_unique(array_merge([], ...array_map(
@@ -87,7 +88,15 @@ class MachineController extends Controller
             $machine->setAttribute('address_billing', $rows[0]['billing'] ?? null);
             if (isset($rows[0]['runtime'])) $machine->setAttribute('address_runtime', $rows[0]['runtime']);
             if (isset($rows[0]['change'])) $machine->setAttribute('address_change', $rows[0]['change']);
-            if ($machine->identity_conflict || $machine->reporting_instances > 1) {
+            // Keep identified siblings selectable without expanding billing queries or the live reporter count.
+            $shown = array_column($rows, 'installation_id');
+            foreach ($terminalGroups[$machine->id] as $g) {
+                if (!in_array($g['installation_id'], $shown, true)) $rows[] = [
+                    'installation_id' => $g['installation_id'], 'ips' => $g['ips'],
+                    'seen_until' => $g['last_seen_at'] + ($now - $freshSince),
+                ];
+            }
+            if ($machine->identity_conflict || $machine->reporting_instances > 1 || count($rows) > 1) {
                 if ($panelReleases && $machine->is_active && $machine->identity_conflict) {
                     $targets = app(MachineUpgradeQueue::class)->instanceTargets($addresses[$machine->id] ?? [], $now);
                     $eligible = array_column($targets, 'version', 'installation_id');

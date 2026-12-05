@@ -79,8 +79,28 @@ class MachineTerminalBridge
             $bid = $this->peers[$id]['browser'] ?? null;
             $code = $e instanceof SshTerminalException ? $e->getMessage() : 'connection_failed';
             if ($bid !== null) $this->closeSession($bid, $code);
-            else { $this->close($connection); $connection->close(); }
+            else {
+                if (($this->peers[$id]['role'] ?? '') === 'browser' && $e instanceof SshTerminalException)
+                    $connection->send(json_encode(['type' => 'error', 'code' => $code]));
+                $this->close($connection); $connection->close();
+            }
         }
+    }
+
+    private function control(array $record, ?int $expected = null): object
+    {
+        $installation = $record['installation_id'] ?? null;
+        $control = $this->resolveControl ? ($this->resolveControl)($record['machine_id'], $installation, $record['connection_ref'] ?? null) : null;
+        if (!$control || ($expected !== null && $control->id !== $expected))
+            throw new SshTerminalException($installation !== null ? 'instance_offline' : 'session_revoked');
+        // Never trust a machine-only resolver during a mixed-version restart.
+        if ($installation !== null && (!(bool) ($control->xboard_authenticated ?? false)
+            || (int) ($control->xboard_machine_id ?? 0) !== $record['machine_id']
+            || ($control->xboard_installation_id ?? null) !== $installation
+            || ($control->xboard_terminal_ref ?? null) !== $record['connection_ref']
+            || ($control->xboard_terminal_protocol ?? 0) !== 1 || ($control->xboard_terminal_enabled ?? false) !== true))
+            throw new SshTerminalException('instance_unverified', 409);
+        return $control;
     }
 
     private function admitBrowser(int $id, array $frame): void
@@ -88,8 +108,7 @@ class MachineTerminalBridge
         if (($frame['type'] ?? '') !== 'connect' || count($this->sessions) >= 4) throw new SshTerminalException('session_busy');
         [$cols, $rows] = MachineSshSession::dimensions($frame);
         $record = $this->service->consume((string) ($frame['ticket'] ?? ''), $this->peers[$id]['origin']);
-        $control = $this->resolveControl ? ($this->resolveControl)($record['machine_id']) : null;
-        if (!$control) throw new SshTerminalException('unavailable');
+        $control = $this->control($record);
         $sid = bin2hex(random_bytes(32)); $capability = bin2hex(random_bytes(32));
         $this->service->acquire($record, $sid);
         $this->sessions[$id] = ['record' => $record, 'sid' => $sid, 'capability' => $capability, 'control' => $control->id,
@@ -109,6 +128,7 @@ class MachineTerminalBridge
             if ($state['sid'] !== $frame['session_id']) continue;
             if ($state['agent'] !== null || $this->now() - $state['created'] > 30 || !hash_equals($state['capability'], $frame['capability'])
                 || !$this->service->authenticateAgent($state['record'], $frame)) throw new SshTerminalException('ticket_expired');
+            $this->control($state['record'], $state['control']);
             $state['agent'] = $id; $state['capability'] = '';
             $this->peers[$id]['browser'] = $bid;
             $this->send($id, ['type' => 'start', 'cols' => $state['cols'], 'rows' => $state['rows']]);
@@ -138,7 +158,7 @@ class MachineTerminalBridge
                     || $this->now() - $state['last_input'] > 600 || $this->now() - $state['last_browser'] > 45) throw new SshTerminalException('session_timeout');
                 if ($this->now() - $state['last_check'] >= 5) {
                     $this->service->authorize($state['record']);
-                    if (!$this->resolveControl || !($control = ($this->resolveControl)($state['record']['machine_id'])) || $control->id !== $state['control']) throw new SshTerminalException('session_revoked');
+                    $this->control($state['record'], $state['control']);
                     if ($state['agent'] !== null) $this->send($state['agent'], ['type' => 'lease']);
                     $state['last_check'] = $this->now();
                 }
@@ -148,9 +168,19 @@ class MachineTerminalBridge
         if ($this->peers === [] && $this->timer !== null) { Timer::del($this->timer); $this->timer = null; }
     }
 
+    public function controlsChanged(int $machineId): void
+    {
+        foreach ($this->sessions as $bid => $state) {
+            if ($state['record']['machine_id'] !== $machineId) continue;
+            try { $this->control($state['record'], $state['control']); }
+            catch (\Throwable $e) { $this->closeSession($bid, $e instanceof SshTerminalException ? $e->getMessage() : 'connection_failed'); }
+        }
+    }
+
     public function controlClosed(object $control): void
     {
-        foreach ($this->sessions as $bid => $state) if ($state['control'] === $control->id) $this->closeSession($bid, 'disconnected');
+        foreach ($this->sessions as $bid => $state) if ($state['control'] === $control->id)
+            $this->closeSession($bid, isset($state['record']['installation_id']) ? 'instance_offline' : 'disconnected');
     }
 
     private function closeSession(int $bid, ?string $code = null): void
@@ -171,7 +201,7 @@ class MachineTerminalBridge
     {
         $bid = $this->peers[$connection->id]['browser'] ?? null;
         unset($this->peers[$connection->id]);
-        if ($bid !== null) $this->closeSession($bid);
+        if ($bid !== null) $this->closeSession($bid, $bid !== $connection->id ? 'disconnected' : null);
     }
 
     public function shutdown(): void

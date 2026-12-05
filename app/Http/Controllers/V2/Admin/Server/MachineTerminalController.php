@@ -36,7 +36,10 @@ class MachineTerminalController extends Controller
         }
     }
 
-    public function profile(Request $r) { return $this->run($r, fn ($machine) => $this->terminal->profile($machine)); }
+    public function profile(Request $r) {
+        $params = $r->validate(['installation_id' => ['sometimes', 'required', 'string', 'regex:/^[a-f0-9]{32}$/D']]);
+        return $this->run($r, fn ($machine) => $this->terminal->profile($machine, $params['installation_id'] ?? null));
+    }
 
     public function policy(Request $r)
     {
@@ -53,7 +56,11 @@ class MachineTerminalController extends Controller
             $key = 'terminal:http:' . $user->id;
             if (RateLimiter::tooManyAttempts($key, 6)) throw new SshTerminalException('rate_limited', 429);
             RateLimiter::hit($key, 60);
-            return $this->terminal->issue($machine, $user, $token, $r->getSchemeAndHttpHost());
+            $params = $r->validate([
+                'installation_id' => ['required_with:connection_ref', 'string', 'regex:/^[a-f0-9]{32}$/D'],
+                'connection_ref' => ['required_with:installation_id', 'string', 'regex:/^[a-f0-9]{32}$/D'],
+            ]);
+            return $this->terminal->issue($machine, $user, $token, $r->getSchemeAndHttpHost(), $params['installation_id'] ?? null, $params['connection_ref'] ?? null);
         });
     }
 }

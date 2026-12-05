@@ -2297,6 +2297,15 @@ final class ServerMachineControllerTest extends TestCase
         $this->assertSame(['v0.1.385', 'v0.1.385'], array_column($item['address_sources'], 'upgrade_version'));
         $this->assertCount(3, $registry->snapshot($nodeId));
 
+        $c = str_repeat('c', 32);
+        $inventory->record($machine, $c, ['panel_seen' => '192.0.2.12'], $now - 3600);
+        $withOffline = $fetch();
+        $this->assertSame(2, $withOffline['reporting_instances']);
+        $this->assertEqualsCanonicalizing([$a,$b,$c], array_column($withOffline['address_sources'], 'installation_id'));
+        $offline = collect($withOffline['address_sources'])->firstWhere('installation_id', $c);
+        $this->assertLessThan($now, $offline['seen_until']);
+        $this->assertArrayNotHasKey('billing',$offline);
+
         $rows[$base]['last_seen_at'] = $now;
         \Illuminate\Support\Facades\Cache::put($registry->key($nodeId), $rows, 3600);
         $this->assertSame(3, $fetch()['reporting_instances'], 'A legacy source still reporting must remain visible in the count.');

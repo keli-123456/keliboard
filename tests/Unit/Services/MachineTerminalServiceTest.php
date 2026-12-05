@@ -20,7 +20,8 @@ use Tests\TestCase;
 class TerminalTestService extends MachineTerminalService
 {
     public ?array $agent = ['terminal_protocol' => 1, 'terminal_enabled' => true];
-    protected function capability(int $machineId): ?array { return $this->agent; }
+    public ?array $peers = null;
+    protected function connections(int $machineId): ?array { return $this->peers ?? ($this->agent ? [$this->agent] : $this->agent); }
 }
 class TerminalTestBridge extends MachineTerminalBridge
 {
@@ -176,6 +177,81 @@ final class MachineTerminalServiceTest extends TestCase
         $this->rejected('session_revoked',fn ()=>$this->service->consume($p['ticket'],'https://panel.example.test'));
     }
 
+    private function scopedPeer(int $id, string $installation, string $ref): TerminalTestPeer
+    {
+        $p = new TerminalTestPeer($id);
+        $p->xboard_authenticated = true; $p->xboard_machine_id = $this->machine->id;
+        $p->xboard_installation_id = $installation; $p->xboard_terminal_ref = $ref;
+        $p->xboard_terminal_protocol = 1; $p->xboard_terminal_enabled = true;
+        return $p;
+    }
+
+    public function test_scoped_ticket_invites_only_the_selected_control_and_never_reroutes(): void
+    {
+        $a = str_repeat('a',32); $b = str_repeat('b',32); $ref = str_repeat('1',32);
+        $one = $this->scopedPeer(901,$a,$ref); $two = $this->scopedPeer(902,$b,str_repeat('2',32));
+        $live = [$two,$one];
+        $this->bridge->controls(function (...$args) use (&$live) { return $this->service->resolveControl($live,...$args); });
+        $guard = app(\App\Services\ServerMachine\MachineIdentityGuard::class);
+        foreach ([$a,$b] as $i) $guard->observeInstallation((int)$this->machine->id,$i);
+        $this->service->peers = [['installation_id'=>$a,'terminal_connection_ref'=>$ref,'terminal_enabled'=>true,'terminal_protocol'=>1]];
+        self::assertSame('instance_offline',$this->service->profile($this->machine,$b)['agent_state']);
+        self::assertTrue($this->service->profile($this->machine,$a)['runtime_ready']);
+        $packet = fn () => $this->service->issue($this->machine,$this->admin,$this->token,'https://panel.example.test',$a,$ref);
+        $connect = function ($id,$ticket) {
+            $browser = new TerminalTestPeer($id); $this->bridge->connect($browser,new TerminalTestRequest('admin-terminal'));
+            $this->bridge->message($browser,json_encode(['type'=>'connect','ticket'=>$ticket,'cols'=>80,'rows'=>24]));
+            return $browser;
+        };
+        $ticket=$packet()['ticket']; self::assertStringStartsWith('i1.',$ticket);
+        $browser=$connect(10,$ticket);
+        self::assertSame('terminal_open',$one->messages[0]['type']); self::assertSame([],$two->messages);
+        $this->rejected('ticket_expired',fn ()=>$this->service->consume($ticket,'https://panel.example.test'));
+        $this->control=$one;
+        $wrong=$this->agent(21,['capability'=>str_repeat('0',64)]);
+        self::assertTrue($wrong->closed);
+        $agent=$this->agent(22); $this->bridge->message($agent,'{"type":"ready"}');
+        self::assertSame('ready',end($browser->messages)['type']);
+        $this->bridge->controlClosed($two); self::assertFalse($browser->closed);
+        self::assertFalse($agent->closed);
+        $live[]=$this->scopedPeer(903,$a,str_repeat('3',32)); end($live)->xboard_terminal_enabled=false;
+        $this->bridge->controlsChanged((int)$this->machine->id);
+        self::assertTrue($browser->closed); self::assertSame('instance_ambiguous',end($browser->messages)['code']);
+        self::assertTrue($agent->closed);
+        $stale=$packet()['ticket']; $live=[$two,$this->scopedPeer(904,$a,str_repeat('4',32))];
+        $rejected=$connect(11,$stale);
+        self::assertTrue($rejected->closed); self::assertSame('instance_changed',end($rejected->messages)['code']);
+        self::assertSame([],$live[1]->messages); self::assertSame([],$two->messages);
+        $live=[$two]; $offline=$connect(12,$packet()['ticket']);
+        self::assertSame('instance_offline',end($offline->messages)['code']); self::assertSame([],$two->messages);
+        $this->bridge->controls(fn ($id) => $two);
+        $legacy=$connect(13,$packet()['ticket']);
+        self::assertSame('instance_unverified',end($legacy->messages)['code']); self::assertSame([],$two->messages);
+    }
+
+    public function test_scoped_selection_fails_closed_for_duplicates_legacy_snapshots_and_revocation(): void
+    {
+        $a=str_repeat('a',32); $ref=str_repeat('1',32);
+        $row=['installation_id'=>$a,'terminal_connection_ref'=>$ref,'terminal_enabled'=>true,'terminal_protocol'=>1];
+        $issue=fn ()=>$this->service->issue($this->machine,$this->admin,$this->token,'https://panel.example.test',$a,$ref);
+        foreach ([[$row,$row],[$row,array_replace($row,['installation_id'=>null])]] as $rows) {
+            $this->service->peers=$rows;
+            $this->rejected('instance_ambiguous',$issue);
+        }
+        $this->service->peers=[array_diff_key($row,['terminal_connection_ref'=>true])];
+        $this->rejected('instance_unverified',$issue);
+        $this->service->peers=[array_replace($row,['terminal_connection_ref'=>str_repeat('2',32)])];
+        $this->rejected('instance_changed',$issue);
+        $this->service->peers=[array_replace($row,['terminal_enabled'=>false])];
+        $this->rejected('local_disabled',$issue);
+        $this->service->peers=[$row]; $ticket=$issue()['ticket'];
+        $this->machine->update(['terminal_enabled'=>false]);
+        $this->rejected('session_revoked',fn ()=>$this->service->consume($ticket,'https://panel.example.test'));
+        $other=$this->scopedPeer(91,$a,$ref); $other->xboard_machine_id++;
+        $unauth=$this->scopedPeer(92,$a,$ref); $unauth->xboard_authenticated=false;
+        self::assertNull($this->service->resolveControl([$other,$unauth],(int)$this->machine->id,$a,$ref));
+    }
+
     public function test_shared_machine_installations_block_agent_terminal_tickets(): void
     {
         $packet = $this->packet();
@@ -193,6 +269,27 @@ final class MachineTerminalServiceTest extends TestCase
         $this->bridge->tick();
         $this->assertTrue($browser->closed);
         $this->assertTrue($agent->closed);
+    }
+
+    public function test_instance_http_ticket_requires_the_pair_and_returns_no_machine_ticket(): void
+    {
+        $a=str_repeat('a',32); $ref=str_repeat('1',32);
+        $this->service->peers=[['installation_id'=>$a,'terminal_connection_ref'=>$ref,'terminal_enabled'=>true,'terminal_protocol'=>1]];
+        $controller=new \App\Http\Controllers\V2\Admin\Server\MachineTerminalController($this->service);
+        $request=function(array $fields) {
+            $r=\Illuminate\Http\Request::create('https://panel.example.test/terminal/ticket','POST',['id'=>$this->machine->id]+$fields);
+            $r->setUserResolver(fn ()=>$this->admin); return $r;
+        };
+        foreach ([['installation_id'=>$a],['connection_ref'=>$ref],['installation_id'=>substr($a,0,8),'connection_ref'=>$ref]] as $bad) {
+            try { $controller->ticket($request($bad)); self::fail('partial target accepted'); }
+            catch (\Illuminate\Validation\ValidationException $e) { self::assertNotEmpty($e->errors()); }
+        }
+        $response=$controller->ticket($request(['installation_id'=>$a,'connection_ref'=>$ref]));
+        self::assertSame(200,$response->getStatusCode());
+        $ticket=$response->getData(true)['data']['ticket'];
+        self::assertStringStartsWith('i1.',$ticket);
+        $record=$this->service->consume($ticket,'https://panel.example.test');
+        self::assertSame([$a,$ref],[$record['installation_id'],$record['connection_ref']]);
     }
 
     public function test_policy_requires_live_admin_token_and_explicit_confirmation(): void

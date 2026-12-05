@@ -69,13 +69,8 @@ class WsServer extends Command
         $sshBridge = app(\App\Services\ServerMachine\MachineSshBridge::class);
         $terminalBridge = app(\App\Services\ServerMachine\MachineTerminalBridge::class);
         $connections = [];
-        $terminalBridge->controls(function (int $machineId) use (&$connections) {
-            if (app(\App\Services\ServerMachine\MachineIdentityGuard::class)->conflicted($machineId)) return null;
-            foreach ($connections as $connection) {
-                if (($connection->xboard_authenticated ?? false) && (int) ($connection->xboard_machine_id ?? 0) === $machineId
-                    && ($connection->xboard_terminal_protocol ?? 0) === 1 && ($connection->xboard_terminal_enabled ?? false)) return $connection;
-            }
-            return null;
+        $terminalBridge->controls(function (int $machineId, ?string $installation, ?string $ref) use (&$connections) {
+            return app(\App\Services\ServerMachine\MachineTerminalService::class)->resolveControl($connections, $machineId, $installation, $ref);
         });
         $server->onWebSocketConnect = function ($connection, $request) use ($sshBridge, $terminalBridge) {
             if ($terminalBridge->connect($connection, $request)) return;
@@ -248,6 +243,7 @@ class WsServer extends Command
                 $serverInfo = $auth['server'] ?? null;
                 $connection->xboard_connection_key = $auth['connection_key'];
                 $connection->xboard_installation_id = $auth['installation_id'] ?? null;
+                $connection->xboard_terminal_ref = bin2hex(random_bytes(16));
                 $connection->xboard_input_node_id = (string) $auth['input_node_id'];
                 $connection->xboard_server_id = $serverInfo ? (int) $serverInfo->id : 0;
                 $connection->xboard_machine_id = isset($auth['machine']) ? (int) $auth['machine']->id : null;
@@ -260,6 +256,7 @@ class WsServer extends Command
                 $connection->xboard_is_v2node = (bool) $auth['is_v2node'];
                 $connection->xboard_group_ids = $this->normalizeIntList((array) ($serverInfo->group_ids ?? []));
                 $connections[$connection->id] = $connection;
+                $terminalBridge->controlsChanged((int) $connection->xboard_machine_id);
 
                 Log::info('Node realtime authenticated', [
                     'connection_id' => $connection->id,
@@ -391,6 +388,7 @@ class WsServer extends Command
                 'machine_id' => $connection->xboard_machine_id ?? null,
                 'installation_id' => $connection->xboard_installation_id ?? null,
                 'terminal_protocol' => (int) ($connection->xboard_terminal_protocol ?? 0),
+                'terminal_connection_ref' => $connection->xboard_terminal_ref ?? null,
                 'terminal_enabled' => (bool) ($connection->xboard_terminal_enabled ?? false),
                 'terminal_consent' => $connection->xboard_terminal_consent ?? null,
                 'node_type' => $connection->xboard_node_type ?? null,
