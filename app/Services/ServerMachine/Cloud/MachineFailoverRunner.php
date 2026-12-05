@@ -224,10 +224,15 @@ class MachineFailoverRunner
                 app(MachineFailoverServiceRegistry::class)->actor($run->admin_id);
                 if ($run->deadline_at <= time()) throw new CloudException('deadline');
                 $step = fn () => app(MachineFailoverNativeBridge::class)->advance($id, $run->admin_id, true);
-                if ($operator) MachineFailoverOperatorPermit::worker($run, $step);
+                if ($operator && isset($run->payload['manual_child'])) app(MachineManualChildReplacement::class)->advance($run);
+                elseif ($operator) MachineFailoverOperatorPermit::worker($run, $step);
                 else $step();
             } catch (LockTimeoutException) { $waiting = 'worker_busy'; }
             catch (CloudException $error) {
+                if (isset($run->payload['manual_child'])) {
+                    $reason = $error->getMessage();
+                    if (preg_match('/^[a-z0-9_]{1,64}$/D',$reason)) Member::query()->where('execution_id',$id)->whereNull('reason')->update(['reason'=>$reason]);
+                }
                 if (!in_array($error->getMessage(), ['native_lease_lost', 'native_stop_requested'], true)) $this->requestStop($id, $this->reason($error->getMessage()), $generation, $ticket);
             } catch (\Throwable) { $this->requestStop($id, 'worker_failed', $generation, $ticket); }
             $current = Runtime::query()->find($id);
@@ -419,6 +424,17 @@ class MachineFailoverRunner
                 $phase = 'cancelled';
                 foreach (Attempt::query()->where('execution_member_id', $member->id)->get() as $attempt) {
                     $task = $attempt->task_id ? Task::query()->find($attempt->task_id) : null;
+                    if (isset($run->payload['manual_child'])) {
+                        $phase = 'needs_review';
+                        if ($task && !$task->dispatched_at && $task->external_id === null) {
+                            try {
+                                app(MachineFailoverChildReplacement::class)->releaseStoppedManual($run->payload['manual_child'],$task);
+                                $attempt->fill(['status'=>'cancelled'])->save();
+                                $phase = 'cancelled';
+                            } catch (CloudException) { /* Uncertain ownership keeps the writer reserved. */ }
+                        }
+                        continue;
+                    }
                     if ($task && !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task)) { $phase = 'needs_review'; continue; }
                     if ($task && $attempt->status === 'rejected' && app(MachineFailoverNativeBridge::class)->definitelyRejected($task)) continue;
                     if ($task && $attempt->status === 'cleaned') {
@@ -438,7 +454,7 @@ class MachineFailoverRunner
                         'reason' => 'native_stop_requested', 'finished_at' => time()])->save();
                     $attempt->fill(['status' => $next])->save();
                 }
-                $member->fill(['phase' => $phase, 'reason' => $runtime->reason])->save();
+                $member->fill(['phase' => $phase, 'reason' => isset($run->payload['manual_child']) && $member->reason ? $member->reason : $runtime->reason])->save();
             }
             if ($run->status === 'running') $run->fill(['status' => 'stopped'])->save();
             $runtime->fill(['state' => 'stopped', 'lease_until' => null, 'ticket_hash' => null, 'revision' => $runtime->revision + 1])->save();

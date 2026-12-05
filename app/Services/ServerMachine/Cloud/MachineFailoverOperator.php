@@ -55,11 +55,15 @@ final class MachineFailoverOperator
             if ($scope === null) throw new CloudException($view['blocker']);
             if ($scope !== $token['scope']) throw new CloudException('operator_scope_changed');
             if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
-            $result = isset($scope['managed_record'])
-                ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'])
-                : MachineFailoverOperatorPermit::start($scope['grant_id'], $service, $token['revision'], $scope['release_id'], $admin,
-                    $scope['plan_ids'], fn () => $this->native->start($service, $token['revision'], $scope['plan_ids'], $scope['release_id'],
-                        $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null), $plannedMember);
+            if (isset($scope['child'])) {
+                $result = app(MachineManualChildReplacement::class)->start($scope, $admin, $request, $token['expires_at']);
+            } else {
+                $result = isset($scope['managed_record'])
+                    ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'])
+                    : MachineFailoverOperatorPermit::start($scope['grant_id'], $service, $token['revision'], $scope['release_id'], $admin,
+                        $scope['plan_ids'], fn () => $this->native->start($service, $token['revision'], $scope['plan_ids'], $scope['release_id'],
+                            $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null), $plannedMember);
+            }
         } catch (CloudException $error) {
             // A concurrent submission can bind this grant before the second check finishes.
             $existing = $this->receipt($service, $request, $admin);
@@ -137,7 +141,15 @@ final class MachineFailoverOperator
             $blockers = [];
             $managed = $plannedMember !== null ? app(MachineFailoverManagedDns::class)->find($service) : null;
             if ($plannedMember !== null) {
-                if (!isset($candidates[$plannedMember])) throw new CloudException('member_missing');
+                if (!isset($candidates[$plannedMember])) {
+                    $child = app(MachineManualChildReplacement::class);
+                    $scope = $child->inspect($snapshot, $plannedMember, $admin);
+                    MachineFailoverOperatorPermit::requireConsumer();
+                    $view['members'][] = ['id'=>$plannedMember,'name'=>$scope['child']['name'],'decision'=>'planned','reason'=>null];
+                    $view['valid_until'] = min($view['valid_until'], $scope['until'] ?? PHP_INT_MAX);
+                    if (isset($scope['managed_record'])) $view['dns_managed'] = true;
+                    return [$view,$scope];
+                }
                 $serviceCheck = app(MachineFailoverPlannedReplacement::class);
                 try {
                     if ($managed) app(MachineFailoverManagedDns::class)->assertCurrent($managed, $snapshot, $admin, $plannedMember, initiating: true, settingsOnly: true);

@@ -49,7 +49,16 @@ final class MachineFailoverAcceptedReports
         if (!$members->contains(fn ($m) => $m->enabled && $m->auto_joined_at !== null)) return null;
         if ($members->pluck('service_id')->unique()->count() !== 1) return null;
         $service = $members->first()->service_id;
-        if (!DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $service)->where('enabled', true)->exists()) return null;
+        $manualMember = null;
+        if (!DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $service)->where('enabled', true)->exists()) {
+            if (!Schema::hasTable('v2_machine_failover_execution')) return null;
+            $run = \App\Models\MachineFailoverExecution::query()->useWritePdo()->where('service_id',$service)
+                ->where('status','running')->where('deadline_at','>',time())->first();
+            $pin = $run?->payload['manual_child'] ?? [];
+            if (!MachineManualChildReplacement::is($pin)) return null;
+            try { app(MachineManualChildReplacement::class)->authorized($pin); } catch (CloudException) { return null; }
+            $manualMember = $pin['member'];
+        }
         try {
             $known = app(MachineInstanceOwnership::class)->siblings($machine, null, $service);
         } catch (CloudException) { return null; }
@@ -76,7 +85,7 @@ final class MachineFailoverAcceptedReports
                 && hash_equals($task->machine_authority,hash('sha256',(string)$machine->token))) $allowed->push($task->installation_id);
         }
         if ($allowed->unique()->count() !== $allowed->count() || array_diff($ids,$allowed->all())) return null;
-        return [$members,$known,$tasks,$service];
+        return [$members,$known,$tasks,$service,$manualMember];
     }
 
     /** Return only the named reporter, never a sibling's last good receipt. */
@@ -84,9 +93,10 @@ final class MachineFailoverAcceptedReports
     {
         $roster = self::roster($machine,$ids);
         if (!$roster) return [];
-        [$members,$known,$tasks,$service] = $roster;
+        [$members,$known,$tasks,$service,$manualMember] = $roster;
         foreach ($tasks as $t) {
             $pin = $t->payload['pending_source'];
+            if ($manualMember !== null && (!MachineManualChildReplacement::is($pin) || $pin['member'] !== $manualMember)) continue;
             if ($publisher === null ? (self::$reading !== null || MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true)
                 : $publisher !== $t->installation_id) continue;
             if (!in_array($t->installation_id,$ids,true) || !$t->external_id || !$t->provider_created_at || $t->deadline_at <= time()
@@ -102,7 +112,8 @@ final class MachineFailoverAcceptedReports
         $i = $publisher !== null ? $owned->firstWhere('installation_id', $publisher) : $owned->firstWhere('policy_id', self::$reading);
         if (!$i instanceof MachineOwnedInstance || !in_array($i->installation_id,$ids,true)) return [];
         $member = $members->firstWhere('policy_id', $i->policy_id);
-        if (!$member || !$member->enabled || $member->policy_revision !== $i->policy_revision) return [];
+        if (!$member || !$member->enabled || $member->policy_revision !== $i->policy_revision
+            || ($manualMember !== null && $manualMember !== $member->id)) return [];
         $task = MachineProvisionTask::query()->useWritePdo()->find($i->task_id);
         $pin = $task?->payload['pending_source'] ?? [];
         if (!$task || $task->status !== 'accepted' || ($task->evidence['ipv4_probe'] ?? null) !== 'reachable') return [];

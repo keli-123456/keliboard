@@ -97,9 +97,9 @@ class MachineProvisionService
 
     public function queuePendingSource(array $input, array $pin): array
     {
-        $identity = MachineFailoverChildReplacement::is($pin)
+        $identity = MachineManualChildReplacement::is($pin) ? 'manual-child:'.$pin['execution'] : (MachineFailoverChildReplacement::is($pin)
             ? MachineIntentJson::encode(['replace', $pin['member'], $pin['source'], $pin['generation'], $pin['context'], $pin['first_failure']])
-            : 'first:' . $pin['id'] . ':' . $pin['revision'];
+            : 'first:' . $pin['id'] . ':' . $pin['revision']);
         return $this->enqueue($input, substr(hash('sha256', $identity), 0, 32), $pin['admin'], pending: $pin);
     }
 

@@ -152,15 +152,23 @@ final class MachineFailoverHandover
                 if ($member->phase !== 'completed' || $attempts->count() !== 1) return false;
                 $attempt = $attempts->first();
                 $children = $attempt->payload['dns_set_runs'] ?? [];
-                if (!$attempt->task_id || Task::query()->useWritePdo()->whereKey($attempt->task_id)->value('status') !== 'accepted'
-                    || count($children) !== 1) return false;
-                $child = array_values($children)[0];
-                if (DnsRun::query()->useWritePdo()->whereKey($child)->value('status') !== 'completed'
-                    || !DnsRuntime::query()->useWritePdo()->whereKey($child)->whereNotNull('finished_at')->whereNull('lease_until')->exists()) return false;
+                $task = $attempt->task_id ? Task::query()->useWritePdo()->find($attempt->task_id) : null;
+                if (!$task || $task->status !== 'accepted') return false;
+                if (isset($run->payload['manual_child'])) {
+                    if (!MachineIntentJson::same($task->payload['pending_source'] ?? [],$run->payload['manual_child'])
+                        || $member->member_id !== $run->payload['manual_child']['member'] || $attempt->status !== 'completed'
+                        || ($attempt->payload['verified_child_task'] ?? null) !== $task->id) return false;
+                } else {
+                    if (count($children) !== 1) return false;
+                    $child = array_values($children)[0];
+                    if (DnsRun::query()->useWritePdo()->whereKey($child)->value('status') !== 'completed'
+                        || !DnsRuntime::query()->useWritePdo()->whereKey($child)->whereNotNull('finished_at')->whereNull('lease_until')->exists()) return false;
+                }
                 $result = 'completed';
             } else {
                 $result = 'not_dispatched';
                 $unused = [];
+                if (isset($run->payload['manual_child']) && $member->phase !== 'cancelled') return false;
                 foreach ($attempts as $attempt) {
                     if (!empty($attempt->payload['dns_set_runs']) || isset($attempt->payload['transition_id'])) return false;
                     if (!$attempt->task_id) {
@@ -180,7 +188,7 @@ final class MachineFailoverHandover
             // Close the temporary execution grant, not the durable ownership or the original writer fence.
             $grant->fill(['writer_slot' => null, 'released_at' => time(), 'released_by' => $grant->admin_id,
                 'closure_receipt' => ['origin' => MachineFailoverManagedDns::PURPOSE, 'result' => $result]])->save();
-            if ($result === 'completed') app(MachineFailoverManagedDns::class)->rememberSettingsScope(
+            if ($result === 'completed' && !isset($run->payload['manual_child'])) app(MachineFailoverManagedDns::class)->rememberSettingsScope(
                 $grant->service_id, $grant->service_revision, $grant->admin_id, $attempt->task_id, $grant->stop_receipt['managed_record_id']);
             return true;
         });
@@ -389,6 +397,11 @@ final class MachineFailoverHandover
     public function assertOriginal(Grant $grant, Execution $run): void
     {
         $payload = $run->payload;
+        if (isset($payload['manual_child']) || isset($grant->stop_receipt['manual_child_hash'])) {
+            if (!is_array($payload['manual_child'] ?? null)
+                || !hash_equals($grant->stop_receipt['manual_child_hash'] ?? '', MachineFailoverHandoverEvidence::hash($payload['manual_child'])))
+                throw new CloudException('handover_execution_changed');
+        }
         if ($run->service_id !== $grant->service_id
             || $run->service_revision !== $grant->service_revision || $run->admin_id !== $grant->admin_id
             || $run->created_at < $grant->issued_at || $run->deadline_at > $grant->expires_at

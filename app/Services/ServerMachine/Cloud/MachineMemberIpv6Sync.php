@@ -265,13 +265,31 @@ final class MachineMemberIpv6Sync
         });
     }
 
-    private function syncMember(DnsSet $set,MachineDnsCredential $c,int $id,int $admin): void
+    public function syncPlannedChild(int $id,\App\Models\MachineFailoverExecution $run,Member $member): void
+    {
+        $this->locked(DnsSet::query()->findOrFail($id), function ($set) use ($run,$member) {
+            app(MachineManualChildReplacement::class)->assertDnsWriter($run,$member,$set->id);
+            $s = self::settings($set->id)->first();
+            if (!$s || !$s->enabled) return;
+            if ($set->service_id !== $member->service_id || $s->scope_hash !== self::scope($set)) throw new CloudException('config_changed');
+            $this->services->actor((int)$s->admin_id);
+            if (DB::table('v2_machine_dns_binding')->where('hostname',$set->hostname)->where('enabled',true)->exists())
+                throw new CloudException('dns_writer_busy');
+            $this->syncMember($set,$this->credential($set),$member->id,(int)$s->admin_id,true);
+        });
+    }
+
+    private function syncMember(DnsSet $set,MachineDnsCredential $c,int $id,int $admin,bool $mandatory = false): void
     {
         $m = Member::query()->where('service_id',$set->service_id)->where('enabled',true)->find($id);
-        if (!$m) return;
+        if (!$m && !$mandatory) return;
+        if (!$m) throw new CloudException('member_missing');
         $p = Policy::query()->find($m->policy_id);
         $i = Instance::query()->where('active_policy_id',$m->policy_id)->where('status','active')->first();
-        if (!$i || !$p || $p->revision !== $m->policy_revision || $i->policy_revision !== $p->revision || $m->machine_id !== $p->machine_id) return;
+        if (!$i || !$p || $p->revision !== $m->policy_revision || $i->policy_revision !== $p->revision || $m->machine_id !== $p->machine_id) {
+            if ($mandatory) throw new CloudException('member_dns_acceptance_unverified');
+            return;
+        }
         $pin = app(MachineNativeDnsAdmission::class)->sourcePin($p,$i);
         $inspection = app(MachineFailoverDnsInspection::class);
         $service = \App\Models\MachineFailoverService::query()->findOrFail($set->service_id);
@@ -285,6 +303,12 @@ final class MachineMemberIpv6Sync
                 throw new CloudException('member_dns_acceptance_unverified');
         }
         $this->reconcile($set,$c,$id,$ip);
+        if ($mandatory) {
+            $record = self::records($set->id)->where('member_id',$id)->first();
+            if ($ip === null ? $record !== null : (!$record || $record->state !== 'verified' || $record->address !== $ip
+                || (int)($record->publication_ttl ?? $set->ttl) !== $set->ttl))
+                throw new CloudException('ipv6_readback_unconfirmed');
+        }
     }
 
     private function marker(DnsSet $set,int $member): string

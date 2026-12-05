@@ -174,7 +174,7 @@ final class MachineFailoverOperatorPermit
     {
         self::requireEnabled();
         $grant = $run->payload['handover_grant_id'] ?? null;
-        if (!self::matches($run) || !is_string($grant) || $run->status !== 'running') throw new CloudException('handover_not_authorized');
+        if (!self::matches($run) || isset($run->payload['manual_child']) || !is_string($grant) || $run->status !== 'running') throw new CloudException('handover_not_authorized');
         app(MachineFailoverHandover::class)->assertNewWork($run->id);
         $members = Member::query()->useWritePdo()->where('execution_id', $run->id)->get(['policy_id', 'plan_id']);
         return new self($callback === null ? 'worker' : 'callback', $grant, $run->id,

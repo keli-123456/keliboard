@@ -19,7 +19,7 @@ final class MachineFailoverChildReplacement
 {
     public const MODE = 'inherited_no_dns_v1';
 
-    public static function is(array $pin): bool { return ($pin['operation'] ?? null) === self::MODE; }
+    public static function is(array $pin): bool { return ($pin['operation'] ?? null) === self::MODE || MachineManualChildReplacement::is($pin); }
 
     public function advance(Member $member, object $auto, array $sample): void
     {
@@ -27,6 +27,7 @@ final class MachineFailoverChildReplacement
         if ($member->auto_task_id) {
             $task = Task::query()->useWritePdo()->findOrFail($member->auto_task_id);
             $pin = $task->payload['pending_source'] ?? [];
+            if (MachineManualChildReplacement::is($pin)) return; // Only the confirmed manual run may advance this task.
             if (!self::is($pin) || ($pin['member'] ?? null) !== $member->id) throw new CloudException('ownership_mismatch');
             if (!$task->dispatched_at && ($pin['generation'] !== (int)$auto->generation || ($sample['state'] ?? null) === 'healthy'
                 || in_array($task->status,['failed','cancelled'],true))) {
@@ -60,17 +61,29 @@ final class MachineFailoverChildReplacement
         });
     }
 
-    private function releaseUndispatched(Member $member, Task $task): void
+    public function releaseStoppedManual(array $pin, Task $task): void
     {
-        DB::transaction(function () use ($member,$task) {
+        if (!MachineManualChildReplacement::is($pin) || !MachineIntentJson::same($task->payload['pending_source'] ?? [],$pin)
+            || !\App\Models\MachineFailoverRuntime::query()->whereKey($pin['execution'])->whereNotNull('stop_requested_at')->exists())
+            throw new CloudException('ownership_mismatch');
+        $member = Member::query()->where('service_id',$pin['service'])->where('policy_id',$pin['policy'])->find($pin['member']);
+        if (!$member) throw new CloudException('ownership_mismatch');
+        $this->releaseUndispatched($member,$task,$pin);
+    }
+
+    private function releaseUndispatched(Member $member, Task $task, ?array $stoppedPin = null): void
+    {
+        DB::transaction(function () use ($member,$task,$stoppedPin) {
             Service::query()->whereKey($member->service_id)->lockForUpdate()->firstOrFail();
             $current = Member::query()->whereKey($member->id)->lockForUpdate()->firstOrFail();
             $row = Task::query()->whereKey($task->id)->lockForUpdate()->firstOrFail();
-            if ($current->auto_task_id !== $row->id || $row->dispatched_at || $row->external_id
+            if (($stoppedPin !== null && !MachineIntentJson::same($row->payload['pending_source'] ?? [],$stoppedPin))
+                || $current->auto_task_id !== $row->id || $row->dispatched_at || $row->external_id
                 || !in_array($row->status,['queued','failed','cancelled'],true)) throw new CloudException('task_active');
             if ($row->status === 'queued') {
-                $row->fill(['status'=>'cancelled','reason'=>'source_changed','finished_at'=>time()])->save();
-                DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id'=>$row->id,'state'=>'cancelled','reason'=>'source_changed','created_at'=>time()]);
+                $reason = $stoppedPin === null ? 'source_changed' : 'native_stop_requested';
+                $row->fill(['status'=>'cancelled','reason'=>$reason,'finished_at'=>time()])->save();
+                DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id'=>$row->id,'state'=>'cancelled','reason'=>$reason,'created_at'=>time()]);
             }
             $current->auto_task_id = null; $current->save();
         });
@@ -86,8 +99,13 @@ final class MachineFailoverChildReplacement
         $member = Member::query()->where('service_id', $svc->id)->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($pin['member']);
         $policy = Policy::query()->findOrFail($member->policy_id);
         $source = Instance::query()->where('active_policy_id', $policy->id)->first();
-        if (!self::is($pin) || !$auto || !$auto->enabled || (int) $auto->generation !== $pin['generation']
-            || (int) $auto->admin_id !== $pin['admin'] || (int) $auto->service_revision !== $pin['service_revision']
+        $manual = MachineManualChildReplacement::is($pin);
+        if ($manual) {
+            app(MachineManualChildReplacement::class)->authorized($pin);
+            if ($lock) app(MachineFailoverRunner::class)->guard($pin['execution']);
+        }
+        if (!self::is($pin) || (!$manual && (!$auto || !$auto->enabled || (int) $auto->generation !== $pin['generation']
+            || (int) $auto->admin_id !== $pin['admin'] || (int) $auto->service_revision !== $pin['service_revision']))
             || $svc->revision !== $pin['service_revision'] || !$member->enabled || !$member->auto_joined_at || $member->auto_joined_at !== $pin['joined']
             || $member->machine_id !== $policy->machine_id || $policy->id !== $pin['policy'] || $member->policy_revision !== $policy->revision
             || $policy->revision !== $pin['revision'] || $policy->slot !== MachineFailoverPendingSource::slot($pin)
@@ -101,7 +119,7 @@ final class MachineFailoverChildReplacement
         $registry->actor($pin['admin']);
         $snapshot = $registry->snapshot($svc->id, $svc->revision);
         if (!MachineMemberDnsExecutionScope::allowsChild($snapshot,$member)) throw new CloudException('initial_source_scope_changed');
-        if (!hash_equals((string) $auto->context_hash, $registry->fingerprint($snapshot)))
+        if (!hash_equals($manual ? $pin['context'] : (string) $auto->context_hash, $registry->fingerprint($snapshot)))
             throw new CloudException('config_changed');
         return [$policy, $member, $source, $auto, $svc];
     }
@@ -138,10 +156,11 @@ final class MachineFailoverChildReplacement
             || !MachineIntentJson::same(array_intersect_key($plan, $policy->only(['provider','region','size','image'])), $policy->only(['provider','region','size','image'])))
             throw new CloudException('initial_source_scope_changed');
         if ($bind || ($lock && !$task->dispatched_at)) {
-            $this->requireFailure($policy,$member,$source,$auto,$pin);
+            $manual = MachineManualChildReplacement::is($pin);
+            if (!$manual) $this->requireFailure($policy,$member,$source,$auto,$pin);
             $ownership = app(MachineInstanceOwnership::class);
             $ownership->assertExclusive($policy);
-            if (app(MachineProvisionLimits::class)->policyReached($policy,$task->id)) throw new CloudException('daily_budget_reached');
+            if (!$manual && app(MachineProvisionLimits::class)->policyReached($policy,$task->id)) throw new CloudException('daily_budget_reached');
             $accounts = app(MachineCloudCredentialHealth::class)->sameAccountIds(\App\Models\MachineCloudAccount::query()->findOrFail($task->account_id));
             $last = Task::query()->whereIn('account_id',$accounts)->where('id','!=',$task->id)->max('dispatched_at');
             if ($last && $last + $policy->cooldown_seconds > time()) throw new CloudException('cooldown_active');
@@ -150,8 +169,12 @@ final class MachineFailoverChildReplacement
                 ->whereNotNull('auto_task_id')->lockForUpdate()->get(['id'])->count();
             $pending = array_column($svc->pending_members ?? [], 'first_task_id');
             if ($others + count($pending) >= $svc->max_parallel || (Schema::hasTable('v2_machine_failover_execution')
-                && MachineFailoverExecution::query()->where('service_id',$svc->id)->where('status','running')->lockForUpdate()->first(['id']))) throw new CloudException('task_active');
+                && MachineFailoverExecution::query()->where('service_id',$svc->id)->where('status','running')
+                    ->when($manual, fn ($q) => $q->where('id','!=',$pin['execution']))->lockForUpdate()->first(['id']))) throw new CloudException('task_active');
         }
-        if ($bind) { $member->auto_task_id = $task->id; $member->save(); }
+        if ($bind) {
+            if (MachineManualChildReplacement::is($pin)) app(MachineManualChildReplacement::class)->bindTask($pin,$task);
+            $member->auto_task_id = $task->id; $member->save();
+        }
     }
 }

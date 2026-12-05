@@ -68,6 +68,7 @@ final class MachineFailoverPendingSource
     {
         $task = Task::query()->useWritePdo()->find($id);
         $pin = $task?->payload['pending_source'] ?? null;
+        if (MachineManualChildReplacement::is($pin ?? [])) return; // Dedicated operator ticket owns the lease.
         if (!$pin || !$task->dispatched_at || (in_array($task->status, Task::TERMINAL, true) && $task->status !== 'awaiting_acceptance')) return;
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $pin['service'])->first();
         if (!$auto || !$auto->enabled) return;
@@ -205,6 +206,11 @@ final class MachineFailoverPendingSource
     public function assertCallback(Task $task): void
     {
         $pin = $task->payload['pending_source'];
+        if (MachineManualChildReplacement::is($pin)) {
+            if (!$task->dispatched_at) throw new CloudException('invalid_callback');
+            $this->assertTask($task,$pin);
+            return;
+        }
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $pin['service'])->first();
         if (!$task->dispatched_at || !$auto || !$auto->enabled) throw new CloudException('invalid_callback');
         $this->assertTask($task, MachineFailoverChildReplacement::is($pin) ? $pin : $this->currentPin($pin, $auto));
