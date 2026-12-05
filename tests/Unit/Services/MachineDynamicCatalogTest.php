@@ -19,7 +19,7 @@ class MachineDynamicCatalogTest extends TestCase
         Http::swap(new \Illuminate\Http\Client\Factory());
         $account = (new MachineCloudAccount)->forceFill(['provider'=>$provider,'credentials'=>['api_token'=>'fixture-only']]);
         $client = app(MachineProvisionProviders::class)->client($account);
-        $plan = ['region'=>'new-region','size'=>'new-301','image'=>match ($provider) {
+        $plan = ['region'=>'new-region','size'=>$provider === 'digitalocean' ? 'g6_5-2vcpu-8gb' : 'new-301','image'=>match ($provider) {
             'linode'=>'linode/ubuntu24.04','vultr'=>'2200',default=>'ubuntu-24-04-x64',
         }];
         $revoked = false; $truncated = false;
@@ -37,7 +37,7 @@ class MachineDynamicCatalogTest extends TestCase
                 'availability' => [['plan'=>'new-301','region'=>'new-region','available'=>!$revoked]],
                 'regions' => [['id'=>'new-region','slug'=>'new-region','status'=>'ok','available'=>true,'site_type'=>'core','capabilities'=>['Metadata','Linodes']]],
                 'types','sizes','plans' => array_map(fn ($n) => [
-                    'id'=>"new-$n",'slug'=>"new-$n",'type'=>'new-family','class'=>'premium','available'=>!$revoked,
+                    'id'=>"new-$n",'slug'=>$n === 301 ? $plan['size'] : "new-$n",'type'=>'new-family','class'=>'premium','available'=>!$revoked,
                     'regions'=>['new-region'],'locations'=>['new-region'],'vcpus'=>2,'memory'=>4096,'disk'=>12000,
                 ], range(1,301)),
                 'os','images' => [['id'=>$plan['image'],'slug'=>$plan['image'],'is_public'=>true,'public'=>true,'status'=>'available',
@@ -53,6 +53,8 @@ class MachineDynamicCatalogTest extends TestCase
             return Http::response($body);
         });
         $catalog = $client->catalog($account);
+        self::assertTrue(MachineProvisionProviders::validTemplateIds($provider, ...array_values($plan)));
+        self::assertFalse(MachineProvisionProviders::validTemplateIds($provider, $plan['region'], '../plan', $plan['image']));
         self::assertNull($catalog['regions'][0]['reason']);
         self::assertCount(301, $catalog['sizes']);
         self::assertSame($catalog, MachineCloudCatalog::template($plan, $catalog));

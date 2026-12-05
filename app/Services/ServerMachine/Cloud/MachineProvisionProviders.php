@@ -7,6 +7,7 @@ use Symfony\Component\Yaml\Yaml;
 class MachineProvisionProviders
 {
     public const SUPPORTED = ['linode', 'digitalocean', 'vultr'];
+    public const PLAN_ID_PATTERN = '/^[a-z0-9][a-z0-9._-]{0,59}$/D';
 
     public static function validInstanceId(string $provider, string $id): bool
     {
@@ -50,7 +51,7 @@ class MachineProvisionProviders
     public static function validTemplateIds(string $provider, string $region, string $size, string $image): bool
     {
         return in_array($provider, self::SUPPORTED, true) && preg_match('/^[a-z0-9-]{1,60}$/D', $region)
-            && preg_match('/^[a-z0-9][a-z0-9.-]{0,59}$/D', $size)
+            && preg_match(self::PLAN_ID_PATTERN, $size)
             && preg_match(match ($provider) {
                 'linode' => LinodeClient::PUBLIC_IMAGE_ID_PATTERN,
                 'vultr' => '/^[1-9][0-9]{0,9}$/D',

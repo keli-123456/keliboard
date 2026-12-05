@@ -160,7 +160,7 @@ trait CloudCatalogReads
     private function catalogId(mixed $id, bool $image = false, bool $plan = false): string
     {
         if (is_int($id)) $id = (string) $id;
-        if (!is_string($id) || !preg_match($image ? LinodeClient::PUBLIC_IMAGE_ID_PATTERN : ($plan ? '/^[a-z0-9][a-z0-9.-]{0,59}$/D' : '/^[a-z0-9-]{1,80}$/D'), $id)) throw new CloudException('provider_invalid');
+        if (!is_string($id) || !preg_match($image ? LinodeClient::PUBLIC_IMAGE_ID_PATTERN : ($plan ? MachineProvisionProviders::PLAN_ID_PATTERN : '/^[a-z0-9-]{1,80}$/D'), $id)) throw new CloudException('provider_invalid');
         return $id;
     }
     private function catalogLabel(mixed $label): string
