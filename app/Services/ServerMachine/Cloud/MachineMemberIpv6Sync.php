@@ -310,6 +310,10 @@ final class MachineMemberIpv6Sync
                 || (int)($record->publication_ttl ?? $set->ttl) !== $set->ttl))
                 throw new CloudException('ipv6_readback_unconfirmed');
         }
+        if ($m->auto_joined_at) {
+            $task = \App\Models\MachineProvisionTask::query()->useWritePdo()->findOrFail($i->task_id);
+            MachineChildRetirement::published($task, $m, $set->id, true);
+        }
     }
 
     private function marker(DnsSet $set,int $member): string
@@ -318,7 +322,7 @@ final class MachineMemberIpv6Sync
         return 'keli-set-'.substr(hash('sha256',$scope.':AAAA:'.$member),0,48);
     }
 
-    private function exact(DnsSet $set,object $r,array $rows): ?array
+    public function exact(DnsSet $set,object $r,array $rows): ?array
     {
         $row = null;
         foreach ($rows as $record) if ($record['id'] === $r->record_id) { $row = $record; break; }

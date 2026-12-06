@@ -130,6 +130,23 @@ final class MachineGlobalCleanupTest extends TestCase
         $this->assertSame(41, $this->r->fresh()->machine_id);
     }
 
+    public function test_retirement_recognizes_equivalent_ipv6_in_another_record(): void
+    {
+        $this->r->update(['public_ips'=>['1.1.1.1','2606:4700::1111']]);
+        $credential = \App\Models\MachineDnsCredential::create(['name'=>'test','provider'=>'aliyun','credentials'=>['fixture'=>'x'],'revision'=>1]);
+        \App\Models\MachineFailoverDnsSet::create(['service_id'=>2,'credential_id'=>$credential->id,'credential_revision'=>1,
+            'provider'=>'aliyun','zone'=>'example.test','zone_name'=>'example.test','hostname'=>'old.example.test','scope'=>'fixture','ttl'=>600,'updated_by'=>7]);
+        $dns = \Mockery::mock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
+        $dns->shouldReceive('inspectRecordSet')->once()->andReturn([['type'=>'AAAA','content'=>'2606:4700:0:0:0:0:0:1111']]);
+        app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class, $dns);
+        $this->service->settings(true, 1, 1, 7);
+        $this->service->mark($this->r->id, 1, true, 7);
+        $this->later(3601);
+        $this->sweep(1);
+        self::assertSame(0,$this->lookups);
+        self::assertSame(0,$this->deletes);
+    }
+
     public function test_offline_never_nominates_machine_and_retirement_requires_grace_and_no_references(): void
     {
         $this->service->settings(true, 24, 1, 7); $this->later(90000); $this->sweep();

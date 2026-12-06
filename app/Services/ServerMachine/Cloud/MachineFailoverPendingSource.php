@@ -321,6 +321,7 @@ final class MachineFailoverPendingSource
                     || \App\Models\MachineCloudResource::query()->whereIn('id',$known->pluck('resource_id'))->where('provider',$policy->provider)
                         ->where('external_id',$row->external_id)->exists())
                     throw new CloudException('ownership_mismatch');
+                MachineChildRetirement::stage($member, $policy, $source, $row);
                 if (MachineOwnedInstance::query()->whereKey($source->id)->where('active_policy_id',$policy->id)->where('status','active')
                     ->update(['active_policy_id' => null, 'status' => 'retained']) !== 1) throw new CloudException('source_changed');
                 $member->auto_task_id = null;

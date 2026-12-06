@@ -210,6 +210,7 @@ final class MachineFailoverMemberDns
                 $this->publish($child->service_id,$child->id,$task->id,$ip,$hash,$credential,$set,$pin,$anchor['addresses']['A'],
                     $layout['owners'][$child->id] ?? null,$inherited,$layout['saved_set']['ttl'] ?? $set['ttl'],
                     $managed->find($child->service_id)?->payload['publication_ttl'] ?? $pin['ttl'],$manual !== null);
+                MachineChildRetirement::published($task, $child, $pin['set_id'], false);
             })));
     }
 
@@ -241,7 +242,7 @@ final class MachineFailoverMemberDns
         return array_values($rows);
     }
 
-    private static function removePeer(array $rows, object $peer, array $pin): array
+    public static function removePeer(array $rows, object $peer, array $pin): array
     {
         foreach ($rows as $i => $row) {
             if ($row['id'] !== $peer->record_id) continue;

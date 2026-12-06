@@ -281,6 +281,10 @@ class MachineProviderGroupsTest extends TestCase
     public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun',bool $retryCredential=false,bool $cleanup=false): void
     {
         $this->unreachableChild = $cleanup;
+        if ($manual && $onlyAnchor) {
+            (require base_path('database/migrations/2026_12_03_000004_create_global_cloud_instance_cleanup.php'))->up();
+            Schema::table('v2_server', fn (Blueprint $t) => $t->string('host')->nullable());
+        }
         if ($cleanup) config(['app.key'=>str_repeat('a',32)]);
         $this->childCredentialRetry = $retryCredential;
         if ($retryCredential) $this->account('digitalocean')->update(['credentials'=>['api_token'=>'child-fixture-backup']]);
@@ -947,7 +951,10 @@ class MachineProviderGroupsTest extends TestCase
             $expected=$rows; $expected[1]['content']='8.8.8.9'; $expected[3]['content']='2606:4700::1115'; $writes=[];
             $provider=$this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
             $provider->method('inspectRecordSet')->willReturnCallback(function () use (&$rows) { return $rows; });
-            $update=function ($c,$wire,$action,$writer) use (&$rows,&$writes) {
+            $update=function ($c,$wire,$action,$writer) use (&$rows,&$writes,$member) {
+                $new = \App\Models\MachineOwnedInstance::where('active_policy_id',$member->policy_id)->sole();
+                $pending = Task::findOrFail($new->task_id)->payload['child_retirement'];
+                self::assertArrayNotHasKey('completed_at', $pending);
                 $writer->consume($c,$wire,$action); $id=$action['before']['id'];
                 self::assertSame('update',$action['kind']); self::assertContains($id,['501','503']); self::assertSame(1,$action['after']['ttl']);
                 $n=array_search($id,array_column($rows,'id'),true); $rows[$n]['content']=$action['after']['content']; $writes[]=$id; return $id;
@@ -1179,6 +1186,7 @@ class MachineProviderGroupsTest extends TestCase
             config(['machine_failover.manual_record_enrollment_scopes'=>[$service=>$webPolicy]]);
             self::assertNull($op->preview($service,$rev,$this->admin->id,$member->id)['blocker']);
             self::assertSame($expectedCreates,$creates);
+            if ($inherited) $this->verifyChildRetirement($task, $source, $sibling, $rows);
             return;
         }
         $readback['external_id']='wrong'; $step();
@@ -1199,12 +1207,123 @@ class MachineProviderGroupsTest extends TestCase
         } finally { DB::rollBack(); }
         $step(); $scan();
         self::assertSame('accepted',$task->fresh()->status); self::assertNull($member->fresh()->auto_task_id);
+        if ($afterPublish) self::assertArrayNotHasKey('completed_at', $task->fresh()->payload['child_retirement'] ?? []);
+        elseif (config('machine_failover.member_a_sets')[$service] ?? null) {
+            $proof = $task->fresh()->payload['child_retirement'];
+            self::assertNotEmpty($proof['completed_at']);
+            self::assertNull($proof['published']['aaaa']);
+            $old = Resource::findOrFail($source->resource_id);
+            $retirement = app(\App\Services\ServerMachine\Cloud\MachineCloudRetirement::class);
+            $account = Account::findOrFail($old->account_id);
+            self::assertSame($proof,$retirement->switchedSource($old,$account)['child']);
+            $account->revision++;
+            self::assertNull($retirement->switchedSource($old,$account));
+        } else self::assertArrayNotHasKey('child_retirement', $task->fresh()->payload);
         self::assertSame('retained',$source->fresh()->status);
         self::assertSame($new,\App\Models\MachineOwnedInstance::query()->where('active_policy_id',$policy->id)->sole()->installation_id);
         $last=\App\Models\MachineFailoverObservation::query()->where('policy_id',$policy->id)->latest('id')->firstOrFail();
         self::assertSame([$new,'healthy',0],[$last->installation_id,$last->state,$last->consecutive_failures]);
         self::assertSame($oldSibling,$private[$sibling->installation_id]); self::assertEquals($dns,DB::table('v2_machine_failover_dns_slot')->get()->toArray());
         self::assertSame($expectedCreates,$creates); self::assertSame(2+$expectedCreates,Task::query()->count()); Http::assertNotSent(fn ($request)=>$request->method()!=='GET');
+    }
+
+    private function verifyChildRetirement(Task $task, $source, $sibling, array &$rows): void
+    {
+        $proof = $task->fresh()->payload['child_retirement'];
+        self::assertSame('503', $proof['published']['aaaa']);
+        self::assertSame($source->id, $proof['source']['instance']['id']);
+        $old = Resource::findOrFail($source->resource_id);
+        $account = Account::findOrFail($old->account_id);
+        $new = \App\Models\MachineOwnedInstance::where('task_id',$task->id)->sole();
+        $retire = app(\App\Services\ServerMachine\Cloud\MachineCloudRetirement::class);
+        $health = ['evidence_current'=>true,'probe'=>['state'=>'healthy','installation_id'=>$new->installation_id,'valid_until'=>time()+100]];
+        $observer = $this->createMock(MachineFailoverObserver::class);
+        $observer->method('summary')->willReturnCallback(function () use (&$health) { return $health; });
+        app()->instance(MachineFailoverObserver::class, $observer);
+        self::assertSame($proof['completed_at'], $retire->switchedSource($old,$account)['completed_at']);
+        $remote = $old->only(['external_id','label','size','region','provider_created_at','public_ips','status']);
+        $missing = false;
+        $reads = 0;
+        $client = $this->createMock(\App\Services\ServerMachine\Cloud\CloudClient::class);
+        $client->method('inventory')->willReturnCallback(function ($a) use (&$missing,$old) {
+            $items = Resource::where('account_id',$a->id)->get()->reject(fn ($r) => $missing && $r->id === $old->id)
+                ->map(fn ($r) => $r->only(['external_id','provider_created_at']))->values()->all();
+            return ['resources'=>$items,'pages'=>1,'total'=>count($items)];
+        });
+        $client->method('instance')->willReturnCallback(function ($a,$id) use ($old,&$missing,&$reads,&$remote) {
+            self::assertSame([$old->account_id,$old->external_id],[$a->id,$id]);
+            if (!$missing) return $remote;
+            ++$reads;
+            throw new \App\Services\ServerMachine\Cloud\CloudRequestFailure(['code'=>'missing','http_status'=>404,'kind'=>'resource_missing']);
+        });
+        $cloud = $this->getMockBuilder(\App\Services\ServerMachine\Cloud\MachineCloudService::class)
+            ->disableOriginalConstructor()->onlyMethods(['provider'])->getMock();
+        $cloud->method('provider')->willReturn($client);
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineCloudService::class, $cloud);
+        $cleanup = app(\App\Services\ServerMachine\Cloud\MachineCloudCleanup::class);
+        $deletes = 0;
+        Http::swap(new \Illuminate\Http\Client\Factory());
+        Http::preventStrayRequests();
+        Http::fake(function ($request) use (&$deletes,$old) {
+            self::assertSame('DELETE',$request->method());
+            self::assertSame('https://api.digitalocean.com/v2/droplets/'.$old->external_id,$request->url());
+            self::assertSame('delete_pending',$old->fresh()->cleanup_state);
+            ++$deletes;
+            return Http::response([],503);
+        });
+        $clock = \Illuminate\Support\Carbon::class;
+        try {
+            $cleanup->settings(true, 24, 1, $this->admin->id);
+            $start = max($proof['completed_at'],$cleanup::policy()['enabled_since']);
+            $clock::setTestNow($clock::createFromTimestamp($start+86399));
+            $member = \App\Models\MachineFailoverMember::findOrFail($proof['scope']['member']);
+            \App\Services\ServerMachine\Cloud\MachineChildRetirement::published($task->fresh(),$member,$proof['scope']['set'],true);
+            self::assertSame($proof, $task->fresh()->payload['child_retirement']);
+            $health['probe']['valid_until'] = $start+86500;
+            $cleanup->run();
+            self::assertSame(0,$deletes);
+            $clock::setTestNow(now()->addSeconds(1));
+            $health['probe']['state'] = 'failed';
+            $cleanup->run();
+            $health['probe']['state'] = 'healthy';
+            $health['probe']['installation_id'] = $sibling->installation_id;
+            $cleanup->run();
+            $health['probe']['installation_id'] = $new->installation_id;
+            $health['probe']['valid_until'] = $start+86400;
+            $cleanup->run();
+            $health['probe']['valid_until'] = $start+86500;
+            $rows[] = ['id'=>'599','type'=>'A','content'=>$source->ip];
+            $cleanup->run();
+            array_pop($rows);
+            $rows[3]['id'] = '599';
+            $cleanup->run();
+            $rows[3]['id'] = '503';
+            $rows[1]['content'] = '1.1.1.1';
+            $cleanup->run();
+            $rows[1]['content'] = $new->ip;
+            $remote['provider_created_at'] = '2026-01-03T00:00:00Z';
+            $cleanup->run();
+            self::assertSame(0,$deletes);
+            $remote['provider_created_at'] = $old->provider_created_at;
+            $cleanup->run();
+            self::assertSame(1,$deletes);
+            $cleanup->run();
+            $missing = true;
+            $cleanup->run();
+            self::assertSame('checking',$old->fresh()->cleanup_state);
+            $clock::setTestNow(now()->addSeconds(3599));
+            $cleanup->run();
+            self::assertSame('checking',$old->fresh()->cleanup_state);
+            $clock::setTestNow(now()->addSecond());
+            $cleanup->run();
+            self::assertSame(3,$reads);
+            self::assertSame('missing',$old->fresh()->cleanup_state);
+            self::assertSame(1,$deletes);
+            self::assertSame('active',$sibling->fresh()->status);
+            self::assertSame('active',$new->fresh()->status);
+        } finally {
+            $clock::setTestNow();
+        }
     }
 
     private function input(array $catalog): array
