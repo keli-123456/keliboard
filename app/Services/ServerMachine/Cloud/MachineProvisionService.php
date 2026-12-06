@@ -101,7 +101,7 @@ class MachineProvisionService
             ? MachineIntentJson::encode(['replace', $pin['member'], $pin['source'], $pin['generation'], $pin['context'], $pin['first_failure']])
             : 'first:' . $pin['id'] . ':' . $pin['revision']);
         if ($retryOf !== null) {
-            if (!MachineManualChildReplacement::is($pin) || !Str::isUuid($retryOf)) throw new CloudException('original_intent_only');
+            if (!MachineFailoverChildReplacement::is($pin) || !Str::isUuid($retryOf)) throw new CloudException('original_intent_only');
             $identity .= ':after:'.$retryOf;
         }
         return $this->enqueue($input, substr(hash('sha256', $identity), 0, 32), $pin['admin'], pending: $pin, retryOf: $retryOf);
@@ -159,7 +159,8 @@ class MachineProvisionService
             }
             $account = MachineCloudAccount::query()->findOrFail($plan['account_id']);
             if ($retryOf !== null) {
-                $choice = app(MachineManualChildReplacement::class)->retryChoice($pending, Task::query()->findOrFail($retryOf));
+                $replacement = MachineManualChildReplacement::is($pending) ? MachineManualChildReplacement::class : MachineFailoverChildReplacement::class;
+                $choice = app($replacement)->retryChoice($pending, Task::query()->findOrFail($retryOf));
                 if ($plan['account_id'] !== $choice['account_id'] || !MachineIntentJson::same($plan['credential_pool'],$choice['credential_pool']))
                     throw new CloudException('credential_group_changed');
             }
@@ -194,7 +195,7 @@ class MachineProvisionService
                     'payload' => ['plan' => $plan, 'request' => $request] + ($isolated === null ? [] : ['isolated_acceptance' => $isolated])
                         + ($initial === null ? [] : ['initial_source' => $initial])
                         + ($pending === null ? [] : ['pending_source' => $pending])
-                        + ($retryOf === null ? [] : ['manual_child_previous' => $retryOf])
+                        + ($retryOf === null ? [] : [(MachineManualChildReplacement::is($pending) ? 'manual_child_previous' : 'auto_child_previous') => $retryOf])
                         + ($usdo1 === null ? [] : ['usdo1_callback_origin' => $usdo1->origin,
                             'usdo1_callback_transport_sha256' => $usdo1->privateCallback->fingerprint()])
                         + ($attempt === null ? [] : ['coordinated_attempt' => $attempt->id]), 'status' => 'queued',
@@ -294,13 +295,14 @@ class MachineProvisionService
                     // Persist the boundary before POST; retries can only perform reconciliation.
                     $phase = 'dispatch';
                     $claimed = DB::transaction(function () use ($task, $dispatchAt, $permit) {
-                        if (isset($task->payload['pending_source'])) {
-                            $permit->fencePendingDispatch($task);
+                        $pending = isset($task->payload['pending_source']);
+                        if ($pending) $permit->fencePendingDispatch($task);
+                        if (isset($task->payload['coordinated_attempt'])) app(MachineFailoverNativeBridge::class)->assertTask($task);
+                        if ($pending || (isset($task->payload['coordinated_attempt']) && $permit?->automaticGeneration !== null)) {
                             // Even an expired Redis lock must not let two stale workers send the same POST.
                             if (!Task::query()->whereKey($task->id)->whereNull('dispatched_at')->where('status', 'queued')
                                 ->update(['dispatched_at' => $dispatchAt])) return false;
                         }
-                        if (isset($task->payload['coordinated_attempt'])) app(MachineFailoverNativeBridge::class)->assertTask($task);
                         if (isset($task->payload['initial_source'])) app(MachineFailoverInitialSource::class)->assertTask($task);
                         $task->dispatched_at = $dispatchAt; $this->move($task, 'dispatching');
                         return true;
@@ -377,7 +379,7 @@ class MachineProvisionService
                 $rejected = $operation !== 'readback' && isset($task->payload['coordinated_attempt']) && app(MachineFailoverNativeBridge::class)->mayFinishRejected($task, $error);
                 if (($operator ?? false) && $error instanceof CloudRequestFailure && in_array($phase,['create','preflight'],true)
                     && MachineManualCredentialRetry::denied($error->decision) && MachineManualCredentialRetry::emptyIdentity($task)
-                    && (MachineManualChildReplacement::is($task->payload['pending_source'] ?? [])
+                    && ($permit->automaticCandidate($task) || MachineManualChildReplacement::is($task->payload['pending_source'] ?? [])
                         || ($permit->automaticGeneration === null && MachineFailoverAgentOnly::plannedForTask($task)))) {
                     // A missing ID alone is not proof: once POST was sent, reconcile its original marker and credential.
                     if (!$task->dispatched_at) { $this->markAbsent($task,'preflight',$error->decision); return; }

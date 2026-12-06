@@ -268,6 +268,7 @@ class MachineProviderGroupsTest extends TestCase
     public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set'],
         'planned child from healthy source with service automation disabled'=>['member_a_set',false,false,false,true],
         'planned child retries a proven absent droplet'=>['member_a_set',false,false,false,true,'aliyun',true],
+        'automatic child retries a proven absent droplet with one candidate slot'=>['member_a_set',false,false,false,false,'aliyun',true],
         'planned child with automation enabled and inherited DNS slots'=>['member_a_set',false,false,true,true],
         'rotate inherited member with explicit dual-stack slots'=>['member_a_set',true],
         'first publication into existing dual-stack layout'=>['member_a_set',false,true],
@@ -298,7 +299,7 @@ class MachineProviderGroupsTest extends TestCase
             'queue.connections.redis_failover' => ['driver' => 'redis', 'retry_after' => 90, 'block_for' => null]]);
         $registry = app(MachineFailoverServiceRegistry::class);
         $resource = $this->enrolledSource();
-        $service = $registry->save(['name' => '123'], $this->admin->id);
+        $service = $registry->save(['name' => '123'] + ($retryCredential && !$manual ? ['attempt_limit'=>1] : []), $this->admin->id);
         $sid = $service['id'];
         $a = $registry->addSourceMember(['service_id' => $sid, 'expected_revision' => 1,
             'policy' => array_replace($this->input($this->catalog()), ['name' => 'original', 'isolation_confirmed' => false])], $this->admin->id, true);
@@ -922,11 +923,26 @@ class MachineProviderGroupsTest extends TestCase
         if ($this->childCredentialRetry) {
             $old=$task;
             self::assertTrue(\App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::proven($old));
+            if (!$manual) {
+                // A proved refusal can be retired on fresh recovery, never on a stale or invented healthy sample.
+                $saved=$private;
+                DB::beginTransaction();
+                try {
+                    $autoRow=DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->first();
+                    $child=app(\App\Services\ServerMachine\Cloud\MachineFailoverChildReplacement::class);
+                    $child->advance($member->fresh(),$autoRow,['state'=>'healthy']);
+                    self::assertSame($old->id,$member->fresh()->auto_task_id);
+                    $publish($packet($source->installation_id,$source->ip,$now-2,true));
+                    $scan();
+                    self::assertNull($member->fresh()->auto_task_id);
+                    self::assertSame(1,$creates);
+                } finally { DB::rollBack(); $private=$saved; }
+            }
             $scan();
             $task=Task::query()->findOrFail($member->fresh()->auto_task_id);
-            self::assertCount(2,$credentials,json_encode([\App\Models\MachineFailoverExecutionMember::where('execution_id',$runId)->value('reason'),$task->reason]));
+            self::assertCount(2,$credentials,json_encode([$manual ? \App\Models\MachineFailoverExecutionMember::where('execution_id',$runId)->value('reason') : DB::table(MachineFailoverServiceAuto::TABLE)->value('blocker'),$task->reason]));
             self::assertNotSame($credentials[0],$credentials[1]);
-            self::assertSame($old->id,$task->payload['manual_child_previous']);
+            self::assertSame($old->id,$task->payload[$manual ? 'manual_child_previous' : 'auto_child_previous']);
         }
         if ($manual) {
             if ($settings['enabled']) {
@@ -988,7 +1004,7 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame('active',$source->fresh()->status);
             $switch->update(['enabled'=>true,'generation'=>$generation+2]);
             $this->code('initial_source_scope_changed',fn ()=>$worker->resume($task->id));
-            self::assertSame($task->id,$member->fresh()->auto_task_id); self::assertSame(1,$creates);
+            self::assertSame($task->id,$member->fresh()->auto_task_id); self::assertSame($expectedCreates,$creates);
         } finally { DB::rollBack(); }
         $step(); $scan();
         self::assertSame('accepted',$task->fresh()->status); self::assertNull($member->fresh()->auto_task_id);
@@ -997,7 +1013,7 @@ class MachineProviderGroupsTest extends TestCase
         $last=\App\Models\MachineFailoverObservation::query()->where('policy_id',$policy->id)->latest('id')->firstOrFail();
         self::assertSame([$new,'healthy',0],[$last->installation_id,$last->state,$last->consecutive_failures]);
         self::assertSame($oldSibling,$private[$sibling->installation_id]); self::assertEquals($dns,DB::table('v2_machine_failover_dns_slot')->get()->toArray());
-        self::assertSame(1,$creates); self::assertSame(3,Task::query()->count()); Http::assertNotSent(fn ($request)=>$request->method()!=='GET');
+        self::assertSame($expectedCreates,$creates); self::assertSame(2+$expectedCreates,Task::query()->count()); Http::assertNotSent(fn ($request)=>$request->method()!=='GET');
     }
 
     private function input(array $catalog): array

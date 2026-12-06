@@ -52,9 +52,25 @@ class MachineProvisionLimits
 
     public function policyReached(Policy $policy, ?string $except = null): bool
     {
-        return self::reached(Task::query()->creationAttempts()->where('machine_id', $policy->machine_id)->where('slot', $policy->slot)
+        return $policy->daily_limit > 0 && $this->policyCount($policy,$except) >= $policy->daily_limit;
+    }
+
+    // Keep the audit and account-wide circuit breakers. Credit only proven non-creations in this authorized episode.
+    public function absentInEpisode(Policy $policy): array
+    {
+        $permit = MachineFailoverOperatorPermit::current();
+        if ($permit?->automaticGeneration === null) return [];
+        return Task::query()->where('machine_id',$policy->machine_id)->where('slot',$policy->slot)
+            ->where('status','failed')->whereNotNull('evidence->manual_no_create')->where('created_at','>=',time()-86400)
+            ->get()->filter(fn ($task) => MachineManualCredentialRetry::proven($task) && $permit->automaticCandidate($task))->pluck('id')->all();
+    }
+
+    public function policyCount(Policy $policy, ?string $except = null): int
+    {
+        return Task::query()->creationAttempts()->where('machine_id', $policy->machine_id)->where('slot', $policy->slot)
+            ->whereNotIn('id',$this->absentInEpisode($policy))
             ->when($except, fn ($query) => $query->where('id', '!=', $except))
-            ->where('created_at', '>=', time() - 86400)->count(), (int) $policy->daily_limit);
+            ->where('created_at', '>=', time() - 86400)->count();
     }
 
     public function memberDailyLimitBlocksReplacement(Policy $policy, ?string $except = null, bool $manualPreview = false): bool

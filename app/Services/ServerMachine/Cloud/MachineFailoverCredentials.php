@@ -108,9 +108,13 @@ class MachineFailoverCredentials
         $health = app(MachineCloudCredentialHealth::class); $pool = $this->pool($policy->credential_group_id, $policy->provider);
         $current = Account::query()->findOrFail($task->account_id); $plan = $task->payload['plan']; $candidates = [];
         $limits = app(MachineProvisionLimits::class);
+        $absent = $limits->absentInEpisode($policy);
+        $remaining = $manual || $policy->daily_limit === 0 ? 1000 : max(0, $policy->daily_limit
+            - Task::query()->when($absent,fn ($q) => $q->creationAttempts())->where('machine_id',$policy->machine_id)->where('slot',$policy->slot)->whereNotIn('id',$absent)
+                ->where('created_at','>=',time()-86400)->count());
         foreach ($pool['accounts'] as $row) {
             $account = Account::query()->findOrFail($row->id); $ids = $health->sameAccountIds($account);
-            $history = Task::query()->whereIn('account_id', $ids); $last = (clone $history)->max('created_at');
+            $history = Task::query()->whereIn('account_id', $ids); $last = (clone $history)->whereNotIn('id',$absent)->max('created_at');
             $available = true;
             try { $limits->assertAvailable($account); } catch (CloudException $error) {
                 if (!in_array($error->getMessage(), ['daily_budget', 'task_active', 'credential_capacity_full'], true)) throw $error;
@@ -120,11 +124,10 @@ class MachineFailoverCredentials
                 'credential_key' => $health->credentialKey($account), 'identity_key' => $health->identityKey($account),
                 'attempts' => (clone $history)->where('created_at', '>=', time() - 86400)->count(), 'last_attempt_at' => $last ?? 0,
                 'eligible' => $health->status($account, $plan)['eligible'] && $available,
-                'budget_available' => ($manual || !$limits->policyReached($policy))
+                'budget_available' => $remaining > 0
                     && ($last === null || $last + $policy->cooldown_seconds <= time())];
         }
         usort($candidates, fn ($a, $b) => [$a['attempts'], $a['last_attempt_at'], $a['id']] <=> [$b['attempts'], $b['last_attempt_at'], $b['id']]);
-        $remaining = $manual || $policy->daily_limit === 0 ? 1000 : max(0, $policy->daily_limit - Task::query()->where('machine_id', $policy->machine_id)->where('slot', $policy->slot)->where('created_at', '>=', time() - 86400)->count());
         return app(MachineCredentialRotationPlanner::class)->decide($failure, ['id' => $current->id, 'provider' => $current->provider,
             'group_id' => $policy->credential_group_id, 'credential_key' => $health->credentialKey($current), 'identity_key' => $health->identityKey($current)], $candidates, $remaining,
             array_values(array_unique(array_merge($attempted, [$task->account_id]))));

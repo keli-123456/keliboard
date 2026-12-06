@@ -647,7 +647,10 @@ class MachineFailoverNativeBridgeTest extends TestCase
                 $catalog = [
                     '/v4/regions/availability' => [],
                     '/v4/regions' => [['id' => 'sg-sin-2', 'status' => 'ok', 'site_type' => 'core', 'capabilities' => ['Linodes', 'Metadata']]],
-                    '/v4/linode/types' => [['id' => 'g6-standard-4', 'class' => 'standard', 'disk' => 163840, 'memory' => 8192, 'vcpus' => 4]],
+                    '/v4/linode/types' => [
+                        ['id' => 'g6-standard-4', 'class' => 'standard', 'disk' => 163840, 'memory' => 8192, 'vcpus' => 4],
+                        ['id' => 'g6-standard-2', 'class' => 'standard', 'disk' => 81920, 'memory' => 4096, 'vcpus' => 2],
+                    ],
                     '/v4/images' => [['id' => 'linode/debian12', 'is_public' => true, 'deprecated' => false, 'status' => 'available', 'capabilities' => ['cloud-init']]],
                 ];
                 if (isset($catalog[$catalogPath])) {
@@ -658,7 +661,11 @@ class MachineFailoverNativeBridgeTest extends TestCase
                 if (str_contains($url, '/regions/')) return Http::response(['id' => 'sg-sin-2', 'status' => 'ok', 'capabilities' => ['Metadata']]);
                 if (str_contains($url, '/images/')) return Http::response(['id' => 'linode/debian12', 'status' => 'available', 'deprecated' => false, 'capabilities' => ['cloud-init']]);
                 if (str_contains($url, '/linode/types/')) return Http::response(['id' => basename(parse_url($url, PHP_URL_PATH)), 'class' => 'standard', 'price' => ['monthly' => 48], 'region_prices' => []]);
-                if (str_contains($url, '/account/settings')) { if ($this->duringPreflight) ($this->duringPreflight)(); return Http::response(['backups_enabled' => false]); }
+                if (str_contains($url, '/account/settings')) {
+                    if ($this->duringPreflight) ($this->duringPreflight)();
+                    if ($this->mode==='preflight_once') { $this->mode=''; return Http::response([],403); }
+                    return Http::response(['backups_enabled' => false]);
+                }
                 if (preg_match('~/linode/instances/(\d+)$~', $url, $m)) {
                     if ($request->method() === 'DELETE') {
                         $this->candidateDeletes++;

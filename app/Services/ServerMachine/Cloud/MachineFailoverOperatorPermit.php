@@ -43,6 +43,18 @@ final class MachineFailoverOperatorPermit
         return $this->phase === 'pending' && self::enabled() && $this->firstInstance === $pin;
     }
 
+    public function automaticCandidate(Task $task): bool
+    {
+        if ($this->automaticGeneration === null || !self::enabled()) return false;
+        $pin = $task->payload['pending_source'] ?? [];
+        if ($pin) return ($pin['operation'] ?? null) === MachineFailoverChildReplacement::MODE && $this->allowsPending($pin);
+        if ($this->phase !== 'worker' || !isset($task->payload['coordinated_attempt'])) return false;
+        $attempt = Attempt::query()->find($task->payload['coordinated_attempt']);
+        return $attempt && app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt,$task)
+            && Member::query()->whereKey($attempt->execution_member_id)->where('execution_id',$this->execution)
+                ->whereIn('policy_id',$this->policies)->exists();
+    }
+
     public function fencePendingDispatch(Task $task): void
     {
         if ($this->phase !== 'pending') throw new CloudException('initial_source_not_authorized');

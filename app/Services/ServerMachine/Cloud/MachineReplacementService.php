@@ -136,7 +136,8 @@ class MachineReplacementService
         $quotaIds = app(MachineCloudCredentialHealth::class)->sameAccountIds(\App\Models\MachineCloudAccount::query()->findOrFail($accountId));
         $history = Task::query()->creationAttempts()->whereIn('account_id', $quotaIds);
         app(MachineProvisionLimits::class)->assertAvailable(\App\Models\MachineCloudAccount::query()->findOrFail($accountId), $current?->id, $attempt?->id);
-        $previous = (clone $history)->when($current, fn ($query) => $query->where('id', '!=', $current->id))->max('created_at');
+        $previous = (clone $history)->whereNotIn('id',app(MachineProvisionLimits::class)->absentInEpisode($policy))
+            ->when($current, fn ($query) => $query->where('id', '!=', $current->id))->max('created_at');
         if ($previous !== null && $previous + $policy->cooldown_seconds > time()) throw new CloudException('replacement_cooldown');
         return ['policy_id' => $policy->id, 'policy_revision' => $policy->revision, 'plan_id' => $plan->id,
             'episode_key' => $episode, 'account_id' => $accountId, 'machine_id' => $policy->machine_id,

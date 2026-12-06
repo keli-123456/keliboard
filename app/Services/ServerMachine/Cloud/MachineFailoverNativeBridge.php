@@ -316,8 +316,14 @@ class MachineFailoverNativeBridge
         if ($task->status === 'failed' && $this->definitelyRejected($task)) {
             $this->attemptStatus($attempt, 'rejected');
             $planned = $member->payload['planned'] ?? false;
-            $again = !$planned || ($this->plannedRotation($run,$member) && MachineManualCredentialRetry::proven($task)
-                && $attempt->ordinal < $this->plannedAttemptLimit($run,$member) && $this->nextCredential($member,$policy,$task,true)['action'] === 'rotate');
+            $auto = isset($run->payload['automatic_generation']);
+            if ($auto) {
+                $again = MachineFailoverOperatorPermit::current()?->automaticCandidate($task) && MachineManualCredentialRetry::proven($task)
+                    && $this->nextCredential($member,$policy,$task,false)['action'] === 'rotate';
+            } else {
+                $again = !$planned || ($this->plannedRotation($run,$member) && MachineManualCredentialRetry::proven($task)
+                    && $attempt->ordinal < $this->plannedAttemptLimit($run,$member) && $this->nextCredential($member,$policy,$task,true)['action'] === 'rotate');
+            }
             $this->phase($member, $again ? 'retry_ready' : 'needs_review', $task->reason);
             return;
         }
@@ -449,7 +455,9 @@ class MachineFailoverNativeBridge
                 $replacement = ['from_attempt_id' => $previous->id, 'cleanup_seal' => $proof['seal']];
             } elseif ($previous) {
                 $task = Task::query()->findOrFail($previous->task_id);
-                if (!$planned) { $this->gate->assertAllowed('rotate'); $this->rotationGate($policy->id); }
+                $automatic = isset($run->payload['automatic_generation']);
+                if ($automatic) $this->requireAutomaticRetry($run,$task);
+                elseif (!$planned) { $this->gate->assertAllowed('rotate'); $this->rotationGate($policy->id); }
                 if (!$this->bindingCurrent($previous,$task) || !$this->definitelyRejected($task)
                     || ($planned && !MachineManualCredentialRetry::proven($task))) throw new CloudException('original_intent_only');
                 $credentials->assertPlan($task->payload['plan']);
@@ -466,9 +474,16 @@ class MachineFailoverNativeBridge
             $service = $run->payload['snapshot']['service'];
             $members = Member::query()->whereIn('execution_id', Execution::query()->where('service_id', $run->service_id)->select('id'))->pluck('id');
             $currentMembers = Member::query()->where('execution_id', $run->id)->pluck('id');
-            if (Attempt::query()->whereIn('execution_member_id', $currentMembers)->count() >= $service['attempt_limit']) throw new CloudException('attempt_budget');
+            $charged = Attempt::query()->whereIn('execution_member_id', $currentMembers);
+            $auto = isset($run->payload['automatic_generation']);
+            if ($auto) {
+                // Keep every credential attempt in the journal, but charge only possible or confirmed machines.
+                $absent = app(MachineProvisionLimits::class)->absentInEpisode($policy);
+                $charged->where(fn ($q) => $q->where('status','!=','rejected')->orWhereNull('task_id')->orWhereNotIn('task_id',$absent));
+            }
+            if ((clone $charged)->count() >= ($auto ? 1 : $service['attempt_limit'])) throw new CloudException('attempt_budget');
             $memberConfig = collect($run->payload['snapshot']['members'])->firstWhere('policy_id', $member->policy_id);
-            if (Attempt::query()->where('execution_member_id', $member->id)->count() >= ($memberConfig['attempt_limit'] ?? $service['attempt_limit']))
+            if ($charged->where('execution_member_id', $member->id)->count() >= ($memberConfig['attempt_limit'] ?? $service['attempt_limit']))
                 throw new CloudException('member_attempt_limit');
             $active = Attempt::query()->whereNotIn('status', ['rejected', 'failed', 'cancelled', 'completed', 'retained', 'released', 'cleaned'])->get();
             if ($active->whereIn('execution_member_id', $members->all())->count() >= $service['max_parallel']) throw new CloudException('parallel_budget');
@@ -505,10 +520,12 @@ class MachineFailoverNativeBridge
                 app(MachineCandidateRetry::class)->proof($attempt);
                 if (!$task?->dispatched_at) app(MachineCandidateRetry::class)->assertEnabled($member);
             } else {
-                $this->rotationProof($attempt);
+                $this->rotationProof($attempt,isset($run->payload['automatic_generation']));
                 if (!$task?->dispatched_at) {
                     if ($member->payload['planned'] ?? false) {
                         if (!$this->plannedRotation($run,$member)) throw new CloudException('operator_scope_changed');
+                    } elseif (isset($run->payload['automatic_generation'])) {
+                        $this->requireAutomaticRetry($run,Task::query()->findOrFail(Attempt::query()->findOrFail($attempt->payload['previous_attempt_id'])->task_id));
                     } else $this->rotationGate($policy->id);
                 }
             }
@@ -525,6 +542,17 @@ class MachineFailoverNativeBridge
                 app(MachineInstanceAcceptance::class)->gate($policy->id, 'allow_readiness');
             $this->source($member, $policy);
         }
+    }
+
+    private function requireAutomaticRetry(Execution $run, Task $previous): void
+    {
+        if (MachineFailoverOperatorPermit::current()?->automaticCandidate($previous) !== true || !MachineManualCredentialRetry::proven($previous))
+            throw new CloudException('original_intent_only');
+        $switch = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id',$run->service_id)
+            ->when(DB::transactionLevel() > 0, fn ($q) => $q->lockForUpdate())->first(['enabled','generation','service_revision']);
+        if (!$switch || !$switch->enabled || (int)$switch->generation !== $run->payload['automatic_generation']
+            || (int)$switch->service_revision !== $run->service_revision)
+            throw new CloudException('automatic_disabled');
     }
 
     private function rotationGate(int $policy): void
@@ -554,13 +582,13 @@ class MachineFailoverNativeBridge
         return app(MachineFailoverCredentials::class)->rotationPlan($policy,$task,$task->evidence['credential_failure'],$tried,$planned);
     }
 
-    private function rotationProof(Attempt $attempt): void
+    private function rotationProof(Attempt $attempt, bool $automatic): void
     {
         $proof = $attempt->payload['rotation'] ?? []; $previous = Attempt::query()->find($attempt->payload['previous_attempt_id'] ?? '');
         $task = $previous?->task_id ? Task::query()->find($previous->task_id) : null;
         if (!$previous || !$task || $previous->execution_member_id !== $attempt->execution_member_id || $previous->ordinal + 1 !== $attempt->ordinal
             || $previous->status !== 'rejected' || !$this->bindingCurrent($previous, $task) || !$this->definitelyRejected($task)
-            || (MachineFailoverAgentOnly::plannedForTask($task) && !MachineManualCredentialRetry::proven($task))
+            || (($automatic || MachineFailoverAgentOnly::plannedForTask($task)) && !MachineManualCredentialRetry::proven($task))
             || ($proof['from_attempt_id'] ?? null) !== $previous->id || ($proof['from_account_id'] ?? null) !== $previous->account_id
             || ($proof['failure_kind'] ?? null) !== ($task->evidence['credential_failure']['kind'] ?? null)
             || ($proof['reason'] ?? null) !== 'definite_rejection_next_credential'

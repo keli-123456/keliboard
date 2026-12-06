@@ -29,12 +29,17 @@ final class MachineFailoverChildReplacement
             $pin = $task->payload['pending_source'] ?? [];
             if (MachineManualChildReplacement::is($pin)) return; // Only the confirmed manual run may advance this task.
             if (!self::is($pin) || ($pin['member'] ?? null) !== $member->id) throw new CloudException('ownership_mismatch');
+            $retry = MachineManualCredentialRetry::proven($task);
+            if ($retry && ($sample['state'] ?? null) === 'healthy') {
+                $this->closeRecoveredRefusal($pin,$task,$sample);
+                return;
+            }
             if (!$task->dispatched_at && ($pin['generation'] !== (int)$auto->generation || ($sample['state'] ?? null) === 'healthy'
-                || in_array($task->status,['failed','cancelled'],true))) {
+                || (!$retry && in_array($task->status,['failed','cancelled'],true)))) {
                 $this->releaseUndispatched($member,$task);
                 return;
             }
-            if (in_array($task->status, ['needs_review','failed','cancelled'], true)) throw new CloudException($task->reason ?: 'candidate_not_ready');
+            if (!$retry && in_array($task->status, ['needs_review','failed','cancelled'], true)) throw new CloudException($task->reason ?: 'candidate_not_ready');
         } else {
             if (($sample['state'] ?? null) !== 'failed' || empty($sample['threshold_reached'])) return;
             $policy = Policy::query()->findOrFail($member->policy_id);
@@ -48,17 +53,62 @@ final class MachineFailoverChildReplacement
                 'first_failure' => $observation->first_failure_at, 'joined' => $member->auto_joined_at];
         }
         MachineFailoverOperatorPermit::pending($pin, function () use ($pin, $task) {
-            if (!$task) {
+            if (!$task || MachineManualCredentialRetry::proven($task)) {
                 [$policy, $member, $source, $auto] = $this->scope($pin);
                 $this->requireFailure($policy, $member, $source, $auto, $pin);
-                $plan = app(MachineFailoverCredentials::class)->selection($policy)
+                $plan = ($task ? $this->retryChoice($pin,$task) : app(MachineFailoverCredentials::class)->selection($policy))
                     + $policy->only(['machine_id','slot','region','size','image','monthly_limit_usd'])
                     + ['panel_origin' => app(ProvisionBootstrap::class)->configuredOrigin(), 'authorized_keys' => []];
-                $id = app(MachineProvisionService::class)->queuePendingSource($plan, $pin)['id'];
+                $id = app(MachineProvisionService::class)->queuePendingSource($plan, $pin, $task?->id)['id'];
                 $task = Task::query()->findOrFail($id);
             }
             app(MachineFailoverPendingSource::class)->progress($task, $pin);
         });
+    }
+
+    private function closeRecoveredRefusal(array $pin, Task $task, array $sample): void
+    {
+        DB::transaction(function () use ($pin,$task,$sample) {
+            [$policy,$member,$source] = $this->scope($pin,true);
+            $old = Task::query()->lockForUpdate()->findOrFail($task->id);
+            $obs = Observation::query()->where('policy_id',$policy->id)->where('policy_revision',$policy->revision)->latest('id')->first();
+            if ($member->auto_task_id !== $old->id || !MachineIntentJson::same($old->payload['pending_source'] ?? [],$pin)
+                || !MachineManualCredentialRetry::proven($old) || !$obs || $obs->id !== ($sample['id'] ?? null)
+                || $obs->state !== 'healthy' || $obs->valid_until < now()->timestamp || $obs->context_key !== $pin['context']
+                || $obs->installation_id !== $source->installation_id || $obs->checked_at <= $pin['first_failure']) return;
+            $member->auto_task_id = null;
+            $member->save();
+        });
+    }
+
+    public function retryChoice(array $pin, Task $old): array
+    {
+        [$policy,$member] = $this->scope($pin);
+        $credentials = app(MachineFailoverCredentials::class);
+        if ($member->auto_task_id !== $old->id || MachineManualChildReplacement::is($pin)
+            || MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true) throw new CloudException('original_intent_only');
+        $tried = $this->rejectedChain($policy,$pin,$old);
+        $choice=$credentials->rotationPlan($policy,$old,$old->evidence['credential_failure'],$tried);
+        if ($choice['action'] !== 'rotate') throw new CloudException('credential_group_exhausted');
+        $plan=$credentials->context($policy,$old);
+        $plan['account_id']=$choice['next_account_id'];
+        $plan['credential_pool']['account_revision']=$choice['next_account_revision'];
+        return $plan;
+    }
+
+    private function rejectedChain(Policy $policy, array $pin, Task $old): array
+    {
+        $credentials = app(MachineFailoverCredentials::class);
+        $tried = [];
+        for ($row=$old; ; $row=Task::query()->findOrFail($parent)) {
+            if (count($tried)>=20 || in_array($row->account_id,$tried,true) || !MachineManualCredentialRetry::proven($row)
+                || !MachineIntentJson::same($row->payload['pending_source'] ?? [],$pin) || !$credentials->owns($policy,$row))
+                throw new CloudException('original_intent_only');
+            $credentials->assertPlan($row->payload['plan']);
+            $tried[]=$row->account_id;
+            if (!($parent=$row->payload['auto_child_previous'] ?? null)) break;
+        }
+        return $tried;
     }
 
     public function releaseStoppedManual(array $pin, Task $task): void
@@ -149,8 +199,9 @@ final class MachineFailoverChildReplacement
         $plan = $task->payload['plan'];
         if (!MachineIntentJson::same($task->payload['pending_source'] ?? [], $pin) || $task->slot !== $policy->slot
             || $task->machine_id !== $policy->machine_id || $task->admin_id !== $pin['admin'] || !$task->installation_id
-            || $task->installation_id === $source->installation_id || ($bind ? $member->auto_task_id !== ($task->payload['manual_child_previous'] ?? null) : $member->auto_task_id !== $task->id)
+            || $task->installation_id === $source->installation_id || ($bind ? $member->auto_task_id !== ($task->payload['manual_child_previous'] ?? $task->payload['auto_child_previous'] ?? null) : $member->auto_task_id !== $task->id)
             || (isset($task->payload['manual_child_previous']) && !MachineManualChildReplacement::is($pin))
+            || (isset($task->payload['auto_child_previous']) && MachineManualChildReplacement::is($pin))
             || !app(MachineFailoverCredentials::class)->owns($policy,$task) || $plan['authorized_keys'] !== [] || $plan['source_ref'] !== []
             || ($plan['create_ipv6'] ?? true) !== ($policy->create_ipv6 ?? true)
             || $plan['machine_id'] !== $policy->machine_id || $plan['slot'] !== $policy->slot
@@ -158,12 +209,17 @@ final class MachineFailoverChildReplacement
             throw new CloudException('initial_source_scope_changed');
         if ($bind || ($lock && !$task->dispatched_at)) {
             $manual = MachineManualChildReplacement::is($pin);
+            if ($parent = $task->payload['auto_child_previous'] ?? null) {
+                $tried=$this->rejectedChain($policy,$pin,Task::query()->lockForUpdate()->findOrFail($parent));
+                if (in_array($task->account_id,$tried,true)) throw new CloudException('original_intent_only');
+            }
             if (!$manual) $this->requireFailure($policy,$member,$source,$auto,$pin);
             $ownership = app(MachineInstanceOwnership::class);
             $ownership->assertExclusive($policy);
             if (!$manual && app(MachineProvisionLimits::class)->policyReached($policy,$task->id)) throw new CloudException('daily_budget_reached');
             $accounts = app(MachineCloudCredentialHealth::class)->sameAccountIds(\App\Models\MachineCloudAccount::query()->findOrFail($task->account_id));
-            $last = Task::query()->whereIn('account_id',$accounts)->where('id','!=',$task->id)->max('dispatched_at');
+            $last = Task::query()->whereIn('account_id',$accounts)->where('id','!=',$task->id)
+                ->whereNotIn('id',app(MachineProvisionLimits::class)->absentInEpisode($policy))->max('dispatched_at');
             if ($last && $last + $policy->cooldown_seconds > time()) throw new CloudException('cooldown_active');
             // Current reads after taking the service lock, even under MySQL REPEATABLE READ.
             $others = Member::query()->where('service_id',$svc->id)->where('id','!=',$member->id)

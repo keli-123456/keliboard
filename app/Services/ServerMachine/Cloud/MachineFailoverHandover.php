@@ -152,7 +152,7 @@ final class MachineFailoverHandover
                 $attempt = $attempts->last();
                 if ($member->phase !== 'completed' || !$attempt || $member->attempt_id !== $attempt->id) return false;
                 if ($attempts->count() > 1) {
-                    if (!($member->payload['planned'] ?? false)) return false;
+                    if (!($member->payload['planned'] ?? false) && !isset($run->payload['automatic_generation'])) return false;
                     foreach ($attempts->slice(0,-1) as $index => $prior) {
                         $next = $attempts[$index+1];
                         $old = Task::query()->useWritePdo()->find($prior->task_id);
@@ -199,7 +199,8 @@ final class MachineFailoverHandover
                         if (isset($run->payload['manual_child'])) {
                             if (!MachineIntentJson::same($task->payload['pending_source'] ?? [],$run->payload['manual_child'])
                                 || $task->account_id !== $attempt->account_id || !MachineManualCredentialRetry::proven($task)) return false;
-                        } elseif (!app(MachineFailoverNativeBridge::class)->definitelyRejected($task)) return false;
+                        } elseif (!app(MachineFailoverNativeBridge::class)->definitelyRejected($task)
+                            || (isset($run->payload['automatic_generation']) && !MachineManualCredentialRetry::proven($task))) return false;
                         $result = 'confirmed_rejected';
                     }
                 }

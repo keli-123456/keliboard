@@ -689,11 +689,20 @@ trait TestsHandoverDispatch
     {
         return ['follow successor' => [false, false], 'disable committed run' => [true, false],
             'automatic member limit' => [false, true], 'enrolled anchor with inherited dual-stack peer' => [false,false,true],
-            'dual-stack peer address collision' => [false,false,true,true]];
+            'dual-stack peer address collision' => [false,false,true,true],
+            'auto retries absent instance with one candidate slot'=>[false,false,false,false,'reject'],
+            'auto retries a denied preflight without posting on the first credential'=>[false,false,false,false,'preflight_once'],
+            'auto exhausts the pool without recycling'=>[false,false,false,false,'reject_all'],
+            'auto waits on throttle'=>[false,false,false,false,'rate'],
+            'auto keeps candidate discovered after refusal'=>[false,false,false,false,'reject_but_found'],
+            'auto disabled between credentials'=>[false,false,false,false,'disable_after_refusal'],
+            'auto does not reuse an invalidated no-create receipt'=>[false,false,false,false,'changed_receipt'],
+            'auto cannot rotate on an empty scan after timeout'=>[false,false,false,false,'unknown_absent'],
+            'auto cannot rotate on partial refusal readback'=>[false,false,false,false,'reject_check_partial']];
     }
 
     #[DataProvider('automaticCases')]
-    public function test_service_auto_requires_fresh_failures_and_tracks_the_accepted_successor(bool $disableInFlight, bool $dailyLimit, bool $paired=false, bool $collision=false): void
+    public function test_service_auto_requires_fresh_failures_and_tracks_the_accepted_successor(bool $disableInFlight, bool $dailyLimit, bool $paired=false, bool $collision=false,string $refusal=''): void
     {
         $base = time() - 31;
         $this->fixtures = [$this->fixture(2, sampleAge: 48)];
@@ -833,10 +842,38 @@ trait TestsHandoverDispatch
         Bus::assertDispatchedTimes(MachineFailoverOperatorRunJob::class, 1);
         Bus::assertNotDispatched(MachineFailoverRunJob::class);
         $job = Bus::dispatched(MachineFailoverOperatorRunJob::class)->sole();
+        $this->mode=in_array($refusal,['disable_after_refusal','changed_receipt'],true) ? 'reject' : $refusal;
         $job->handle($this->runner()); $job->handle($this->runner());
-        self::assertCount(1, $this->posts, json_encode(app(MachineFailoverNativeBridge::class)->report($run->id, $this->admin->id)));
+        self::assertCount($refusal==='preflight_once' ? 0 : 1, $this->posts, json_encode(app(MachineFailoverNativeBridge::class)->report($run->id, $this->admin->id)));
         self::assertSame(0, $this->dnsWrites);
-        $task = $this->task(); $ip = $task->public_ips[0]; $target = ['id' => $run->id];
+        $target = ['id' => $run->id];
+        if ($refusal !== '') {
+            $first=$this->task();
+            self::assertSame(1,$run->payload['snapshot']['service']['attempt_limit']);
+            if ($refusal==='rate') self::assertGreaterThan(time(),$first->next_check_at);
+            if ($refusal==='disable_after_refusal') self::assertFalse($set(3,false)['enabled']);
+            if ($refusal==='changed_receipt') {
+                self::assertTrue(\App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::proven($first));
+                $first->update(['evidence'=>array_replace($first->evidence,['manual_no_create'=>str_repeat('0',64)])]);
+            }
+            for ($i=0;$i<3;$i++) $this->operatorTick($target);
+            if (!in_array($refusal,['reject','reject_all','preflight_once'],true)) {
+                self::assertCount(1,$this->posts); self::assertSame($first->id,$this->task()->id);
+                self::assertSame($refusal==='disable_after_refusal',\App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::proven($first->fresh()));
+                if ($refusal==='reject_but_found') { self::assertCount(1,$this->remote); self::assertNotNull($first->fresh()->external_id); }
+                self::assertSame(0,$this->dnsWrites);
+                return;
+            }
+            self::assertTrue(\App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::proven($first->fresh()));
+            $posted=$refusal==='preflight_once' ? 1 : 2;
+            self::assertCount($posted,$this->posts,json_encode(app(MachineFailoverNativeBridge::class)->report($run->id,$this->admin->id)));
+            self::assertCount($posted,array_unique(array_column($this->posts,0)));
+            self::assertNotSame($first->account_id,$this->task()->account_id);
+            self::assertEqualsCanonicalizing(array_column($source['accounts'],'id'),[$first->account_id,$this->task()->account_id]);
+            self::assertCount($refusal==='reject_all' ? 0 : 1,$this->remote);
+            if ($refusal==='reject_all') { self::assertSame(0,$this->dnsWrites); return; }
+        }
+        $task = $this->task(); $ip = $task->public_ips[0];
         Carbon::setTestNow(); $base = time();
         self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
         $task->refresh()->fill(['dispatched_at' => $base - 15])->save();
@@ -851,7 +888,8 @@ trait TestsHandoverDispatch
             return;
         }
         self::assertSame('completed', $target['status'], json_encode($target));
-        self::assertSame(1, $this->dnsWrites); self::assertCount(1, $this->posts);
+        self::assertSame(1, $this->dnsWrites); self::assertCount($refusal==='reject' ? 2 : 1, $this->posts);
+        if ($refusal==='reject') self::assertNull(Grant::query()->sole()->writer_slot);
         if ($paired) {
             self::assertSame($untouched,array_intersect_key($this->records,$untouched));
             self::assertSame($ip,$this->records[ManagedRecord::query()->whereNotNull('active_service_id')->sole()->payload['pin']['id']]['Value']);
