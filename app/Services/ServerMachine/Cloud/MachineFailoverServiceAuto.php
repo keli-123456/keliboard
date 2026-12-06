@@ -10,6 +10,7 @@ use App\Models\MachineFailoverHandoverGrant;
 use App\Models\MachineFailoverMember;
 use App\Models\MachineFailoverObservation;
 use App\Models\MachineFailoverPlan;
+use App\Models\MachineFailoverPolicy;
 use App\Models\MachineFailoverService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -129,6 +130,8 @@ final class MachineFailoverServiceAuto
                 && hash_equals((string) $row->context_hash, $this->registry->fingerprint($snapshot));
             $observer = app(MachineFailoverObserver::class);
             $qualified = [];
+            $retries = [];
+            $deferred = [];
             if ($scopeVerified) {
                 try { app(MachineFailoverMemberDns::class)->syncTtls($snapshot,$row); }
                 catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
@@ -146,7 +149,13 @@ final class MachineFailoverServiceAuto
                     try {
                         $sample = MachineFailoverAcceptedReports::forObservation($child->policy_id,
                             fn () => $observer->observeRegistered($child->policy_id));
-                        if ($scopeVerified) app(MachineFailoverChildReplacement::class)->advance($child, $row, $sample);
+                        if ($scopeVerified) {
+                            $proof = !$child->auto_task_id && !empty($sample['threshold_reached'])
+                                ? app(MachineCandidateRetry::class)->lastAutomatic(MachineFailoverPolicy::findOrFail($child->policy_id)) : null;
+                            if (!$proof) app(MachineFailoverChildReplacement::class)->advance($child, $row, $sample);
+                            elseif (!app(MachineCandidateRetry::class)->cooling($proof)) $deferred[] = [$proof['confirmed_at'], $child, $sample];
+                            else $reason ??= 'replacement_cooldown';
+                        }
                     } catch (CloudException $error) {
                         $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
                     }
@@ -170,6 +179,8 @@ final class MachineFailoverServiceAuto
                 }
                 if (($sample['state'] ?? null) !== 'failed' || empty($sample['threshold_reached'])) continue;
                 $qualified[] = $member['policy_id'];
+                $prior = app(MachineCandidateRetry::class)->lastAutomatic(MachineFailoverPolicy::findOrFail($member['policy_id']));
+                if ($prior) $retries[$member['policy_id']] = $prior;
             }
             if (!$scopeVerified) {
                 // Observe the saved roster, but never execute with a ticket from before the edit.
@@ -179,15 +190,32 @@ final class MachineFailoverServiceAuto
             if ($qualified && !(Schema::hasColumn('v2_machine_failover_member','auto_task_id')
                 && MachineFailoverMember::query()->where('service_id',$service)->whereNotNull('auto_task_id')->exists())
                 && !MachineFailoverExecution::query()->where('service_id', $row->service_id)->where('status', 'running')->exists()) {
-                $report = app(MachineFailoverShadow::class)->report($service, (int) $row->service_revision, (int) $row->admin_id);
+                $report = app(MachineFailoverShadow::class)->report($service, (int) $row->service_revision, (int) $row->admin_id, false, $retries);
                 foreach ($report['members'] as $member) {
                     if (!in_array($member['policy_id'], $qualified, true)) continue;
                     if ($member['decision'] !== 'would_replace') { $reason ??= $member['blockers'][0] ?? null; continue; }
                     $plan = app(MachineFailoverTriggerPreview::class)->qualifiedPlan($member);
                     if (!$plan || !$this->freshEpisode($plan, $row, $member['source']['required_failures'])) continue;
-                    app(MachineFailoverNativeBridge::class)->startAutomatic($service, $generation, $plan->id);
+                    $deferred[] = [$retries[$member['policy_id']]['confirmed_at'] ?? 0, null, $plan];
+                    break;
+                }
+            }
+            // Only re-enter after untried members have had their turn, oldest cleanup first.
+            usort($deferred, fn ($a, $b) => $a[0] <=> $b[0]);
+            foreach ($deferred as [, $child, $decision]) {
+                try {
+                    if ($child === null) {
+                        app(MachineFailoverNativeBridge::class)->startAutomatic($service, $generation, $decision->id);
+                    } else {
+                        app(MachineFailoverChildReplacement::class)->advance($child, $row, $decision);
+                    }
                     $reason = null;
                     break;
+                } catch (CloudException $error) {
+                    $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
+                    // Do not try a different member after ambiguous dispatch or cleanup.
+                    if (!in_array($error->getMessage(), ['daily_budget_reached','credential_group_daily_budget',
+                        'credential_capacity_full','cooldown_active','replacement_cooldown'], true)) break;
                 }
             }
         } catch (CloudException $error) {
@@ -263,6 +291,8 @@ final class MachineFailoverServiceAuto
     {
         $sample = MachineFailoverObservation::query()->find($plan->observation_id);
         if (!$sample || !$sample->first_failure_at || $threshold < 1) return false;
+        $prior = app(MachineCandidateRetry::class)->lastAutomatic(MachineFailoverPolicy::findOrFail($plan->policy_id));
+        if ($prior && (app(MachineCandidateRetry::class)->cooling($prior) || $sample->first_failure_at <= $prior['confirmed_at'])) return false;
         return MachineFailoverObservation::query()->where('policy_id', $plan->policy_id)->where('policy_revision', $plan->policy_revision)
             ->where('context_key', $sample->context_key)->where('first_failure_at', $sample->first_failure_at)->where('state', 'failed')
             ->where('checked_at', '>', $row->changed_at)->distinct()->count('checked_at') >= $threshold;

@@ -688,6 +688,7 @@ trait TestsHandoverDispatch
     public static function automaticCases(): array
     {
         return ['follow successor' => [false, false], 'disable committed run' => [true, false],
+            'automatic anchor yields after confirmed cleanup' => [false,false,false,false,'',true],
             'automatic member limit' => [false, true], 'enrolled anchor with inherited dual-stack peer' => [false,false,true],
             'dual-stack peer address collision' => [false,false,true,true],
             'auto retries absent instance with one candidate slot'=>[false,false,false,false,'reject'],
@@ -702,7 +703,7 @@ trait TestsHandoverDispatch
     }
 
     #[DataProvider('automaticCases')]
-    public function test_service_auto_requires_fresh_failures_and_tracks_the_accepted_successor(bool $disableInFlight, bool $dailyLimit, bool $paired=false, bool $collision=false,string $refusal=''): void
+    public function test_service_auto_requires_fresh_failures_and_tracks_the_accepted_successor(bool $disableInFlight, bool $dailyLimit, bool $paired=false, bool $collision=false,string $refusal='',bool $cleanup=false): void
     {
         $base = time() - 31;
         $this->fixtures = [$this->fixture(2, sampleAge: 48)];
@@ -877,6 +878,32 @@ trait TestsHandoverDispatch
         Carbon::setTestNow(); $base = time();
         self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
         $task->refresh()->fill(['dispatched_at' => $base - 15])->save();
+        if ($cleanup) {
+            $this->retryClock = new class extends \App\Services\ServerMachine\Cloud\MachineCandidateRetry {
+                public int $at;
+                protected function clock(): int { return $this->at; }
+            };
+            app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
+            $this->retryClock->at = $base;
+            foreach ([-10,-9,-8] as $i) $this->report($source,$task,$ip,false,$base+$i,true,uptime:110+$i);
+            $this->operatorTick($target);
+            $this->report($source,$task,$ip,false,$base-2,true,uptime:108);
+            $result = $this->operatorTick($target);
+            self::assertSame('confirming_candidate_cleanup',$result['members'][0]['phase'],json_encode($result));
+            $this->operatorTick($target);
+            self::assertNotNull(Grant::query()->sole()->writer_slot);
+            $this->retryClock->at += 10;
+            $result = $this->operatorTick($target);
+            self::assertSame('cancelled',$result['status'],json_encode($result));
+            self::assertNull(Grant::query()->sole()->writer_slot);
+            self::assertSame('candidate_cleaned',Grant::query()->sole()->closure_receipt['result']);
+            $tick();
+            self::assertSame(1,Execution::query()->count());
+            self::assertSame(1,$this->candidateDeletes);
+            self::assertCount(1,$this->posts);
+            self::assertSame(0,$this->dnsWrites);
+            return;
+        }
         foreach ([-8, -7, -6] as $i) $this->report($source, $task, $ip, $i !== -6, $base + $i, true, uptime: 110 + $i);
         $this->operatorTick($target); self::assertSame(0, $this->dnsWrites);
         $this->report($source, $task, $ip, true, $base - 5, true, uptime: 105);

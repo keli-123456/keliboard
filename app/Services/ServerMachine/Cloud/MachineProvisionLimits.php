@@ -91,6 +91,10 @@ class MachineProvisionLimits
             ? Attempt::query()->whereIn('task_id', $tasks->pluck('id'))->get()->keyBy('task_id') : collect();
         foreach ($tasks as $task) {
             $attempt = $attempts->get($task->id);
+            if (!$attempt && $task->status === 'failed' && $task->reason === 'candidate_ipv4_unreachable') {
+                app(MachineCandidateRetry::class)->confirmedChild($task);
+                continue;
+            }
             if ($attempt?->status === 'cleaned') {
                 // A terminal status alone cannot release capacity: verify the sealed two-read cleanup proof.
                 app(MachineCandidateRetry::class)->confirmed($attempt, $task);

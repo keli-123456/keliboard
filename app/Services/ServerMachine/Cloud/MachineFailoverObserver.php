@@ -115,6 +115,11 @@ class MachineFailoverObserver
                 if ($sample['state'] === 'failed') {
                     $continuous = $same && $previous->state === 'failed' && $previous->checked_at < $sample['checked_at']
                         && $sample['checked_at'] - $previous->checked_at <= $sample['interval'] * 2 + 10;
+                    // Only a sealed cleanup can split a continuing outage into a new automatic intent.
+                    if ($operator && $continuous) {
+                        $cutoff = app(MachineCandidateRetry::class)->lastAutomatic($policy)['confirmed_at'] ?? 0;
+                        if ($previous->first_failure_at <= $cutoff && $sample['checked_at'] > $cutoff) $continuous = false;
+                    }
                     $count = $continuous ? min(1000000, $previous->consecutive_failures + 1) : 1;
                     $firstFailure = $continuous ? $previous->first_failure_at : $sample['checked_at'];
                 }

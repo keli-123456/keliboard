@@ -81,7 +81,12 @@ final class MachineFailoverPendingSource
         if (MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true) throw new CloudException('initial_source_not_authorized');
         $this->assertTask($task, $pin);
         app(MachineProvisionService::class)->process($task->id);
-        if ($task->refresh()->status === 'awaiting_acceptance') $this->ready($task, $pin);
+        $task->refresh();
+        if ($task->status === 'awaiting_acceptance') $this->ready($task, $pin);
+        elseif (($pin['operation'] ?? null) === MachineFailoverChildReplacement::MODE
+            && $task->status === 'waiting_ipv4_probe') {
+            app(MachineCandidateRetry::class)->advanceChild($task, $pin);
+        }
     }
 
     public static function slot(array $pin): string { return self::SLOT_PREFIX . $pin['id']; }
@@ -188,6 +193,7 @@ final class MachineFailoverPendingSource
         foreach (['provider','region','size','image'] as $key)
             if ($plan[$key] !== $template[$key]) throw new CloudException('initial_source_scope_changed');
         if ($bind || ($lock && !$task->dispatched_at)) {
+            app(MachineCandidateRetry::class)->assertCleanupClear($svc->id);
             $others = array_diff(array_column($svc->pending_members, 'first_task_id'), [$task->id]);
             $rotations = Schema::hasColumn('v2_machine_failover_member','auto_task_id')
                 ? MachineFailoverMember::query()->where('service_id',$svc->id)->whereNotNull('auto_task_id')->count() : 0;

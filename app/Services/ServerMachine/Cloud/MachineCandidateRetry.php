@@ -14,6 +14,7 @@ use App\Services\ServerMachine\MachineEntryProbe;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 // Persisted cleanup intent precedes DELETE. Recovery only reads back that exact resource.
 class MachineCandidateRetry
@@ -54,6 +55,49 @@ class MachineCandidateRetry
         return isset($attempt->payload[self::KEY]['delete_dispatched_at']);
     }
 
+    public function pendingChild(Task $task): bool
+    {
+        return isset($task->payload['auto_candidate_cleanup']['delete_dispatched_at']);
+    }
+
+    // Even services with spare parallel capacity must not create through an uncertain DELETE.
+    public function assertCleanupClear(int $service): void
+    {
+        if (Schema::hasColumn('v2_machine_failover_member','auto_task_id')) {
+            $ids = \App\Models\MachineFailoverMember::query()->where('service_id',$service)->whereNotNull('auto_task_id')
+                ->lockForUpdate()->pluck('auto_task_id');
+            foreach ($ids as $id) {
+                $task = Task::query()->lockForUpdate()->find($id);
+                if (!$task || $this->pendingChild($task)) throw new CloudException('candidate_cleanup_unconfirmed');
+            }
+        }
+        if (!Schema::hasTable('v2_machine_failover_attempt')) return;
+        $members = Member::query()->whereIn('execution_id',Execution::query()->where('service_id',$service)->select('id'));
+        foreach (Attempt::query()->whereIn('execution_member_id',$members->select('id'))
+            ->whereNotIn('status',['cleaned','completed','released','rejected'])->lockForUpdate()->get() as $attempt) {
+            if ($this->pending($attempt)) throw new CloudException('candidate_cleanup_unconfirmed');
+        }
+    }
+
+    public function cooling(array $proof): bool
+    {
+        return $this->clock() < $proof['retry_at'];
+    }
+
+    public function lastAutomatic(Policy $policy): ?array
+    {
+        $task = Task::query()->useWritePdo()->where('machine_id', $policy->machine_id)->where('slot', $policy->slot)
+            ->where('reason', 'candidate_ipv4_unreachable')->latest('finished_at')->first();
+        if (!$task) return null;
+        if ($this->pendingChild($task)) $proof = $this->confirmedChild($task);
+        elseif ($id = $task->payload['coordinated_attempt'] ?? null) {
+            $attempt = Attempt::query()->findOrFail($id);
+            if (!isset($attempt->payload[self::KEY]['auto_policy'])) return null;
+            $proof = $this->confirmed($attempt, $task);
+        } else return null;
+        return ($proof['auto_policy'] ?? null) === $policy->id ? $proof : null;
+    }
+
     public function originalDelete(Attempt $attempt, Task $task): array
     {
         $journal = $attempt->payload[self::KEY] ?? [];
@@ -71,14 +115,31 @@ class MachineCandidateRetry
             if ($this->pending($attempt)) throw new CloudException('candidate_retry_disabled');
             return null;
         }
-        $lock = Cache::lock('machine-cloud:account:' . $task->account_id, 120);
+        return $this->cleanup($attempt, $task, $policy, $member, $run);
+    }
+
+    public function advanceChild(Task $task, array $pin): void
+    {
+        if (($pin['operation'] ?? null) !== MachineFailoverChildReplacement::MODE
+            || MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true)
+            throw new CloudException('candidate_retry_disabled');
+        $this->cleanup(null, $task, Policy::query()->findOrFail($pin['policy']), null, null);
+    }
+
+    // Automatic children have no native attempt. The encrypted task owns their journal.
+    private function cleanup(?Attempt $attempt, Task $task, Policy $policy, ?Member $member, ?Execution $run): ?string
+    {
+        $key = 'machine-cloud:account:' . $task->account_id;
+        $lock = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::lock($key, 120) : Cache::lock($key, 120);
         try { $lock->block(2); }
         catch (LockTimeoutException) { throw new CloudException('account_reserved'); }
         try {
-            $attempt->refresh(); $task->refresh();
-            $journal = $attempt->payload[self::KEY] ?? [];
-            if (!$this->pending($attempt) && ($task->bootstrap_state !== 'succeeded' || $task->status !== 'waiting_ipv4_probe')) {
-                if ($journal) $this->save($attempt, ['state' => 'observing', 'failures' => 0,
+            $attempt?->refresh(); $task->refresh();
+            $journal = $attempt ? ($attempt->payload[self::KEY] ?? []) : ($task->payload['auto_candidate_cleanup'] ?? []);
+            if (!$attempt && $task->status !== 'waiting_ipv4_probe') return null;
+            if (!$attempt && ($journal['state'] ?? null) === 'confirmed') throw new CloudException('candidate_cleanup_unconfirmed');
+            if (!isset($journal['delete_dispatched_at']) && ($task->bootstrap_state !== 'succeeded' || $task->status !== 'waiting_ipv4_probe')) {
+                if ($journal) $this->save($attempt, $task, ['state' => 'observing', 'failures' => 0,
                     'last_checked_at' => $journal['last_checked_at'] ?? 0]);
                 return null;
             }
@@ -90,37 +151,42 @@ class MachineCandidateRetry
             if (!isset($journal['delete_dispatched_at'])) {
                 if ($task->status !== 'waiting_ipv4_probe' || $task->bootstrap_state !== 'succeeded') return null;
                 $journal = $this->observe($journal, $task, $run, $policy);
-                $this->save($attempt, $journal);
+                $this->save($attempt, $task, $journal);
                 if (($journal['failures'] ?? 0) < $policy->failure_threshold) return null;
-                app(MachineFailoverNativeBridge::class)->assertDns($task, false);
+                if ($attempt) app(MachineFailoverNativeBridge::class)->assertDns($task, false);
                 $client = app(MachineCandidateCleanupClient::class);
                 $snapshot = $client->inspect($task);
                 if ($snapshot === null) throw new CloudException('candidate_cleanup_identity_missing');
                 if (!MachineIntentJson::same($this->identity($task), $this->identity($task->fresh())))
                     throw new CloudException('candidate_cleanup_identity_changed');
-                $this->guard($attempt->fresh(), $task->fresh(), $member, $run, $policy);
+                $this->guard($attempt?->fresh(), $task->fresh(), $member, $run, $policy);
                 $journal = $this->observe($journal, $task, $run, $policy);
-                $this->save($attempt, $journal);
+                $this->save($attempt, $task, $journal);
                 if (($journal['failures'] ?? 0) < $policy->failure_threshold) return 'checking_ipv4';
                 $observed = $journal;
                 // A crash after this write must never dispatch a second delete or a new create.
                 $journal += ['identity' => $this->identity($task), 'delete_dispatched_at' => $this->clock(),
                     'retry_after_seconds' => $policy->cooldown_seconds];
                 $journal['state'] = 'confirming'; $journal['absent_at'] = [];
-                $this->save($attempt, $journal);
-                $this->guard($attempt->fresh(), $task->fresh(), $member, $run, $policy);
+                $this->save($attempt, $task, $journal);
+                $this->guard($attempt?->fresh(), $task->fresh(), $member, $run, $policy);
                 $dispatchReady = false;
                 try {
-                    $client->delete($task, function () use ($attempt, $task, $member, $run, $policy, &$dispatchReady) {
-                        $this->guard($attempt->fresh(), $task->fresh(), $member, $run, $policy);
-                        app(MachineFailoverNativeBridge::class)->assertDns($task->fresh(), false);
-                        $this->failureCurrent($attempt->fresh()->payload[self::KEY], $task->fresh(), $run, $policy);
+                    $client->delete($task, function () use ($attempt, $task, $member, $run, $policy, $journal, &$dispatchReady) {
+                        $current = $task->fresh();
+                        $latest = $attempt?->fresh();
+                        $this->guard($latest, $current, $member, $run, $policy);
+                        $intent = $latest ? ($latest->payload[self::KEY] ?? null) : ($current->payload['auto_candidate_cleanup'] ?? null);
+                        if (!MachineIntentJson::same($intent, $journal) || $current->deadline_at <= $this->clock())
+                            throw new CloudException('candidate_cleanup_scope_changed');
+                        if ($attempt) app(MachineFailoverNativeBridge::class)->assertDns($current, false);
+                        $this->failureCurrent($journal, $current, $run, $policy);
                         $dispatchReady = true;
                     });
                 } catch (LockTimeoutException $error) {
                     if ($dispatchReady) throw $error;
                     // The adapter could not enter its identity lock: no DELETE was sent.
-                    $this->save($attempt, $observed);
+                    $this->save($attempt, $task, $observed);
                     return 'checking_ipv4';
                 } catch (CloudException $error) {
                     $journal['first_error'] ??= $this->reason($error);
@@ -129,11 +195,11 @@ class MachineCandidateRetry
                             'state' => 'candidate_delete_aborted', 'reason' => $this->reason($error), 'created_at' => $this->clock()]);
                         $journal = ['state' => 'observing', 'failures' => 0, 'last_checked_at' => $journal['last_checked_at'],
                             'first_error' => $journal['first_error']];
-                        $this->save($attempt, $journal);
+                        $this->save($attempt, $task, $journal);
                         if ($error->getMessage() === 'candidate_failure_no_longer_current') return 'checking_ipv4';
                         throw $error;
                     }
-                    $this->save($attempt, $journal);
+                    $this->save($attempt, $task, $journal);
                 }
                 return 'confirming_candidate_cleanup';
             }
@@ -144,30 +210,39 @@ class MachineCandidateRetry
                 $journal['first_error'] ??= $this->reason($error);
                 $journal['absent_at'] = []; $journal['next_check_at'] = $this->clock() + max(self::READBACK_GAP,
                     $error instanceof CloudRequestFailure ? (int) ($error->decision['cooldown_seconds'] ?? 0) : 0);
-                $this->save($attempt, $journal); return 'confirming_candidate_cleanup';
+                $this->save($attempt, $task, $journal); return 'confirming_candidate_cleanup';
             }
-            $this->guard($attempt->fresh(), $task->fresh(), $member, $run, $policy);
+            $this->guard($attempt?->fresh(), $task->fresh(), $member, $run, $policy);
             if ($snapshot !== null) $journal['absent_at'] = [];
             else $journal['absent_at'][] = $this->clock();
             $journal['next_check_at'] = $this->clock() + self::READBACK_GAP;
             if (count($journal['absent_at']) >= 2) {
                 $journal['state'] = 'confirmed'; $journal['confirmed_at'] = $this->clock();
                 $journal['retry_at'] = $this->clock() + $journal['retry_after_seconds'];
+                if (!$attempt || isset($run->payload['automatic_generation'])) $journal['auto_policy'] = $policy->id;
                 $journal['seal'] = $this->seal($journal);
                 DB::transaction(function () use ($attempt, $task, $journal) {
-                    $this->save($attempt, $journal);
-                    $attempt->status = 'cleaned'; $attempt->save();
+                    $this->save($attempt, $task, $journal);
                     $task->fill(['status' => 'failed', 'reason' => 'candidate_ipv4_unreachable', 'finished_at' => $this->clock()])->save();
+                    if ($attempt) {
+                        $attempt->status = 'cleaned'; $attempt->save();
+                    } else {
+                        $this->confirmedChild($task->refresh());
+                        $pin = $task->payload['pending_source'];
+                        if (\App\Models\MachineFailoverMember::query()->whereKey($pin['member'])->where('service_id',$pin['service'])
+                            ->where('auto_task_id',$task->id)->update(['auto_task_id'=>null]) !== 1)
+                            throw new CloudException('candidate_cleanup_scope_changed');
+                    }
                     DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $task->id, 'state' => 'candidate_cleanup_confirmed',
                         'reason' => 'candidate_ipv4_unreachable', 'created_at' => $this->clock()]);
                 });
                 return 'candidate_retry_cooldown';
             }
-            $this->save($attempt, $journal); return 'confirming_candidate_cleanup';
+            $this->save($attempt, $task, $journal); return 'confirming_candidate_cleanup';
         } finally { $lock->release(); }
     }
 
-    private function observe(array $journal, Task $task, Execution $run, Policy $policy): array
+    private function observe(array $journal, Task $task, ?Execution $run, Policy $policy): array
     {
         $machine = ServerMachine::query()->findOrFail($task->machine_id);
         $inventory = app(MachineAddressInventory::class);
@@ -175,13 +250,19 @@ class MachineCandidateRetry
         $probeService = app(MachineEntryProbe::class); $config = $probeService->configuration();
         $probe = $probeService->normalizeReport($row['entry_probe'] ?? null);
         $snapshot = $inventory->probes([$task->installation_id => $row], $this->clock())[$task->installation_id] ?? [];
-        $runtime = $row['runtime'] ?? []; $release = $run->payload['release'];
+        $runtime = $row['runtime'] ?? [];
+        $release = $run ? $run->payload['release'] : \App\Models\ServerMachineRelease::query()
+            ->where('component', 'kelinode-rs')->where('platform', 'linux-x86_64')
+            ->where('status', \App\Models\ServerMachineRelease::STATUS_ACTIVE)
+            ->where('version', $runtime['version'] ?? '')->where('binary_sha256', $runtime['binary_sha256'] ?? '')
+            ->first(['version','binary_sha256']);
         $health = app(MachineCloudHealth::class)->snapshot(new MachineCloudResource(['machine_id' => $task->machine_id,
             'installation_id' => $task->installation_id, 'machine_authority' => $task->machine_authority, 'public_ips' => $task->public_ips]), $task->dispatched_at);
         $ips = array_values(array_filter($task->public_ips ?? [], fn ($ip) => !str_contains($ip, ':')));
         $agentOnly = MachineFailoverAgentOnly::forTask($task);
         $valid = $health['ready'] && $health['nodes'] === ($agentOnly ? 'not_bound' : 'fresh')
-            && (!$agentOnly || MachineFailoverAgentOnly::consecutive($row, $task->dispatched_at, $this->clock(), $ips))
+            && $release !== null
+            && (($run && !$agentOnly) || MachineFailoverAgentOnly::consecutive($row, $task->dispatched_at, $this->clock(), $ips, $agentOnly))
             && $config['enabled'] && $probe !== null
             && ($snapshot['address_installation_id'] ?? null) === $task->installation_id
             && ($snapshot['valid_until'] ?? 0) >= $this->clock() && ($snapshot['checked_at'] ?? 0) > $task->dispatched_at
@@ -206,16 +287,27 @@ class MachineCandidateRetry
             'threshold' => $policy->failure_threshold, 'source_ip' => $ips[0], 'probe_revision' => $config['revision']];
     }
 
-    private function guard(Attempt $attempt, Task $task, Member $member, Execution $run, Policy $policy): void
+    private function guard(?Attempt $attempt, Task $task, ?Member $member, ?Execution $run, Policy $policy): void
     {
-        app(MachineFailoverExecutionGate::class)->assertAllowed('candidate_cleanup');
-        app(MachineFailoverNativeBridge::class)->assertAttempt($attempt, $task);
-        if (isset($attempt->payload[self::KEY]['identity'])
-            && !MachineIntentJson::same($attempt->payload[self::KEY]['identity'], $this->identity($task)))
+        if ($attempt) {
+            app(MachineFailoverExecutionGate::class)->assertAllowed('candidate_cleanup');
+            app(MachineFailoverNativeBridge::class)->assertAttempt($attempt, $task);
+            if (!$this->allowed($policy->id) || MachineFailoverWorkflow::forRun($run) !== MachineFailoverWorkflow::READINESS
+                || !MachineIntentJson::same($member->payload[self::KEY] ?? null, $this->pin($policy, MachineFailoverWorkflow::READINESS)))
+                throw new CloudException('candidate_retry_disabled');
+            $journal = $attempt->payload[self::KEY] ?? [];
+        } else {
+            $pin = $task->payload['pending_source'] ?? [];
+            $journal = $task->payload['auto_candidate_cleanup'] ?? [];
+            if (($pin['operation'] ?? null) !== MachineFailoverChildReplacement::MODE
+                || MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true
+                || $pin['policy'] !== $policy->id || $pin['revision'] !== $policy->revision
+                || (!isset($journal['delete_dispatched_at']) && $task->deadline_at <= $this->clock()))
+                throw new CloudException('candidate_retry_disabled');
+            app(MachineFailoverChildReplacement::class)->assertTask($task, $pin, false, false);
+        }
+        if (isset($journal['identity']) && !MachineIntentJson::same($journal['identity'], $this->identity($task)))
             throw new CloudException('candidate_cleanup_identity_changed');
-        if (!$this->allowed($policy->id) || MachineFailoverWorkflow::forRun($run) !== MachineFailoverWorkflow::READINESS
-            || !MachineIntentJson::same($member->payload[self::KEY] ?? null, $this->pin($policy, MachineFailoverWorkflow::READINESS)))
-            throw new CloudException('candidate_retry_disabled');
         if ($task->bootstrap_state !== 'succeeded' || !$task->external_id || !$task->provider_created_at || !$task->dispatched_at
             || !in_array($task->status, ['waiting_ipv4_probe', 'failed'], true)
             || isset($attempt->payload['instance_id']) || isset($attempt->payload['transition_id']) || !empty($attempt->payload['dns_set_runs'])
@@ -225,7 +317,7 @@ class MachineCandidateRetry
             throw new CloudException('candidate_cleanup_scope_changed');
     }
 
-    private function failureCurrent(array $journal, Task $task, Execution $run, Policy $policy): void
+    private function failureCurrent(array $journal, Task $task, ?Execution $run, Policy $policy): void
     {
         $current = $this->observe($journal, $task, $run, $policy);
         if (($current['failures'] ?? 0) < $policy->failure_threshold || ($current['context'] ?? null) !== ($journal['context'] ?? null))
@@ -240,12 +332,27 @@ class MachineCandidateRetry
 
     public function confirmed(Attempt $attempt, Task $task): array
     {
-        $j = $attempt->payload[self::KEY] ?? [];
-        if ($attempt->status !== 'cleaned' || $task->status !== 'failed' || $task->reason !== 'candidate_ipv4_unreachable'
-            || !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task)
+        if ($attempt->status !== 'cleaned' || !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task))
+            throw new CloudException('candidate_cleanup_unconfirmed');
+        return $this->verify($attempt->payload[self::KEY] ?? [], $task);
+    }
+
+    public function confirmedChild(Task $task): array
+    {
+        $pin = $task->payload['pending_source'] ?? [];
+        $j = $task->payload['auto_candidate_cleanup'] ?? [];
+        if (($pin['operation'] ?? null) !== MachineFailoverChildReplacement::MODE
+            || ($j['auto_policy'] ?? null) !== $pin['policy']) throw new CloudException('candidate_cleanup_unconfirmed');
+        return $this->verify($j, $task);
+    }
+
+    private function verify(array $j, Task $task): array
+    {
+        if ($task->status !== 'failed' || $task->reason !== 'candidate_ipv4_unreachable'
             || ($j['state'] ?? null) !== 'confirmed' || !MachineIntentJson::same($j['identity'] ?? null, $this->identity($task))
             || !is_string($j['seal'] ?? null) || !hash_equals($j['seal'], $this->seal(array_diff_key($j, ['seal' => true])))
             || count($j['absent_at'] ?? []) !== 2 || $j['absent_at'][1] - $j['absent_at'][0] < self::READBACK_GAP
+            || $j['absent_at'][0] < $j['delete_dispatched_at'] || $j['retry_at'] < $j['confirmed_at'] + $j['retry_after_seconds']
             || ($j['failures'] ?? 0) < ($j['threshold'] ?? PHP_INT_MAX)) throw new CloudException('candidate_cleanup_unconfirmed');
         return $j;
     }
@@ -275,8 +382,24 @@ class MachineCandidateRetry
             'external_id', 'provider_created_at', 'public_ips', 'dispatched_at', 'plan_hash']);
     }
 
-    private function save(Attempt $attempt, array $journal): void
+    private function save(?Attempt $attempt, Task $task, array $journal): void
     {
+        if (!$attempt) {
+            DB::transaction(function () use ($task, $journal) {
+                $pin = $task->payload['pending_source'];
+                app(MachineFailoverChildReplacement::class)->assertTask($task, $pin, false, true);
+                $current = Task::query()->whereKey($task->id)->lockForUpdate()->firstOrFail();
+                if ($current->status !== 'waiting_ipv4_probe' || $current->bootstrap_state !== 'succeeded'
+                    || !MachineIntentJson::same($current->payload['pending_source'] ?? null,$pin)
+                    || !MachineIntentJson::same($this->identity($current), $this->identity($task))
+                    || !MachineIntentJson::same($current->payload['auto_candidate_cleanup'] ?? [], $task->payload['auto_candidate_cleanup'] ?? []))
+                    throw new CloudException('candidate_cleanup_scope_changed');
+                $current->payload = array_replace($current->payload,['auto_candidate_cleanup'=>$journal]);
+                $current->save();
+            });
+            $task->refresh();
+            return;
+        }
         DB::transaction(function () use ($attempt, $journal) {
             $current = Attempt::query()->whereKey($attempt->id)->lockForUpdate()->firstOrFail();
             $task = Task::query()->findOrFail($current->task_id);

@@ -236,6 +236,8 @@ class MachineProvisionService
         $this->quotaLocked($initial->payload['plan']['provider'] ?? 'linode', fn () => $this->locked($initial->account_id, function () use ($id, $readbackOnly) {
             $task = Task::query()->find($id);
             if (!$task || in_array($task->status, Task::TERMINAL, true) || $task->next_check_at > time()) return;
+            // Once a delete was journalled even a late healthy report must not promote this candidate.
+            if (app(MachineCandidateRetry::class)->pendingChild($task)) return;
             if (!app(MachineFailoverRunner::class)->workerOwns($task)) return;
             $phase = 'admission';
             try {

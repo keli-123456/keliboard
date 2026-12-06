@@ -193,6 +193,14 @@ final class MachineFailoverHandover
                         continue;
                     }
                     $task = Task::query()->useWritePdo()->find($attempt->task_id);
+                    if ($task && $attempt->status === 'cleaned' && isset($run->payload['automatic_generation'])
+                        && $member->phase === 'cancelled' && $member->attempt_id === $attempt->id
+                        && !isset($attempt->payload['instance_id']) && !isset($run->payload['manual_child'])) {
+                        $proof = app(MachineCandidateRetry::class)->confirmed($attempt, $task);
+                        if (($proof['auto_policy'] ?? null) !== $member->policy_id) return false;
+                        $result = 'candidate_cleaned';
+                        continue;
+                    }
                     if (!$task || $task->external_id !== null) return false;
                     if ($task->dispatched_at !== null) {
                         if ($attempt->status !== 'rejected') return false;

@@ -16,16 +16,21 @@ class MachineFailoverShadow
         }
         return true;
     }
-    public function report(int $id, int $revision, int $admin, bool $manualPreview = false): array
+    public function report(int $id, int $revision, int $admin, bool $manualPreview = false, array $retries = []): array
     {
         $this->registry->actor($admin);
         if (!$this->available()) throw new CloudException('shadow_migration_required');
         $snapshot = $this->registry->snapshot($id, $revision); $fingerprint = $this->registry->fingerprint($snapshot);
         $now = now()->getTimestamp(); $validUntil = $now + 30; $members = []; $attempts = 0; $quota = [];
-        foreach ($snapshot['members'] as $member) {
+        // Sort only the scheduling view, never the saved order or DNS fingerprint.
+        $order = $snapshot['members'];
+        if ($retries) usort($order, fn ($a,$b) => ($retries[$a['policy_id']]['confirmed_at'] ?? 0)
+            <=> ($retries[$b['policy_id']]['confirmed_at'] ?? 0));
+        foreach ($order as $member) {
             if (now()->getTimestamp() - $now > 10) throw new CloudException('shadow_read_expired');
             $policy = Policy::query()->findOrFail($member['policy_id']);
             $fact = $this->adapter->read($policy, $now, $snapshot, $manualPreview); $source = $fact['source']; $blockers = $fact['blockers'];
+            if (($retries[$policy->id]['retry_at'] ?? 0) > $now) $blockers[] = 'replacement_cooldown';
             if ($source['state'] !== 'unknown' && is_int($source['valid_until'])) $validUntil = min($validUntil, $source['valid_until']);
             $decision = $source['state'] === 'healthy' ? 'healthy' : (!$source['evidence_current'] ? 'insufficient_evidence'
                 : (!$source['threshold_reached'] ? 'awaiting_samples' : ($blockers ? 'blocked' : 'would_replace')));

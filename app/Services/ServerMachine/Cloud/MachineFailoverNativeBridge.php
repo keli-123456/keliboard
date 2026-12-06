@@ -287,6 +287,10 @@ class MachineFailoverNativeBridge
             $attempt = $this->reserve($member->fresh(), $run, $policy, $attempt);
         }
         if ($attempt->status === 'cleaned') {
+            if (isset($run->payload['automatic_generation'])) {
+                $this->finishAutomaticCleanup($attempt, $member);
+                return;
+            }
             $retry = app(MachineCandidateRetry::class); $retry->assertEnabled($member);
             if (!$retry->ready($attempt, Task::query()->findOrFail($attempt->task_id))) {
                 $this->phase($member, 'candidate_retry_cooldown', 'candidate_ipv4_unreachable'); return;
@@ -301,6 +305,10 @@ class MachineFailoverNativeBridge
         $retry = app(MachineCandidateRetry::class);
         if ($retry->pending($attempt)) {
             $phase = $retry->advance($attempt, $task, $member, $run, $policy);
+            if ($phase === 'candidate_retry_cooldown' && isset($run->payload['automatic_generation'])) {
+                $this->finishAutomaticCleanup($attempt, $member);
+                return;
+            }
             $this->phase($member, $phase, 'candidate_ipv4_unreachable'); return;
         }
         if (!in_array($task->status, Task::TERMINAL, true)) {
@@ -433,6 +441,7 @@ class MachineFailoverNativeBridge
         return Cache::lock('machine-cloud:quota:' . $provider, 120)->block(2,
             fn () => $this->registry->locked(fn () => DB::transaction(function () use ($member, $run, $policy, $previous) {
             $this->context($run->fresh()); $member = $member->fresh();
+            if (isset($run->payload['automatic_generation'])) app(MachineCandidateRetry::class)->assertCleanupClear($run->service_id);
             if (MachineFailoverWorkflow::forRun($run) === MachineFailoverWorkflow::READINESS)
                 app(MachineInstanceAcceptance::class)->gate($policy->id, 'allow_readiness');
             if ($member->attempt_id !== $previous?->id) {
@@ -616,6 +625,8 @@ class MachineFailoverNativeBridge
         if (!$task->dispatched_at) {
             if (isset($attempt->payload['candidate_replacement'])) $this->assertDns($task, false);
             $member = Member::query()->findOrFail($attempt->execution_member_id);
+            $run = Execution::query()->findOrFail($member->execution_id);
+            if (isset($run->payload['automatic_generation'])) app(MachineCandidateRetry::class)->assertCleanupClear($run->service_id);
             app(MachineReplacementService::class)->validate($member->plan_id, $task->payload['plan'], $task, $attempt);
         }
     }
@@ -704,6 +715,14 @@ class MachineFailoverNativeBridge
         try { $this->assertAttempt(Attempt::query()->findOrFail($task->payload['coordinated_attempt']), $task); }
         catch (\Throwable) { return false; }
         return $error->decision['outcome'] === 'rejected' && $error->decision['rotation_candidate'] && !$error->decision['requires_review'];
+    }
+
+    private function finishAutomaticCleanup(Attempt $attempt, Member $member): void
+    {
+        // A new automatic round needs fresh evidence and a new budget, not a still-running lease.
+        $proof = app(MachineCandidateRetry::class)->confirmed($attempt->fresh(), Task::query()->findOrFail($attempt->task_id));
+        if (($proof['auto_policy'] ?? null) !== $member->policy_id) throw new CloudException('candidate_cleanup_unconfirmed');
+        $this->phase($member, 'cancelled', 'candidate_ipv4_unreachable');
     }
 
     public function claimsEpisode(string $episode, ?Attempt $attempt = null): bool

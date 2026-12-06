@@ -177,6 +177,9 @@ final class MachineFailoverChildReplacement
     private function requireFailure(Policy $policy, Member $member, Instance $source, object $auto, array $pin): void
     {
         $now = now()->timestamp;
+        $prior = app(MachineCandidateRetry::class)->lastAutomatic($policy);
+        if ($prior && (app(MachineCandidateRetry::class)->cooling($prior) || $pin['first_failure'] <= $prior['confirmed_at']))
+            throw new CloudException('replacement_cooldown');
         $current = MachineFailoverAcceptedReports::forObservation($policy->id,
             fn () => app(MachineFailoverObserver::class)->summary($policy, $now));
         $obs = Observation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->latest('id')->first();
@@ -208,6 +211,7 @@ final class MachineFailoverChildReplacement
             || !MachineIntentJson::same(array_intersect_key($plan, $policy->only(['provider','region','size','image'])), $policy->only(['provider','region','size','image'])))
             throw new CloudException('initial_source_scope_changed');
         if ($bind || ($lock && !$task->dispatched_at)) {
+            app(MachineCandidateRetry::class)->assertCleanupClear($svc->id);
             $manual = MachineManualChildReplacement::is($pin);
             if ($parent = $task->payload['auto_child_previous'] ?? null) {
                 $tried=$this->rejectedChain($policy,$pin,Task::query()->lockForUpdate()->findOrFail($parent));
