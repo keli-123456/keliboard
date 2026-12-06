@@ -92,7 +92,9 @@ class MachineFailoverObserver
                 $policy = Policy::query()->whereKey($id)->lockForUpdate()->firstOrFail();
                 if ($operator && !$this->operatorSource($policy)) throw new CloudException('source_admission_not_pending');
                 $now = now()->getTimestamp();
-                $sample = $this->capture($policy, $now);
+                $sample = $operator
+                    ? MachineFailoverAcceptedReports::forMonitoring($policy->id, fn () => $this->capture($policy, $now))
+                    : $this->capture($policy, $now);
                 $previous = Observation::query()->where('policy_id', $id)->where('policy_revision', $policy->revision)->latest('id')->first();
                 $valid = in_array($sample['state'], ['healthy', 'failed'], true);
                 $same = $previous && hash_equals($previous->context_key, $sample['context_key']);

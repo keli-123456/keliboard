@@ -28,12 +28,28 @@ final class MachineFailoverAcceptedReports
 
     public static function forObservation(int $policy, callable $read): mixed
     {
-        if (!app()->runningInConsole() || self::$reading !== null) throw new CloudException('observation_scope_changed');
+        if (!app()->runningInConsole() || self::reading() !== null) throw new CloudException('observation_scope_changed');
         self::$reading = $policy;
         try { return $read(); } finally { self::$reading = null; }
     }
 
-    public static function reading(): ?int { return self::$reading; }
+    // Octane reuses processes. Keep panel reads on the request container, never in a static worker permit.
+    private const MONITOR = 'machine.failover.monitor-policy';
+
+    public static function forMonitoring(int $policy, callable $read): mixed
+    {
+        $current = self::reading();
+        if ($policy < 1 || ($current !== null && $current !== $policy)) throw new CloudException('observation_scope_changed');
+        if ($current !== null) return $read();
+        $app = app();
+        $app->instance(self::MONITOR, $policy);
+        try { return $read(); } finally { $app->forgetInstance(self::MONITOR); }
+    }
+
+    public static function reading(): ?int
+    {
+        return self::$reading ?? (app()->bound(self::MONITOR) ? app(self::MONITOR) : null);
+    }
 
     /** Recognize a shared machine only if every observed installation has an independent owner or a bound intent. */
     public static function recognized(ServerMachine $machine, array $ids): bool
@@ -94,10 +110,11 @@ final class MachineFailoverAcceptedReports
         $roster = self::roster($machine,$ids);
         if (!$roster) return [];
         [$members,$known,$tasks,$service,$manualMember] = $roster;
+        $policy = self::reading();
         foreach ($tasks as $t) {
             $pin = $t->payload['pending_source'];
             if ($manualMember !== null && (!MachineManualChildReplacement::is($pin) || $pin['member'] !== $manualMember)) continue;
-            if ($publisher === null ? (self::$reading !== null || MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true)
+            if ($publisher === null ? ($policy !== null || MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true)
                 : $publisher !== $t->installation_id) continue;
             if (!in_array($t->installation_id,$ids,true) || !$t->external_id || !$t->provider_created_at || $t->deadline_at <= time()
                 || $t->bootstrap_state !== 'succeeded' || $t->bootstrap_at < $t->dispatched_at || in_array($t->status,['failed','cancelled','needs_review','accepted'],true)) return [];
@@ -106,10 +123,10 @@ final class MachineFailoverAcceptedReports
             if (count($ips) !== 1 || $known->contains('ip',$ips[0])) return [];
             return MachineFailoverPendingReportPair::candidateReport($t,$ips[0],$read());
         }
-        if ($publisher === null && self::$reading === null) return [];
+        if ($publisher === null && $policy === null) return [];
         $owned = $known->filter(fn ($i) => $i->resource_id && $i->status === 'active' && $i->active_policy_id === $i->policy_id);
         if ($owned->pluck('ip')->unique()->count() !== $owned->count()) return [];
-        $i = $publisher !== null ? $owned->firstWhere('installation_id', $publisher) : $owned->firstWhere('policy_id', self::$reading);
+        $i = $publisher !== null ? $owned->firstWhere('installation_id', $publisher) : $owned->firstWhere('policy_id', $policy);
         if (!$i instanceof MachineOwnedInstance || !in_array($i->installation_id,$ids,true)) return [];
         $member = $members->firstWhere('policy_id', $i->policy_id);
         if (!$member || !$member->enabled || $member->policy_revision !== $i->policy_revision
@@ -119,7 +136,7 @@ final class MachineFailoverAcceptedReports
         if (!$task || $task->status !== 'accepted' || ($task->evidence['ipv4_probe'] ?? null) !== 'reachable') return [];
         $since = $member->auto_joined_at;
         if (!$since) {
-            if ($publisher === null && !self::$dnsRead) return [];
+            if ($publisher === null && !self::$dnsRead && !app()->bound(self::MONITOR)) return [];
             $since = app(MachineNativeDnsAdmission::class)->acceptedReportSince($member,$i,$task);
             if (!$since) return [];
         } elseif (($pin['service'] ?? null) !== $service || !is_string($pin['id'] ?? null)

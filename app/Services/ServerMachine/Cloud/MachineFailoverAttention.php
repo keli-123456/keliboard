@@ -59,7 +59,7 @@ final class MachineFailoverAttention
                 $last = $observations->get($policy->id . ':' . $policy->revision);
                 if (!$last) continue;
                 try {
-                    $read = fn () => $this->observer->summary($policy, $now);
+                    $read = fn () => MachineFailoverAcceptedReports::forMonitoring($policy->id, fn () => $this->observer->summary($policy, $now));
                     $summary = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::withEvidence($read) : $read();
                     $probe = $summary['probe'] ?? [];
                     if (!($summary['collecting'] ?? false)) continue;

@@ -487,8 +487,10 @@ class MachineProviderGroupsTest extends TestCase
             self::assertNull($reader::reading());
             $bad = $packet; $bad['runtime']['binary_sha256'] = str_repeat('0',64); $publish($bad);
             self::assertSame([$next=>$packet], $reader::forObservation($accepted->policy_id, $read));
+            $this->assertIndependentMonitoring($sid,$owned,$accepted,$inventory,$private,$packet);
             $conflict::observe($redis,$this->machine->id,180,[$origin,$next,str_repeat('f',32)]);
             self::assertSame([], $reader::forObservation($accepted->policy_id, $read));
+            self::assertSame([], $reader::forMonitoring($accepted->policy_id, $read));
             $failedChild = $accepted->policy_id; $checked = []; $tick();
             self::assertSame('replacement_evidence_changed', DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid)->value('blocker'));
             self::assertEqualsCanonicalizing([$policy->id,$accepted->policy_id],$checked);
@@ -758,6 +760,77 @@ class MachineProviderGroupsTest extends TestCase
             $managed->assertUpdate($binding->fresh(),$wire['set'],$update);
             $update['after']['ttl']=600;
             $this->code('managed_dns_identity_changed',fn () => $managed->assertUpdate($binding->fresh(),$wire['set'],$update));
+        }
+    }
+
+    private function assertIndependentMonitoring($sid,$anchor,$child,$inventory,array &$private,array $packet): void
+    {
+        $this->bindTestSettings(['server_entry_probe_enable'=>true, 'server_entry_probe_interval'=>5,
+            'server_entry_probe_targets'=>['1.1.1.1','9.9.9.9']]);
+        $now=time();
+        $first=$anchor->policy_id; $second=$child->policy_id;
+        $original=$private;
+        $observer=app(MachineFailoverObserver::class);
+        $admission=\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class;
+        $reader=\App\Services\ServerMachine\Cloud\MachineFailoverAcceptedReports::class;
+        $probe=app(\App\Services\ServerMachine\MachineEntryProbe::class);
+        $config=$probe->configuration();
+        $real=new MachineFailoverObserver($inventory,$probe);
+        DB::beginTransaction();
+        try {
+            $stamp=$this->createMock($admission);
+            $stamp->method('acceptedReportSince')->willReturn($now-100);
+            app()->instance($admission,$stamp);
+            app()->instance(MachineFailoverObserver::class,$real);
+            $slot='adopted-operator:'.$first;
+            Policy::whereKey($first)->update(['slot'=>$slot]);
+            Task::findOrFail($anchor->task_id)->update(['slot'=>$slot,'evidence'=>['ipv4_probe'=>'reachable']]);
+            Policy::whereIn('id',[$first,$second])->update(['created_at'=>$now-100,'failure_threshold'=>2]);
+            $child->fresh()->update(['auto_joined_at'=>$now-90]);
+            $make=static function ($id,$ip,$at,$status) use ($config,$packet) {
+                return ['installation_id'=>$id,'at'=>$at,'ips'=>[['ip'=>$ip,'observed'=>false]],
+                    'entry_probe_updated_at'=>$at,'entry_probe'=>['schema'=>1,'state'=>'ready','revision'=>$config['revision'],
+                        'checked_at'=>$at,'targets'=>array_map(fn ($t)=>['id'=>$t['id'],'source_ip'=>$ip,'status'=>$status],$config['targets'])]]+$packet;
+            };
+            $a=$anchor->installation_id; $b=$packet['installation_id'];
+            $private=[$a=>$make($a,$anchor->ip,$now-12,'reachable'),$b=>$make($b,'8.8.8.8',$now-11,'reachable')];
+            $service=\App\Models\MachineFailoverService::findOrFail($sid);
+            $view=fn()=>array_column(app(MachineFailoverServiceRegistry::class)->present($service,true)['members'],'check_evidence','policy_id');
+            foreach ([$first,$second] as $id) {
+                $sample=$real->observeRegistered($id);
+                self::assertSame('healthy',$sample['state'],$sample['reason']);
+            }
+            $private[$a]=$make($a,$anchor->ip,$now-6,'unreachable');
+            $pending=$view()[$first];
+            self::assertSame('pending',$pending['collection']);
+            self::assertNull($pending['failures']);
+            self::assertSame(0,$pending['previous_failures']);
+            $real->observeRegistered($first);
+            $real->observeRegistered($first);
+            $both=$view();
+            self::assertSame([1,0],[$both[$first]['failures'],$both[$second]['failures']]);
+            self::assertSame([0,2],[$both[$first]['reachable'],$both[$second]['reachable']]);
+            self::assertSame([$now-6,$now-11],[$both[$first]['probe_at'],$both[$second]['probe_at']]);
+            unset($private[$a]);
+            $lost=$view();
+            self::assertSame($now-6,$lost[$first]['probe_at']);
+            self::assertNull($lost[$first]['valid_until']);
+            self::assertSame('interrupted',$lost[$first]['collection']);
+            self::assertSame(0,$lost[$first]['targets']);
+            self::assertSame($now-6,$lost[$first]['last_probe_at']);
+            self::assertNull($lost[$first]['failures']);
+            self::assertSame(0,$lost[$second]['failures']);
+            $alert=fn()=>app(MachineFailoverServiceRegistry::class)->overview()['services'][0]['collection_interrupted'];
+            self::assertFalse($alert());
+            DB::table('v2_machine_failover_observation')->where('policy_id',$first)->update(['valid_until'=>$now-1]);
+            self::assertTrue($alert());
+            $this->code('observation_scope_changed',fn()=>$reader::forMonitoring($first,fn()=>$reader::forMonitoring($second,fn()=>[])));
+            self::assertNull($reader::reading());
+        } finally {
+            DB::rollBack();
+            $private=$original;
+            app()->instance(MachineFailoverObserver::class,$observer);
+            app()->forgetInstance($admission);
         }
     }
 

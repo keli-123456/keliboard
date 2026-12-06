@@ -51,10 +51,28 @@ class MachineFailoverServiceRegistry
         $timing = $result['service_auto_available'] && app(MachineFailoverServiceAuto::class)->timingAvailable();
         $auto = $result['service_auto_available'] ? DB::table(MachineFailoverServiceAuto::TABLE)
             ->whereIn('service_id', $services->modelKeys())->get()->keyBy('service_id') : collect();
+        $alerts = $timing ? $this->collectionAlerts($auto->where('enabled', true)->keys()->all()) : [];
         $result['services'] = $services->map(fn ($service) => $this->present($service, $timing && $service->id === $monitorService) + ['activity' => $activity[$service->id] ?? null,
+            'collection_interrupted' => isset($alerts[$service->id]),
             'automatic' => MachineFailoverServiceAuto::present($auto->get($service->id), $timing)])->all();
         $result['server_time'] = now()->timestamp;
         return $result;
+    }
+
+    // Collapsed rows use persisted evidence only. Never read every machine's live cache on a list refresh.
+    private function collectionAlerts(array $ids): array
+    {
+        if (!$ids || !Schema::hasTable('v2_machine_failover_observation') || !Schema::hasTable('v2_machine_owned_instance')) return [];
+        $last = DB::table('v2_machine_failover_member as m')
+            ->join('v2_machine_owned_instance as i', 'i.active_policy_id', '=', 'm.policy_id')
+            ->join('v2_machine_failover_observation as o', 'o.policy_id', '=', 'm.policy_id')
+            ->whereIn('m.service_id', $ids)->where('m.enabled', true)->where('i.status', 'active')
+            ->whereColumn('i.policy_revision', 'm.policy_revision')->whereColumn('o.policy_revision', 'm.policy_revision')
+            ->whereColumn('o.installation_id', 'i.installation_id')->whereIn('o.state', ['healthy', 'failed'])
+            ->groupBy('m.service_id', 'm.id')->selectRaw('m.service_id, MAX(o.id) AS latest_id');
+        return DB::query()->fromSub($last, 'samples')
+            ->join('v2_machine_failover_observation as last_sample', 'last_sample.id', '=', 'samples.latest_id')
+            ->where('last_sample.valid_until', '<', now()->timestamp)->pluck('samples.service_id')->flip()->all();
     }
     public function present(Service $service, bool $monitor = false): array
     {
@@ -87,23 +105,47 @@ class MachineFailoverServiceRegistry
                 if ($managed->has($member->policy_id)) $monitoring = $current && $sources->count() === 1
                     && $sources->first()->policy_revision === $member->policy_revision ? 'registered' : 'unverified';
                 $info = null;
-                if ($monitor && $current && $member->enabled) {
-                    $summary = $this->withSourceEvidence(fn () => app(MachineFailoverObserver::class)->summary($policy, now()->timestamp));
-                    $probeAt = $summary['probe']['checked_at'] ?? null;
-                    // History can describe the last probe, but cannot supply a current failure count.
-                    if ($probeAt === null && $summary['available'] && $sources->count() === 1 && $sources->first()->policy_revision === $policy->revision) {
-                        $probeAt = MachineFailoverObservation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)
-                            ->where('installation_id', $sources->first()->installation_id)->whereIn('state', ['healthy', 'failed'])
-                            ->where('checked_at', '<=', now()->timestamp)->max('checked_at');
-                    }
-                    $info = ['probe_at' => $probeAt === null ? null : (int) $probeAt, 'valid_until' => $summary['probe']['valid_until'] ?? null,
-                        'failures' => $summary['evidence_current'] ? $summary['observed_failures'] : null, 'threshold' => $policy->failure_threshold];
+                if ($monitor && $current && $member->enabled && $policy->machine_id === $member->machine_id) {
+                    $info = $this->monitorEvidence($policy, $sources->count() === 1 ? $sources->first() : null);
                 }
                 return $member->toArray() + ['policy_name' => $policy?->name, 'policy_current' => $current,
                     'source_monitoring' => $monitoring] + ($monitor ? ['check_evidence' => $info] : []);
             })->all(),
             'latest_run' => $run?->only(['id', 'status', 'reason', 'service_revision', 'created_at', 'finished_at'])];
     }
+    private function monitorEvidence(Policy $policy, ?MachineOwnedInstance $source): array
+    {
+        $now = now()->timestamp;
+        $summary = $this->withSourceEvidence(fn () => MachineFailoverAcceptedReports::forMonitoring($policy->id,
+            fn () => app(MachineFailoverObserver::class)->summary($policy, $now)));
+        $probe = $summary['probe'] ?? [];
+        $live = in_array($probe['state'] ?? null, ['healthy','failed'], true) && ($probe['valid_until'] ?? 0) >= $now;
+        $targets = $live ? collect($probe['targets'])->groupBy('target_ip') : collect();
+        $current = $live && $summary['evidence_current'];
+        // Never turn a last known observation into a live probe or carry a streak across an identity change.
+        $last = null;
+        if ($summary['available'] && $source && $source->policy_revision === $policy->revision) {
+            $last = MachineFailoverObservation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)
+                ->where('installation_id', $source->installation_id)->whereIn('state', ['healthy','failed'])
+                ->where('checked_at', '<=', $now)->latest('id')->first();
+        }
+        $pending = !$current && $live && $summary['collecting'] && $last && $last->valid_until >= $now
+            && $last->checked_at < $probe['checked_at'] && $last->installation_id === $probe['installation_id']
+            && hash_equals($last->context_key, $probe['context_key'])
+            && !MachineFailoverObservation::query()->where('policy_id', $policy->id)->where('id', '>', $last->id)->exists();
+        return [
+            // Preserve the legacy last-seen timestamp, but never a validity window for historical evidence.
+            'probe_at' => $live ? $probe['checked_at'] : $last?->checked_at, 'valid_until' => $live ? $probe['valid_until'] : null,
+            'reachable' => $targets->filter(fn ($group) => $group->contains('status', 'reachable'))->count(),
+            'targets' => $targets->count(), 'last_probe_at' => $last?->checked_at, 'collected_at' => $last?->observed_at,
+            'collection' => !$summary['collecting'] ? 'disabled' : ($current ? 'current' : ($pending || !$last && $live ? 'pending'
+                : ($last ? 'interrupted' : 'waiting'))),
+            'failures' => $current ? $summary['observed_failures'] : null, 'threshold' => $policy->failure_threshold,
+            'previous_failures' => $pending ? $last->consecutive_failures : null,
+            'previous_valid_until' => $pending ? $last->valid_until : null,
+        ];
+    }
+
     public function save(array $input, int $admin, bool $monitor = false): array
     {
         $this->actor($admin);
