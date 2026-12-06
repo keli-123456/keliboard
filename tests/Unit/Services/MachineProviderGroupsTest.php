@@ -790,6 +790,7 @@ class MachineProviderGroupsTest extends TestCase
         try {
             $stamp=$this->createMock($admission);
             $stamp->method('acceptedReportSince')->willReturn($now-100);
+            $stamp->method('sourcePin')->willReturn(['instance'=>['id'=>$anchor->id]]);
             app()->instance($admission,$stamp);
             app()->instance(MachineFailoverObserver::class,$real);
             $slot='adopted-operator:'.$first;
@@ -806,6 +807,14 @@ class MachineProviderGroupsTest extends TestCase
             $private=[$a=>$make($a,$anchor->ip,$now-12,'reachable'),$b=>$make($b,'8.8.8.8',$now-11,'reachable')];
             $service=\App\Models\MachineFailoverService::findOrFail($sid);
             $view=fn()=>array_column(app(MachineFailoverServiceRegistry::class)->present($service,true)['members'],'check_evidence','policy_id');
+            $member=\App\Models\MachineFailoverMember::where('service_id',$sid)->where('policy_id',$first)->sole();
+            $snapshot=['service'=>['id'=>$sid],'members'=>[['id'=>$member->id,'policy_id'=>$first,'policy_revision'=>$member->policy_revision,
+                'policy'=>['slot'=>$slot]]], 'dns_sets'=>[['slots'=>[['member_id'=>$member->id,'type'=>'A']]]]];
+            $inspect=fn()=>app(\App\Services\ServerMachine\Cloud\MachineFailoverPlannedReplacement::class)->inspect($snapshot,$member->id);
+            self::assertSame($a,$inspect()['pin']['source_installation_id']);
+            self::assertNull($reader::reading());
+            $this->code('observation_scope_changed',fn()=>$reader::forMonitoring($second,$inspect));
+            self::assertNull($reader::reading());
             foreach ([$first,$second] as $id) {
                 $sample=$real->observeRegistered($id);
                 self::assertSame('healthy',$sample['state'],$sample['reason']);
@@ -822,6 +831,8 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame([0,2],[$both[$first]['reachable'],$both[$second]['reachable']]);
             self::assertSame([$now-6,$now-11],[$both[$first]['probe_at'],$both[$second]['probe_at']]);
             unset($private[$a]);
+            $this->code('planned_source_unverified',$inspect);
+            self::assertNull($reader::reading());
             $lost=$view();
             self::assertSame($now-6,$lost[$first]['probe_at']);
             self::assertNull($lost[$first]['valid_until']);

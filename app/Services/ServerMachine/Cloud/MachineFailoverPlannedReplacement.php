@@ -8,6 +8,7 @@ use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverExecutionMember as Member;
 use App\Models\MachineFailoverManagedRecord as Binding;
+use App\Models\MachineFailoverMember as ConfiguredMember;
 use App\Models\MachineFailoverPlan as Plan;
 use App\Models\MachineFailoverPolicy as Policy;
 use App\Models\MachineOwnedInstance as Instance;
@@ -41,7 +42,11 @@ final class MachineFailoverPlannedReplacement
             $context = $this->hash(['deleted_pair', $closed->id, $closed->closure_receipt]);
             $until = time() + 30;
         } else {
-            $probe = app(MachineFailoverObserver::class)->summary($policy, time())['probe'] ?? [];
+            // Two reporters can also be one member's source and candidate. Keep that worker's bound pair intact.
+            $shared = ConfiguredMember::query()->useWritePdo()->where('machine_id', $policy->machine_id)
+                ->where('service_id', $snapshot['service']['id'])->where('policy_id', '!=', $policy->id)->exists();
+            $read = fn () => app(MachineFailoverObserver::class)->summary($policy, time())['probe'] ?? [];
+            $probe = $shared ? MachineFailoverAcceptedReports::forMonitoring($policy->id, $read) : $read();
             if (!in_array($probe['state'] ?? null, ['healthy', 'failed'], true)
                 || ($probe['valid_until'] ?? 0) <= time() || ($probe['installation_id'] ?? null) !== $active->installation_id
                 || !is_string($probe['context_key'] ?? null) || !in_array($active->ip, $probe['ipv4'] ?? [], true))
