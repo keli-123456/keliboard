@@ -1786,11 +1786,12 @@ trait TestsHandoverDispatch
         };
     }
 
-    private function addOverlapPeer(array $source, Execution $run): MachineOwnedInstance
+    private function addOverlapPeer(array $source, Execution $run, string $peerIp = '9.9.9.11'): MachineOwnedInstance
     {
-        foreach (['2026_12_03_230000_scope_failover_members_to_independent_policies','2026_12_04_000001_add_failover_member_auto_enrollment',
-            '2026_12_03_000001_create_machine_failover_service_auto'] as $name)
+        foreach (['2026_12_03_230000_scope_failover_members_to_independent_policies','2026_12_04_000001_add_failover_member_auto_enrollment'] as $name)
             (require base_path("database/migrations/$name.php"))->up();
+        if (!\Illuminate\Support\Facades\Schema::hasTable(MachineFailoverServiceAuto::TABLE))
+            (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
         $pin = ['id' => bin2hex(random_bytes(16)), 'service' => $run->service_id];
         $policy = $source['policy']->fresh()->replicate();
         $policy->fill(['slot' => \App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::slot($pin),
@@ -1800,7 +1801,7 @@ trait TestsHandoverDispatch
         $instance = MachineOwnedInstance::where('task_id', $source['source']->id)->sole()->replicate();
         $resource = \App\Models\MachineCloudResource::findOrFail($instance->resource_id)->replicate();
         $installation = bin2hex(random_bytes(16));
-        $resource->fill(['installation_id' => $installation, 'external_id' => '9991', 'public_ips' => ['9.9.9.11']])->save();
+        $resource->fill(['installation_id' => $installation, 'external_id' => '9991', 'public_ips' => [$peerIp]])->save();
         $task = $source['source']->fresh()->replicate();
         $task->forceFill(['id' => (string) Str::uuid(), 'slot' => $policy->slot, 'request_key' => hash('sha256', $installation),
             'marker' => 'synthetic-peer', 'installation_id' => $installation, 'external_id' => '9991', 'public_ips' => $resource->public_ips,
@@ -2486,7 +2487,8 @@ trait TestsHandoverDispatch
 
     #[\PHPUnit\Framework\Attributes\TestWith([false], 'unreachable, cool down and succeed')]
     #[\PHPUnit\Framework\Attributes\TestWith([true], 'disable and re-enable cancels further rounds')]
-    public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false, true], 'shared source with both previous and current candidate reporters')]
+    public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel, bool $shared = false): void
     {
         [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
         self::assertArrayNotHasKey('retry_confirmation', $preview());
@@ -2495,7 +2497,8 @@ trait TestsHandoverDispatch
         $revision = $preview()['service_revision'];
         $auto->configure($id, $revision, 0, true, $admin);
         $view = $preview();
-        self::assertSame(300, $view['retry_cooldown']);
+        self::assertSame(300, $this->fixtures[0]['policy']->cooldown_seconds);
+        self::assertSame(60, $view['retry_cooldown']);
         self::assertNotSame($view['confirmation'], $view['retry_confirmation']);
         $operator->start($id, $view['retry_confirmation'], $admin);
         $manualScopes = config('machine_failover.manual_record_enrollment_scopes');
@@ -2525,7 +2528,9 @@ trait TestsHandoverDispatch
         $this->retryClock->at += 10;
         self::assertSame('cancelled', $tick()['status']);
         self::assertNull($next($row));
-        $this->retryClock->at += 300;
+        $this->retryClock->at += 59;
+        self::assertNull($next($row));
+        ++$this->retryClock->at;
         self::assertSame($run->id, $next($row)['parent']);
         if ($cancel) {
             $auto->configure($id, $revision, 1, false, $admin);
@@ -2536,13 +2541,8 @@ trait TestsHandoverDispatch
             self::assertCount(1, $this->posts);
             return;
         }
-        // The proof clock moved forward, so also age the fixture's report and account history.
-        $machine = $this->fixtures[0]['machine'];
-        $key = 'machine_addresses:' . $machine->id . ':' . hash('sha256', (string) $machine->token);
-        $rows = \Illuminate\Support\Facades\Cache::get($key);
-        $rows[$task->installation_id]['at'] = $base - 310;
-        \Illuminate\Support\Facades\Cache::put($key, $rows, 3600);
-        Task::query()->whereKey($task->id)->update(['created_at' => $base - 310]);
+        // Keep the recent task and stale reporter intact: only its own continuation may discount them.
+        self::assertSame([], \App\Services\ServerMachine\Cloud\MachinePlannedRetry::cooled($this->fixtures[0]['policy']));
         $this->sourceReport($this->fixtures[0], true);
         $new = $this->release->replicate();
         $new->fill(['version' => 'v0.1.1000', 'sha256' => str_repeat('c', 64), 'binary_sha256' => str_repeat('d', 64)])->save();
@@ -2568,6 +2568,16 @@ trait TestsHandoverDispatch
         $nextTask = $this->task(1);
         self::assertTrue(app(MachineProvisionService::class)->callback($nextTask->id, $nextTask->installation_id, $this->callbackSecret($nextTask), 'succeeded'));
         $nextTask->refresh();
+        if ($shared) {
+            $machine = $this->fixtures[0]['machine']->fresh();
+            $peer = $this->addOverlapPeer($this->fixtures[0], $second, '9.9.9.12');
+            $ids = [$this->fixtures[0]['source']->installation_id, $peer->installation_id, $task->installation_id, $nextTask->installation_id];
+            self::assertTrue(MachineFailoverAcceptedReports::recognized($machine, $ids));
+            self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, [...$ids, str_repeat('f', 32)]));
+            self::assertSame([], MachineFailoverAcceptedReports::verified($machine, $ids, $task->installation_id,
+                fn () => throw new \LogicException('deleted reporter cannot publish')));
+            return;
+        }
         $nextTask->fill(['dispatched_at' => time() - 15])->save();
         foreach ([-8, -7, -6] as $i) {
             $this->report($this->fixtures[0], $nextTask, $nextTask->public_ips[0], true, time()+$i, true, uptime: 110+$i);

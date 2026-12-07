@@ -93,8 +93,16 @@ final class MachineFailoverAcceptedReports
                 && hash_equals($task->machine_authority,hash('sha256',(string)$machine->token))) $allowed->push($task->installation_id);
         }
         $extra = array_values(array_diff($ids, $allowed->all()));
-        if (count($extra) > 1 || $allowed->unique()->count() !== $allowed->count()) return null;
+        if ($allowed->unique()->count() !== $allowed->count()) return null;
         $pair = ($extra || !$automatic) ? MachineFailoverReportPair::shared($machine, $service, $known) : null;
+        // After a short cooldown the conflict cache can still contain retired
+        // reporters. A proven deletion never grants that installation read/write access.
+        if ($automatic && (count($extra) > 1 || ($pair && $extra && $extra[0] !== $pair->reporter()))) {
+            $cleanup = app(MachineCandidateRetry::class);
+            $extra = array_values(array_filter($extra, fn ($id) => $id === $pair?->reporter()
+                || !$cleanup->recentlyCleaned($machine, $service, $id)));
+        }
+        if (count($extra) > 1) return null;
         if ($extra && $extra[0] !== $pair?->reporter()) {
             if ($pair || !$automatic) return null;
             if (!MachineFailoverReportPair::expiredReporter($machine, $service, $known, $extra[0])

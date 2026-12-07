@@ -234,7 +234,10 @@ class MachineFailoverNativeBridge
             Cache::lock('machine-native:member:' . $row->id, 300)->block(2, function () use ($row, $run) {
                 $current = $row->fresh();
                 if (in_array($current->phase, self::FINISHED, true)) return;
-                try { $this->step($current, $run->fresh()); }
+                try {
+                    MachinePlannedRetry::duringContinuation($current->payload['planned_retry'] ?? null,
+                        fn () => $this->step($current, $run->fresh()));
+                }
                 catch (\Illuminate\Contracts\Cache\LockTimeoutException) { return; }
                 catch (CloudException|DnsException $error) {
                     $reason = $error->getMessage();

@@ -174,7 +174,7 @@ class MachineCandidateRetry
                 $observed = $journal;
                 // A crash after this write must never dispatch a second delete or a new create.
                 $journal += ['identity' => $this->identity($task), 'delete_dispatched_at' => $this->clock(),
-                    'retry_after_seconds' => $policy->cooldown_seconds];
+                    'retry_after_seconds' => $member?->payload['planned_retry']['cooldown'] ?? $policy->cooldown_seconds];
                 $journal['state'] = 'confirming'; $journal['absent_at'] = [];
                 $this->save($attempt, $task, $journal);
                 $this->guard($attempt?->fresh(), $task->fresh(), $member, $run, $policy);

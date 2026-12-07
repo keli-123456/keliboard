@@ -17,6 +17,9 @@ use Illuminate\Support\Facades\Schema;
 // A separate opt-in on the encrypted member journal, never a replay of a start ticket.
 final class MachinePlannedRetry
 {
+    private const RETRY_SECONDS = 60;
+    private const ACTIVE = 'failover.planned-retry-history';
+
     public static function offer(array $token): ?array
     {
         $scope = $token['scope'];
@@ -30,7 +33,8 @@ final class MachinePlannedRetry
         if (!MachineFailoverAgentOnly::unbound($policy->machine_id)
             || MachineFailoverWorkflow::configured() !== MachineFailoverWorkflow::READINESS) return null;
 
-        return ['generation' => (int) $row->generation, 'cooldown' => $policy->cooldown_seconds,
+        return ['generation' => (int) $row->generation, 'cooldown' => self::RETRY_SECONDS,
+            'policy_cooldown' => $policy->cooldown_seconds,
             'binding_digest' => $token['binding_digest'], 'scope' => $scope, 'parent' => null];
     }
 
@@ -46,7 +50,7 @@ final class MachinePlannedRetry
             || $row->context_hash !== $run->context_hash || $scope['context'] !== $run->context_hash
             || $row->binding_id !== $scope['managed_record'] || $scope['planned']['member_id'] !== $step->member_id
             || $scope['planned']['policy_id'] !== $step->policy_id
-            || ($step->payload['candidate_retry']['cooldown_seconds'] ?? null) !== $intent['cooldown']
+            || ($step->payload['candidate_retry']['cooldown_seconds'] ?? null) !== ($intent['policy_cooldown'] ?? $intent['cooldown'])
             || MachineCandidateRetry::closeoutKey($run, $step) !== 'planned_policy')
             throw new CloudException('operator_scope_changed');
 
@@ -93,8 +97,44 @@ final class MachinePlannedRetry
         $attempt = Attempt::query()->useWritePdo()->where('execution_member_id', $step->id)->findOrFail($step->attempt_id);
         $retry = app(MachineCandidateRetry::class);
         $proof = $retry->confirmed($attempt, Task::query()->useWritePdo()->findOrFail($attempt->task_id));
-        if (($proof['planned_policy'] ?? null) !== $step->policy_id || $retry->cooling($proof)) return null;
+        if (($proof['planned_policy'] ?? null) !== $step->policy_id
+            || $proof['retry_after_seconds'] !== $intent['cooldown'] || $retry->cooling($proof)) return null;
+        // Carry forward only this chain's proven deletions. Do not change historical
+        // counts, account quotas, or the cooldown of any unrelated creation.
+        if (isset($intent['policy_cooldown'])) {
+            $since = $proof['confirmed_at'] - max(300, $intent['policy_cooldown']);
+            $intent['cleaned'] = array_filter($intent['cleaned'] ?? [], fn ($row) => $row['at'] >= $since);
+            $intent['cleaned'][$attempt->task_id] = ['at' => $proof['confirmed_at'],
+                'installation' => $proof['identity']['installation_id']];
+        }
         $intent['parent'] = $run->id;
         return $intent;
+    }
+
+    public static function duringContinuation(?array $intent, callable $work): mixed
+    {
+        if (empty($intent['parent']) || empty($intent['cleaned'])) return $work();
+        $app = app();
+        if (!$app->runningInConsole() || $app->bound(self::ACTIVE)) throw new CloudException('operator_scope_changed');
+        $app->instance(self::ACTIVE, $intent);
+        try { return $work(); }
+        finally { $app->forgetInstance(self::ACTIVE); }
+    }
+
+    public static function cooled(Policy $policy): array
+    {
+        if (!app()->bound(self::ACTIVE)) return [];
+        $intent = app(self::ACTIVE);
+        $pin = $intent['scope']['planned'];
+        return $pin['policy_id'] === $policy->id && $pin['policy_revision'] === $policy->revision
+            ? $intent['cleaned'] : [];
+    }
+
+    public static function staleReport(Policy $policy, string $installation, int $at): bool
+    {
+        foreach (self::cooled($policy) as $item) {
+            if ($item['installation'] === $installation && $at > 0 && $at < $item['at']) return true;
+        }
+        return false;
     }
 }

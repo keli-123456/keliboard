@@ -55,7 +55,8 @@ class MachineInstanceOwnership
         if (MachineCloudResource::query()->where('machine_id', $policy->machine_id)->whereNotIn('id', $known->pluck('resource_id')->filter())->exists()) throw new CloudException('machine_in_use');
         if (Schema::hasTable('v2_machine_dns_binding') && DB::table('v2_machine_dns_binding')->where('machine_id', $policy->machine_id)->exists()) throw new CloudException('machine_in_use');
         foreach ((app(MachineAddressInventory::class)->snapshots([$machine], true)[$machine->id] ?? []) as $id => $row) {
-            if (($row['at'] ?? 0) >= time() - 300 && !in_array($id, $allowed, true)) throw new CloudException('machine_in_use');
+            if (($row['at'] ?? 0) >= time() - 300 && !in_array($id, $allowed, true)
+                && !MachinePlannedRetry::staleReport($policy, (string) $id, (int) $row['at'])) throw new CloudException('machine_in_use');
         }
         $this->assertNodeScope($machine, $allowed);
     }

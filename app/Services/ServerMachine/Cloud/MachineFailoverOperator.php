@@ -50,7 +50,8 @@ final class MachineFailoverOperator
                 ->submissionProof($service, $scope['managed_record'], $admin);
             if ($retry = MachinePlannedRetry::offer($token)) {
                 $view['retry_cooldown'] = $retry['cooldown'];
-                $view['retry_confirmation'] = Crypt::encryptString(json_encode($token + ['retry_generation' => $retry['generation']], JSON_THROW_ON_ERROR));
+                $view['retry_confirmation'] = Crypt::encryptString(json_encode($token + [
+                    'retry_generation' => $retry['generation'], 'retry_cooldown' => $retry['cooldown']], JSON_THROW_ON_ERROR));
                 $view['scope_hash'] = MachineFailoverHandoverEvidence::hash([$view['scope_hash'], $retry]);
             }
         }
@@ -102,7 +103,8 @@ final class MachineFailoverOperator
             $retry = null;
             if (isset($token['retry_generation'])) {
                 $retry = MachinePlannedRetry::offer($token);
-                if (!$retry || $retry['generation'] !== $token['retry_generation']) throw new CloudException('operator_scope_changed');
+                if (!$retry || $retry['generation'] !== $token['retry_generation']
+                    || $retry['cooldown'] !== ($token['retry_cooldown'] ?? null)) throw new CloudException('operator_scope_changed');
             }
             $work = fn () => $this->execute($token, $deadline, $retry);
             $result = app()->bound(MachineFailoverWorkerHeartbeat::class)
@@ -137,7 +139,7 @@ final class MachineFailoverOperator
             'request' => substr(hash('sha256', 'planned-retry:' . $retry['parent']), 0, 32)];
         self::$checkingBinding = $retry['binding_digest'];
         try {
-            $work = fn () => $this->execute($token, $deadline, $retry);
+            $work = fn () => MachinePlannedRetry::duringContinuation($retry, fn () => $this->execute($token, $deadline, $retry));
             if (app()->bound(MachineFailoverWorkerHeartbeat::class)) {
                 app(MachineFailoverWorkerHeartbeat::class)->duringCheck($deadline, $work);
             } else $work();
