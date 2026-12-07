@@ -216,6 +216,7 @@ class MachineProvisionService
                 $task = Task::query()->create($attributes);
                 if (!$task->exists) throw new CloudException('internal_failure');
                 if ($pending !== null) {
+                    if (!MachineManualChildReplacement::is($pending)) MachineFailoverPool::admitPending($task->id);
                     app(MachineFailoverPendingSource::class)->assertTask($task, $pending, bind: true);
                     DB::table('v2_machine_provision_step')->insert(['task_id' => $id,
                         'state' => MachineFailoverChildReplacement::is($pending) ? 'member_no_dns_replacement' : MachineFailoverPendingSource::STEP,

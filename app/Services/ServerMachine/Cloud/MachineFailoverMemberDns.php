@@ -74,7 +74,7 @@ final class MachineFailoverMemberDns
                 foreach (['run','execution','dns_run'] as $name)
                     if (DB::table('v2_machine_failover_'.$name)->where('service_id',$service)->where('status','running')->exists())
                         throw new CloudException('run_active');
-                if (MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()) throw new CloudException('dns_writer_busy');
+                if (MachineFailoverPool::conflicts($service,$pin['hostname'])) throw new CloudException('dns_writer_busy');
                 $c = MachineDnsCredential::query()->useWritePdo()->findOrFail($pin['credential_id']);
                 if ($saved['id'] !== $pin['set_id'] || $saved['hostname'] !== $pin['hostname'] || !self::matchesProvider($pin,$saved['provider'],$saved['zone'])
                     || $c->provider !== $saved['provider'] || $c->id !== $saved['credential_id'] || $c->revision !== $pin['credential_revision']
@@ -161,7 +161,7 @@ final class MachineFailoverMemberDns
                 $registry->actor((int)$current->admin_id);
                 if (!hash_equals($current->context_hash,$registry->fingerprint($snapshot))) throw new CloudException('config_changed');
                 $managed->assertCurrent($binding,$snapshot,(int)$current->admin_id,$pin['member_id']);
-                if (MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->when($manual,fn ($q) => $q->where('execution_id','!=',$manual->id))->exists()
+                if (MachineFailoverPool::conflicts($child->service_id,$pin['hostname'],$manual?->id)
                     || MachineFailoverExecution::query()->where('service_id',$child->service_id)->where('status','running')->when($manual,fn ($q) => $q->where('id','!=',$manual->id))->exists())
                     throw new CloudException('run_active');
                 $set = $snapshot['dns_sets'][0];

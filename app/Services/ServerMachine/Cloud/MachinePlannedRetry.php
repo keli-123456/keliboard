@@ -45,16 +45,29 @@ final class MachinePlannedRetry
         $step = Step::query()->where('execution_id', $id)->sole();
         $row = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $run->service_id)->lockForUpdate()->first();
         $scope = $intent['scope'];
+        $child = $run->payload['manual_child'] ?? null;
+        $cooldown = $child ? Policy::query()->findOrFail($step->policy_id)->cooldown_seconds
+            : ($step->payload['candidate_retry']['cooldown_seconds'] ?? null);
         if (!$row || !$row->enabled || (int) $row->generation !== $intent['generation']
             || (int) $row->admin_id !== $run->admin_id || (int) $row->service_revision !== $run->service_revision
             || $row->context_hash !== $run->context_hash || $scope['context'] !== $run->context_hash
             || $row->binding_id !== $scope['managed_record'] || $scope['planned']['member_id'] !== $step->member_id
             || $scope['planned']['policy_id'] !== $step->policy_id
-            || ($step->payload['candidate_retry']['cooldown_seconds'] ?? null) !== ($intent['policy_cooldown'] ?? $intent['cooldown'])
-            || MachineCandidateRetry::closeoutKey($run, $step) !== 'planned_policy')
+            || $cooldown !== ($intent['policy_cooldown'] ?? $intent['cooldown'])
+            || ($child ? !MachineIntentJson::same($scope['child'] ?? null, array_diff_key($child,['execution'=>1,'grant'=>1]))
+                : MachineCandidateRetry::closeoutKey($run, $step) !== 'planned_policy'))
             throw new CloudException('operator_scope_changed');
 
-        if ($intent['parent'] !== null) {
+        // First use may materialize settings_scope on the already checked binding.
+        // Persist that exact post-admission digest, never refresh it while waiting.
+        $grant = Grant::query()->where('execution_id', $id)->findOrFail($run->payload['handover_grant_id']);
+        $binding = app(MachineFailoverManagedDns::class)->forGrant($grant);
+        if (!$binding || $binding->id !== $row->binding_id) throw new CloudException('managed_dns_scope_changed');
+        if ($intent['parent'] === null) {
+            $intent['binding_digest'] = MachineFailoverManagedDns::bindingDigest($binding);
+        } else {
+            if (!hash_equals($intent['binding_digest'], MachineFailoverManagedDns::bindingDigest($binding)))
+                throw new CloudException('managed_dns_scope_changed');
             $previous = Step::query()->where('member_id', $step->member_id)->where('id', '<', $step->id)
                 ->orderByDesc('id')->lockForUpdate()->first();
             if (!$previous || $previous->execution_id !== $intent['parent']

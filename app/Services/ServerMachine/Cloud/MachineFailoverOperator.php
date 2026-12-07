@@ -133,7 +133,7 @@ final class MachineFailoverOperator
         // budget and a new grant. Never extend or resubmit the old confirmation.
         $deadline = time() + MachineFailoverOperatorRequests::CHECK_SECONDS;
         $scope = $retry['scope'];
-        $scope['release_id'] = MachineFailoverAgentRelease::current()['id'];
+        if (!isset($scope['child'])) $scope['release_id'] = MachineFailoverAgentRelease::current()['id'];
         $token = ['service' => (int) $row->service_id, 'revision' => (int) $row->service_revision,
             'admin' => (int) $row->admin_id, 'scope' => $scope, 'deferred' => true,
             'request' => substr(hash('sha256', 'planned-retry:' . $retry['parent']), 0, 32)];
@@ -162,7 +162,7 @@ final class MachineFailoverOperator
             if ($expiry <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
             $checking = false;
             if (isset($scope['child'])) {
-                $result = app(MachineManualChildReplacement::class)->start($scope, $admin, $request, $expiry);
+                $result = app(MachineManualChildReplacement::class)->start($scope, $admin, $request, $expiry, $retry);
             } else {
                 $result = isset($scope['managed_record'])
                     ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'], $expiry, $retry)
@@ -286,7 +286,7 @@ final class MachineFailoverOperator
             try {
                 if ($managed) {
                     $this->handover->assertSettledForManaged($service);
-                    if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
+                    if (MachineFailoverPool::conflicts($service, $managed->payload['pin']['hostname'])) throw new CloudException('handover_slot_held');
                     $release = MachineFailoverAgentRelease::current()['id'];
                     $expiry = $view['valid_until'];
                 } else {

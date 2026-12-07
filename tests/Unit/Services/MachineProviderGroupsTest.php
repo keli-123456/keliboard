@@ -266,7 +266,105 @@ class MachineProviderGroupsTest extends TestCase
         self::assertNull($after['pending_members']); self::assertSame($a['members'], $after['members']); Bus::assertNothingDispatched();
     }
 
+    public function test_pool_schedule_fifty_due_services_once_and_skip_disabled(): void
+    {
+        foreach (['2026_11_07_140000_create_machine_failover_services','2026_12_03_000001_create_machine_failover_service_auto'] as $file)
+            (require base_path("database/migrations/$file.php"))->up();
+        config(['queue.connections.redis_failover_operator'=>['driver'=>'redis']]);
+        $due = time()-100;
+        foreach (range(1,51) as $id) {
+            DB::table('v2_machine_failover_service')->insert(['id'=>$id,'name'=>'svc-'.$id,
+                'updated_by'=>1,'created_at'=>$due,'updated_at'=>$due]);
+            DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id'=>$id,'enabled'=>$id!==51,
+                'admin_id'=>1,'generation'=>1,'service_revision'=>1,'changed_at'=>$due,'next_check_at'=>$due-$id]);
+        }
+        $job = \App\Jobs\MachineFailoverServiceAutoCheckJob::class;
+        for ($i=1;$i<=6;++$i) {
+            app(MachineFailoverServiceAuto::class)->schedule();
+            self::assertCount(min(50,10*$i),Bus::dispatched($job));
+        }
+        self::assertSame(range(50,1), Bus::dispatched($job)->pluck('service')->all());
+        self::assertCount(50,Bus::dispatched($job)->pluck('ticket')->unique());
+        self::assertSame(['redis_failover_operator'],Bus::dispatched($job)->pluck('connection')->unique()->values()->all());
+        $row = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',50);
+        $ticket = $row->first()->scan_ticket;
+        $now = now()->timestamp;
+        $row->update(['next_check_at'=>$now+2]);
+        DB::enableQueryLog();
+        $auto = app(MachineFailoverServiceAuto::class);
+        $auto->check(50,1,$ticket);
+        $claim = collect(DB::getQueryLog())->first(fn ($q) =>
+            str_starts_with($q['query'],'update') && in_array($ticket,$q['bindings'],true));
+        DB::disableQueryLog();
+        self::assertGreaterThanOrEqual($now+180,$claim['bindings'][1]);
+        $read = fn () => DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',50)->first();
+        $finished = $read();
+        self::assertSame(50, $finished->service_id);
+        self::assertNull($finished->scan_ticket);
+        self::assertLessThan($now+180,$finished->next_check_at);
+        $auto->check(50,1,$ticket);
+        self::assertEquals($finished,$read());
+    }
+
+    public function test_pool_slots_scope_dns_legacy_exclusion_and_revision(): void
+    {
+        foreach (['2026_11_18_000000_create_machine_failover_handover_grants',
+            '2026_11_18_010000_add_machine_failover_handover_receipts',
+            '2026_12_07_000002_create_machine_failover_pool'] as $file) {
+            (require base_path("database/migrations/$file.php"))->up();
+        }
+        $pool = \App\Services\ServerMachine\Cloud\MachineFailoverPool::class;
+        $grant = \App\Models\MachineFailoverHandoverGrant::class;
+        self::assertSame(['parallelism'=>5,'revision'=>1],$pool::settings());
+        $reserve = fn ($id,$host) => DB::transaction(fn () => $pool::reserve($id,$host));
+        $admit = function ($id,$host) use ($reserve,$grant) {
+            $slot = $reserve($id,$host);
+            return $grant::create(['id'=>(string)\Illuminate\Support\Str::uuid(),'service_id'=>$id,'service_revision'=>1,
+                'admin_id'=>1,'release'=>[],'context_hash'=>str_repeat('1',64),'evidence_sha256'=>bin2hex(random_bytes(32)),
+                'writer_slot'=>$slot['slot'],'issued_at'=>time(),'expires_at'=>time()+60,
+                'stop_receipt'=>['managed_record_id'=>'fixture-'.$id,'pool'=>$slot]]);
+        };
+        $a = $admit(1,'a.example.test');
+        $this->code('handover_slot_held',fn ()=>$reserve(2,'A.example.test.'));
+        $this->code('handover_slot_held',fn ()=>$reserve(1,'b.example.test'));
+        foreach (range(2,5) as $id) $admit($id,"$id.example.test");
+        $this->code('handover_slot_held',fn ()=>$reserve(6,'f.example.test'));
+        $pool::configure(2,1,1);
+        $this->code('config_changed',fn ()=>$pool::configure(5,1,1));
+        $this->code('invalid_pool_settings',fn ()=>$pool::configure(11,2,1));
+        self::assertSame(5,$grant::whereNotNull('writer_slot')->count());
+        $grant::where('service_id','>',1)->update(['writer_slot'=>null]);
+        self::assertSame(3,$reserve(6,'f.example.test')['slot']);
+        $a->update(['writer_slot'=>1,'stop_receipt'=>[]]);
+        $this->code('handover_slot_held',fn ()=>$reserve(6,'f.example.test'));
+    }
+
+    public function test_pool_processes_drain_before_reuse_and_replace_only_missing_slots(): void
+    {
+        $pool = new \App\Services\ServerMachine\Cloud\MachineFailoverWorkerPool();
+        $children = [];
+        $start = function ($id) use (&$children) {
+            return $children[] = new class($id) {
+                public bool $alive=true;
+                public array $signals=[];
+                public function __construct(public int $slot) {}
+                public function isRunning(): bool { return $this->alive; }
+                public function signal($signal): void { $this->signals[]=$signal; }
+            };
+        };
+        $pool->resize(5,$start);
+        $pool->resize(2,$start);
+        $pool->resize(2,$start);
+        self::assertSame([[],[],[15],[15],[15]],array_column($children,'signals'));
+        $pool->resize(5,$start);
+        self::assertCount(5,$children);
+        $children[3]->alive=false;
+        $pool->resize(5,$start);
+        self::assertSame([1,2,3,4,5,4],array_column($children,'slot'));
+    }
+
     public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set'],
+        'pool_planned_inherited_cleanup'=>['member_a_set',false,false,true,true,'aliyun',false,true],
         'automatic child cleanup before yielding to sibling'=>['member_a_set',true,false,false,false,'aliyun',false,true],
         'planned child from healthy source with service automation disabled'=>['member_a_set',false,false,false,true],
         'planned child retries a proven absent droplet'=>['member_a_set',false,false,false,true,'aliyun',true],
@@ -281,6 +379,10 @@ class MachineProviderGroupsTest extends TestCase
     public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun',bool $retryCredential=false,bool $cleanup=false): void
     {
         $this->unreachableChild = $cleanup;
+        if (!$manual && ($cleanup || $retryCredential)) {
+            (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
+            (require base_path('database/migrations/2026_12_07_000002_create_machine_failover_pool.php'))->up();
+        }
         if ($manual && $onlyAnchor) {
             (require base_path('database/migrations/2026_12_03_000004_create_global_cloud_instance_cleanup.php'))->up();
             Schema::table('v2_server', fn (Blueprint $t) => $t->string('host')->nullable());
@@ -859,7 +961,8 @@ class MachineProviderGroupsTest extends TestCase
 
     private function exerciseNoDnsRotation($service,$member,$seed,$sibling,array $report,callable $scan,?callable $afterPublish=null,bool $manual=false,bool $inherited=false): void
     {
-        (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
+        if (!Schema::hasTable('v2_machine_failover_handover_grant'))
+            (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
         $this->bindTestSettings(['app_url' => 'https://panel.example.test', 'server_entry_probe_enable' => true,
             'server_entry_probe_interval' => 5,'server_entry_probe_targets' => ['1.1.1.1','9.9.9.9']]);
         $now = time(); $machine = $this->machine;
@@ -977,7 +1080,7 @@ class MachineProviderGroupsTest extends TestCase
                 self::assertSame('update',$action['kind']); self::assertContains($id,['501','503']); self::assertSame(1,$action['after']['ttl']);
                 $n=array_search($id,array_column($rows,'id'),true); $rows[$n]['content']=$action['after']['content']; $writes[]=$id; return $id;
             };
-            foreach (['publishMemberA','publishMemberIpv6'] as $method) $provider->expects(self::once())->method($method)->willReturnCallback($update);
+            foreach (['publishMemberA','publishMemberIpv6'] as $method) $provider->expects(self::exactly($this->unreachableChild ? 0 : 1))->method($method)->willReturnCallback($update);
             app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$provider);
             $registry=app(MachineFailoverServiceRegistry::class);
             $webPolicy=['service_id'=>$service,'admin_id'=>$this->admin->id,'hostname'=>$set->hostname];
@@ -987,7 +1090,7 @@ class MachineProviderGroupsTest extends TestCase
                 'authority_sha256'=>\App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence::hash($webPolicy),
                 'stop_receipt'=>['manual_attestation_sha256'=>$binding->proof_hash]])]);
             $auto=DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service);
-            $auto->update(['enabled'=>$inherited,'context_hash'=>$binding->context_hash]); $settings=(array)$auto->first();
+            $auto->update(['enabled'=>$inherited,'context_hash'=>$binding->context_hash,'binding_id'=>$binding->id]); $settings=(array)$auto->first();
             config(['machine_failover.workflow'=>\App\Services\ServerMachine\Cloud\MachineFailoverWorkflow::READINESS]);
             \Illuminate\Support\Facades\Cache::put(\App\Services\ServerMachine\Cloud\MachineFailoverQueue::OPERATOR_HEARTBEAT,str_repeat('c',32),120);
             $op=app(\App\Services\ServerMachine\Cloud\MachineFailoverOperator::class);
@@ -1007,12 +1110,23 @@ class MachineProviderGroupsTest extends TestCase
             $seed->update(['evidence'=>$original]);
             if ($inherited) {
                 (require base_path('database/migrations/2026_12_07_000001_create_failover_operator_requests.php'))->up();
+                (require base_path('database/migrations/2026_12_07_000002_create_machine_failover_pool.php'))->up();
+                // An unrelated stalled execution owns the first slot throughout the replacement.
+                $other = DB::transaction(fn () => \App\Services\ServerMachine\Cloud\MachineFailoverPool::reserve(82,'other.example.test'));
+                $held = \App\Models\MachineFailoverHandoverGrant::create([
+                    'id'=>(string)\Illuminate\Support\Str::uuid(),'execution_id'=>(string)\Illuminate\Support\Str::uuid(),
+                    'service_id'=>82,'service_revision'=>1,'admin_id'=>1,'release'=>[],
+                    'context_hash'=>str_repeat('2',64),'evidence_sha256'=>bin2hex(random_bytes(32)),
+                    'writer_slot'=>$other['slot'],'issued_at'=>time(),'expires_at'=>time()+600,
+                    'stop_receipt'=>['managed_record_id'=>'other','pool'=>$other]]);
                 config(['queue.connections.redis_failover_operator'=>['driver'=>'redis','queue'=>'machine_failover_operator',
                     'connection'=>'failover_operator','retry_after'=>90]]);
                 $view=$op->preview($service,$rev,$this->admin->id,$member->id);
             }
-            $reply=$op->start($service,$view['confirmation'],$this->admin->id);
-            self::assertSame($reply,$op->start($service,$view['confirmation'],$this->admin->id)); self::assertSame(0,$creates);
+            if ($this->unreachableChild) self::assertSame(60,$view['retry_cooldown'] ?? null);
+            $confirmation=$view[$this->unreachableChild?'retry_confirmation':'confirmation'];
+            $reply=$op->start($service,$confirmation,$this->admin->id);
+            self::assertSame($reply,$op->start($service,$confirmation,$this->admin->id)); self::assertSame(0,$creates);
             if ($inherited) {
                 self::assertSame('queued',$reply['status']);
                 config(['machine_failover.manual_record_enrollment_scopes'=>[]]);
@@ -1029,6 +1143,11 @@ class MachineProviderGroupsTest extends TestCase
             config(['machine_failover.manual_record_enrollment_scopes'=>[]]); // The dedicated worker never gets the Web enrollment policy.
             $run=\App\Models\MachineFailoverExecution::findOrFail($runId);
             $grant=\App\Models\MachineFailoverHandoverGrant::where('execution_id',$runId)->sole();
+            if ($inherited) {
+                self::assertSame(3,$grant->writer_slot);
+                self::assertSame(0,app(\App\Services\ServerMachine\Cloud\MachineFailoverRunner::class)
+                    ->advanceOperator(false,$held->id)['queued']);
+            }
             $this->code('handover_not_authorized',fn ()=>\App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit::worker($run,fn ()=>null));
             $changed=clone $run; $payload=$run->payload; $payload['manual_child']['member']=$anchor; $changed->payload=$payload;
             $this->code('handover_execution_changed',fn ()=>app(\App\Services\ServerMachine\Cloud\MachineFailoverHandover::class)->assertOriginal($grant,$changed));
@@ -1130,6 +1249,36 @@ class MachineProviderGroupsTest extends TestCase
             $publish($packet($new,$ip,$clock->at,false)); $step();
             self::assertSame('confirming',$journal()['state'],json_encode([$journal(),DB::table(MachineFailoverServiceAuto::TABLE)->value('blocker')]));
             $this->code('candidate_cleanup_unconfirmed',fn ()=>$clock->assertCleanupClear($service));
+            if ($manual) {
+                $step();
+                self::assertCount(1,$journal()['absent_at']);
+                foreach ([0,1,2] as $n) {
+                    self::assertSame($task->id,$member->fresh()->auto_task_id);
+                    $clock->at+=10;
+                    $step();
+                    self::assertCount($n,$journal()['absent_at']);
+                }
+                self::assertSame('cancelled',$run->fresh()->status);
+                self::assertNull($member->fresh()->auto_task_id);
+                self::assertNull($grant->fresh()->writer_slot);
+                self::assertSame('candidate_cleaned',$grant->fresh()->closure_receipt['result']);
+                self::assertSame('active',$source->fresh()->status);
+                self::assertSame([],$writes);
+                $clock->at+=59;
+                $op->continuePlanned($auto->first(),[['id'=>$member->id]]);
+                self::assertSame(1,\App\Models\MachineFailoverExecution::count());
+                $clock->at++;
+                $op->continuePlanned($auto->first(),[['id'=>$member->id]]);
+                self::assertSame(2,\App\Models\MachineFailoverExecution::count());
+                self::assertSame(1,$creates);
+                $next = Bus::dispatched(\App\Jobs\MachineFailoverOperatorRunJob::class)->last();
+                $runner = app(\App\Services\ServerMachine\Cloud\MachineFailoverRunner::class);
+                $next->handle($runner); $next->handle($runner);
+                self::assertSame(2,$creates,json_encode(\App\Models\MachineFailoverExecutionMember::pluck('reason')));
+                self::assertNotSame($task->id,$member->fresh()->auto_task_id);
+                self::assertSame([],$writes);
+                return;
+            }
             $siblingWaiting = true;
             $shadow = $this->createMock(\App\Services\ServerMachine\Cloud\MachineFailoverShadow::class);
             // The normal member is ready to start. Stub only the plan and dispatch boundary.
@@ -1166,7 +1315,11 @@ class MachineProviderGroupsTest extends TestCase
             $publish($packet($new,$ip,time(),true));
             $step(); $step();
             self::assertCount(1,$journal()['absent_at']);
+            $pool = \App\Services\ServerMachine\Cloud\MachineFailoverPool::class;
+            $pool::configure(1,1,$this->admin->id);
+            $reserve = fn () => DB::transaction(fn () => $pool::reserve(82,'other.example.test'));
             foreach ([0,1,2] as $count) {
+                $this->code('handover_slot_held',$reserve);
                 self::assertSame($task->id,$member->fresh()->auto_task_id);
                 self::assertSame('waiting_ipv4_probe',$task->fresh()->status);
                 self::assertSame(0,$checks);
@@ -1180,6 +1333,7 @@ class MachineProviderGroupsTest extends TestCase
             self::assertNull($member->fresh()->auto_task_id);
             self::assertSame('failed',$task->fresh()->status);
             $clock->assertCleanupClear($service);
+            self::assertSame(2,$reserve()['slot']);
             self::assertSame($clock->at+$policy->cooldown_seconds,$clock->lastAutomatic($policy)['retry_at']);
             self::assertNotContains('790',app(MachineProvisionLimits::class)->usage(Account::findOrFail($task->account_id))['external_ids']);
             $conflict::observe($redis,$machine->id,180,[$sibling->installation_id,$source->installation_id]);
@@ -1222,7 +1376,7 @@ class MachineProviderGroupsTest extends TestCase
             config(['machine_failover.manual_record_enrollment_scopes'=>[$service=>$webPolicy]]);
             self::assertNull($op->preview($service,$rev,$this->admin->id,$member->id)['blocker']);
             self::assertSame($expectedCreates,$creates);
-            if ($inherited) $this->verifyChildRetirement($task, $source, $sibling, $rows);
+            if ($inherited) $this->verifyChildRetirement($task, $source, $sibling, $rows, $held);
             return;
         }
         $readback['external_id']='wrong'; $step();
@@ -1263,7 +1417,7 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame($expectedCreates,$creates); self::assertSame(2+$expectedCreates,Task::query()->count()); Http::assertNotSent(fn ($request)=>$request->method()!=='GET');
     }
 
-    private function verifyChildRetirement(Task $task, $source, $sibling, array &$rows): void
+    private function verifyChildRetirement(Task $task, $source, $sibling, array &$rows, $held): void
     {
         $proof = $task->fresh()->payload['child_retirement'];
         self::assertSame('503', $proof['published']['aaaa']);
@@ -1331,6 +1485,11 @@ class MachineProviderGroupsTest extends TestCase
             $rows[] = ['id'=>'599','type'=>'A','content'=>$source->ip];
             $cleanup->run();
             array_pop($rows);
+            // Retirement still waits for quiescence across all DNS writers.
+            $cleanup->run();
+            self::assertSame(0,$deletes);
+            self::assertSame(2,$held->fresh()->writer_slot);
+            $held->update(['writer_slot'=>null,'released_at'=>time()]);
             $rows[3]['id'] = '599';
             $cleanup->run();
             $rows[3]['id'] = '503';

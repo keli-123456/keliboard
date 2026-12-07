@@ -37,6 +37,14 @@ final class MachineFailoverOperatorFailureJournal
         }
     }
 
+    public function registerPool(string $owner): void
+    {
+        $marker = hash('sha256', $owner.':'.getmypid());
+        if (!rewind($this->lock) || !ftruncate($this->lock, 0)
+            || fwrite($this->lock, $marker) !== strlen($marker) || !fflush($this->lock))
+            throw new RuntimeException('operator_journal_lock_unavailable');
+    }
+
     public function close(): void
     {
         if (is_resource($this->lock)) fclose($this->lock);

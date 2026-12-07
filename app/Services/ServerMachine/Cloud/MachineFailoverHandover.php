@@ -59,8 +59,7 @@ final class MachineFailoverHandover
                 if (app(MachineFailoverManagedDns::class)->find($scope['service_id'])) throw new CloudException('managed_dns_operator_only');
                 if (Grant::query()->useWritePdo()->where('evidence_sha256', $scope['evidence_sha256'])->exists())
                     throw new CloudException('handover_evidence_used');
-                if (Grant::query()->useWritePdo()->where('writer_slot', self::SLOT)->exists())
-                    throw new CloudException('handover_slot_held');
+                MachineFailoverPool::assertExclusive();
 
                 $grant = new Grant($scope + ['id' => (string) Str::uuid(), 'admin_id' => $admin, 'writer_slot' => self::SLOT]);
                 $snapshot = $this->current($grant);
@@ -112,7 +111,7 @@ final class MachineFailoverHandover
             $dns->assertCurrent($binding, $snapshot, $admin, $member);
         } else $dns->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true);
         $this->requireSettled($binding->service_id);
-        if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
+        $pool = MachineFailoverPool::reserve($binding->service_id, $binding->payload['pin']['hostname']);
         $this->releasePreviouslySettledReservations($binding);
         if ($automaticGeneration === null) $binding = $dns->bindingForStart($binding, $snapshot, $admin, $member, $review);
         $release = MachineFailoverAgentRelease::current();
@@ -120,9 +119,9 @@ final class MachineFailoverHandover
         try {
             $grant = Grant::query()->create(['id' => (string) Str::uuid(), 'service_id' => $binding->service_id,
                 'service_revision' => $binding->service_revision, 'admin_id' => $admin, 'context_hash' => $binding->context_hash,
-                'release' => $release, 'writer_slot' => self::SLOT, 'issued_at' => $now, 'expires_at' => $now + 1200,
+                'release' => $release, 'writer_slot' => $pool['slot'], 'issued_at' => $now, 'expires_at' => $now + 1200,
                 'evidence_sha256' => MachineFailoverHandoverEvidence::hash([MachineFailoverManagedDns::PURPOSE, $binding->id, $admin, $request]),
-                'stop_receipt' => ['task_release_sha256' => MachineFailoverHandoverEvidence::hash($release)] + $binding->payload['stop_receipt'] + ['launch_mode' => MachineFailoverOperatorPermit::MODE,
+                'stop_receipt' => ($pool['slot'] === 1 ? [] : ['pool'=>$pool]) + ['task_release_sha256' => MachineFailoverHandoverEvidence::hash($release)] + $binding->payload['stop_receipt'] + ['launch_mode' => MachineFailoverOperatorPermit::MODE,
                     'managed_record_id' => $binding->id, 'ownership_proof' => $binding->proof_hash,
                     'authority_sha256' => $binding->payload['authority_sha256']]]);
         } catch (UniqueConstraintViolationException) { throw new CloudException('handover_conflict'); }
@@ -196,7 +195,7 @@ final class MachineFailoverHandover
                     $task = Task::query()->useWritePdo()->find($attempt->task_id);
                     if ($task && $attempt->status === 'cleaned' && ($scope = MachineCandidateRetry::closeoutKey($run, $member)) !== null
                         && $member->phase === 'cancelled' && $member->attempt_id === $attempt->id
-                        && !isset($attempt->payload['instance_id']) && !isset($run->payload['manual_child'])) {
+                        && !isset($attempt->payload['instance_id'])) {
                         $proof = app(MachineCandidateRetry::class)->confirmed($attempt, $task);
                         if (($proof[$scope] ?? null) !== $member->policy_id) return false;
                         $result = 'candidate_cleaned';
@@ -302,7 +301,7 @@ final class MachineFailoverHandover
             $this->available();
             if (!Schema::hasTable('v2_machine_failover_runtime') || !Runtime::query()->lockForUpdate()->find($run->id)) return null;
             $grant = Grant::query()->where('execution_id', $run->id)->lockForUpdate()->first();
-            if (!$grant || $grant->writer_slot !== self::SLOT || $grant->released_at !== null) return null;
+            if (!$grant || !MachineFailoverPool::valid($grant) || $grant->released_at !== null) return null;
             $this->assertOriginal($grant, $run);
             if (!app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task)) return null;
             return $persist();
@@ -371,7 +370,7 @@ final class MachineFailoverHandover
 
     private function quiescent(?Grant $grant, ?Runtime $runtime, ?Execution $run): bool
     {
-        if (!$grant || !$runtime || !$run || $grant->execution_id !== $run->id || $grant->writer_slot !== self::SLOT
+        if (!$grant || !$runtime || !$run || $grant->execution_id !== $run->id || !MachineFailoverPool::valid($grant)
             || $grant->released_at !== null || ($grant->revoked_at === null && $grant->expires_at > now()->getTimestamp())
             || $runtime->lease_until !== null || $runtime->ticket_hash !== null) return false;
         return $runtime->state === 'stopped' && $runtime->stop_requested_at && $run->status === 'stopped'
@@ -448,7 +447,7 @@ final class MachineFailoverHandover
 
     private function active(Grant $grant): void
     {
-        if ($grant->writer_slot !== self::SLOT || $grant->revoked_at !== null || $grant->released_at !== null)
+        if (!MachineFailoverPool::valid($grant) || $grant->revoked_at !== null || $grant->released_at !== null)
             throw new CloudException('handover_revoked');
         $now = now()->getTimestamp();
         if ($grant->issued_at > $now || $grant->expires_at <= $now) throw new CloudException('handover_expired');

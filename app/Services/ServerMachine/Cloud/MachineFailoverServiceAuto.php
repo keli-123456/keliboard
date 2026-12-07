@@ -132,8 +132,13 @@ final class MachineFailoverServiceAuto
     {
         $row = DB::table(self::TABLE)->useWritePdo()->where('service_id', $service)->first();
         if (!$row || !$row->enabled || (int) $row->generation !== $generation || $row->next_check_at <= now()->timestamp) return;
+        // Waiting in the shared operator queue must not consume the running job's lease.
+        $started = now()->timestamp;
+        $until = $started + self::SCAN_LEASE;
+        if (!$this->leaseScope($row)->where('next_check_at','>',$started)->where('scan_ticket',$ticket)
+            ->update(['scan_ticket'=>null,'next_check_at'=>$until])) return;
+        $row->next_check_at = $until;
         $scope = $this->leaseScope($row);
-        if (!(clone $scope)->where('scan_ticket', $ticket)->update(['scan_ticket' => null])) return;
         $reason = $this->scan($row);
         $completed = now()->timestamp;
         $scope->whereNull('scan_ticket')->update(['blocker' => $reason] + (property_exists($row, 'check_interval_seconds')
@@ -226,7 +231,11 @@ final class MachineFailoverServiceAuto
             }
             // Only re-enter after untried members have had their turn, oldest cleanup first.
             if (!$deferred && !$qualified && !$this->running($service)) {
-                app(MachineFailoverOperator::class)->continuePlanned($row, $snapshot['members']);
+                $roster = $snapshot['members'];
+                foreach ($inherited ?? [] as $child) {
+                    if (!$child->auto_task_id) $roster[] = ['id'=>$child->id];
+                }
+                app(MachineFailoverOperator::class)->continuePlanned($row, $roster);
             }
             usort($deferred, fn ($a, $b) => $a[0] <=> $b[0]);
             foreach ($deferred as [, $child, $decision]) {
@@ -293,7 +302,8 @@ final class MachineFailoverServiceAuto
             $active = $dns->find($id);
             if ($active?->id !== $binding?->id) throw new CloudException('managed_dns_scope_changed');
             if ($active) {
-                if (MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()) throw new CloudException('run_active');
+                if (MachineFailoverPool::conflicts($id, $active->payload['pin']['hostname'] ?? ''))
+                    throw new CloudException('run_active');
                 app(MachineFailoverHandover::class)->assertSettledForManaged($id);
                 $member = $active->payload['pin']['member_id'];
                 if ($review !== null) $active = $dns->bindingForStart($active, $latest, $admin, $member, $review, $continuation);

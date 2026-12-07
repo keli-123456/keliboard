@@ -238,7 +238,7 @@ final class MachineMemberIpv6Sync
                 app(MachineFailoverHandover::class)->assertSettledForManaged($set->service_id);
                 foreach (['run','execution','dns_run'] as $name)
                     if (DB::table('v2_machine_failover_'.$name)->where('service_id',$set->service_id)->where('status','running')->exists()) throw new CloudException('run_active');
-                if (\App\Models\MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()
+                if (MachineFailoverPool::conflicts($set->service_id,$set->hostname)
                     || DB::table('v2_machine_dns_binding')->where('hostname',$set->hostname)->where('enabled',true)->exists()) throw new CloudException('dns_writer_busy');
                 $credential = $this->credential($set);
                 if (!$s->enabled) {

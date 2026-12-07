@@ -2491,6 +2491,7 @@ trait TestsHandoverDispatch
     public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel, bool $shared = false): void
     {
         [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
+        if ($shared) (require base_path('database/migrations/2026_12_07_000002_create_machine_failover_pool.php'))->up();
         self::assertArrayNotHasKey('retry_confirmation', $preview());
         (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
         $auto = app(MachineFailoverServiceAuto::class);

@@ -53,6 +53,7 @@ class MachineCloudService
                 + ['instance_count' => (int) ($counts[$account->id] ?? 0)]
                 + ($credentialHealth->available() ? ['credential_health' => $credentialHealth->status($account)] : [])),
             'cleanup_policy' => MachineCloudCleanup::policy(),
+            'failover_pool' => MachineFailoverPool::settings(),
             'credential_health_available' => $credentialHealth->available(),
             'provision_limits_available' => Schema::hasColumn('v2_machine_cloud_account', 'provision_limits'),
             'groups_available' => $groups->available(), 'groups' => $groups->overview(),

@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
+use App\Services\ServerMachine\Cloud\MachineFailoverWorkerPool;
 use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorFailureJournal;
 use App\Services\ServerMachine\Cloud\MachineFailoverQueue as Queue;
@@ -30,7 +31,7 @@ use Throwable;
 
 class WorkMachineFailoverOperator extends Command
 {
-    protected $signature = 'machines:work-operator-failover {--check-dns-runtime : Check DNS handover dependencies and exit without starting a worker}';
+    protected $signature = 'machines:work-operator-failover {--pool} {--check-dns-runtime : Check DNS handover dependencies and exit without starting a worker}';
     protected $description = 'Run the standalone manual failover queue worker';
 
     public function handle(): int
@@ -51,6 +52,11 @@ class WorkMachineFailoverOperator extends Command
                 if (!function_exists($function)) throw new RuntimeException('operator_worker_signals_unavailable');
             $path = config('machine_failover.operator_failure_directory');
             if (!is_string($path) || $path === '' || realpath($path) !== $path) throw new RuntimeException('operator_journal_path_unavailable');
+            $owner = $parent = null;
+            if (($identity = getenv('KELI_WORKER_POOL')) !== false) {
+                if ($this->option('pool')) throw new RuntimeException('nested_worker_pool');
+                [$owner, $parent, $path] = MachineFailoverWorkerPool::child($identity, $path);
+            }
             $journal = new MachineFailoverOperatorFailureJournal($path);
         } catch (Throwable) {
             $this->error('Operator worker preflight failed.');
@@ -59,7 +65,8 @@ class WorkMachineFailoverOperator extends Command
 
         try {
             ProvisionBootstrap::requireTemplates();
-            return $this->runWorker($journal);
+            if ($this->option('pool')) return (new MachineFailoverWorkerPool())->run($journal);
+            return $this->runWorker($journal, $owner, $parent);
         }
         catch (Throwable $error) {
             try { $journal->workerError($error); } catch (Throwable) { /* Leave the prior durable state intact. */ }
@@ -68,7 +75,7 @@ class WorkMachineFailoverOperator extends Command
         } finally { $journal->close(); }
     }
 
-    private function runWorker(MachineFailoverOperatorFailureJournal $journal): int
+    private function runWorker(MachineFailoverOperatorFailureJournal $journal, ?string $owner, ?int $parent): int
     {
         $app = $this->laravel;
         $original = $app['events'];
@@ -104,14 +111,15 @@ class WorkMachineFailoverOperator extends Command
         $events->listen(JobAttempted::class, fn ($event) => $apply($event, fn ($e) => $e->successful()
             ? $journal->completed($e->job) : $journal->failed($e->job)));
 
-        $owner = bin2hex(random_bytes(16)); $lastHeartbeat = 0;
+        $owner ??= bin2hex(random_bytes(16)); $lastHeartbeat = 0;
         $dedicated = Queue::operatorConnection() === Queue::OPERATOR_CONNECTION;
         $heartbeat = $dedicated ? new Heartbeat($owner) : null;
         if ($heartbeat) {
             $app->instance(Heartbeat::class, $heartbeat);
             $events->listen(RequestSending::class, fn () => $heartbeat->pulse());
         }
-        $events->listen(Looping::class, function (Looping $event) use ($journal, $heartbeat, $owner, &$lastHeartbeat) {
+        $events->listen(Looping::class, function (Looping $event) use ($journal, $heartbeat, $owner, $parent, &$lastHeartbeat) {
+            if ($parent !== null && posix_getppid() !== $parent) throw new RuntimeException('worker_pool_stopped');
             if ($event->connectionName !== Queue::operatorConnection() || $event->queue !== Queue::OPERATOR_NAME) return;
             $journal->requireCapacity();
             if ($lastHeartbeat + 3 > time()) return;

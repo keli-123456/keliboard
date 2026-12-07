@@ -26,6 +26,9 @@ class MachineCandidateRetry
     public static function closeoutKey(Execution $run, Member $member): ?string
     {
         if (isset($run->payload['automatic_generation'])) return 'auto_policy';
+        if (isset($run->payload['manual_child'], $member->payload['planned_retry'])
+            && $run->payload['manual_child']['member'] === $member->member_id
+            && $run->payload['manual_child']['policy'] === $member->policy_id) return 'planned_policy';
         return ($member->payload['planned'] ?? false) === true && ($member->payload['agent_only'] ?? false) === true
             && isset($member->payload[self::KEY]) ? 'planned_policy' : null;
     }
@@ -134,7 +137,16 @@ class MachineCandidateRetry
         $this->cleanup(null, $task, Policy::query()->findOrFail($pin['policy']), null, null);
     }
 
-    // Automatic children have no native attempt. The encrypted task owns their journal.
+    public function advancePlannedChild(Task $task, Member $step, Execution $run): void
+    {
+        $pin = $task->payload['pending_source'] ?? [];
+        if (!MachineManualChildReplacement::is($pin) || !MachineIntentJson::same($pin, $run->payload['manual_child'] ?? null)
+            || $step->execution_id !== $run->id || self::closeoutKey($run, $step) !== 'planned_policy')
+            throw new CloudException('candidate_retry_disabled');
+        $this->cleanup(null, $task, Policy::query()->findOrFail($pin['policy']), $step, $run);
+    }
+
+    // Child candidates carry their journal on the task, not a coordinated native attempt.
     private function cleanup(?Attempt $attempt, Task $task, Policy $policy, ?Member $member, ?Execution $run): ?string
     {
         $key = 'machine-cloud:account:' . $task->account_id;
@@ -227,10 +239,10 @@ class MachineCandidateRetry
             if (count($journal['absent_at']) >= 2) {
                 $journal['state'] = 'confirmed'; $journal['confirmed_at'] = $this->clock();
                 $journal['retry_at'] = $this->clock() + $journal['retry_after_seconds'];
-                $scope = $attempt ? self::closeoutKey($run, $member) : 'auto_policy';
+                $scope = $member ? self::closeoutKey($run, $member) : 'auto_policy';
                 if ($scope !== null) $journal[$scope] = $policy->id;
                 $journal['seal'] = $this->seal($journal);
-                DB::transaction(function () use ($attempt, $task, $journal) {
+                DB::transaction(function () use ($attempt, $task, $journal, $member, $run) {
                     $this->save($attempt, $task, $journal);
                     $task->fill(['status' => 'failed', 'reason' => 'candidate_ipv4_unreachable', 'finished_at' => $this->clock()])->save();
                     if ($attempt) {
@@ -241,6 +253,15 @@ class MachineCandidateRetry
                         if (\App\Models\MachineFailoverMember::query()->whereKey($pin['member'])->where('service_id',$pin['service'])
                             ->where('auto_task_id',$task->id)->update(['auto_task_id'=>null]) !== 1)
                             throw new CloudException('candidate_cleanup_scope_changed');
+                        if ($member) {
+                            app(MachineFailoverRunner::class)->guard($run->id);
+                            $bound = Attempt::query()->where('execution_member_id',$member->id)->where('task_id',$task->id)
+                                ->lockForUpdate()->findOrFail($member->attempt_id);
+                            $bound->fill(['status'=>'cleaned'])->save();
+                            $this->confirmed($bound, $task);
+                            $member->fill(['phase'=>'cancelled','reason'=>'candidate_ipv4_unreachable'])->save();
+                            $run->fill(['status'=>'cancelled'])->save();
+                        }
                     }
                     DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $task->id, 'state' => 'candidate_cleanup_confirmed',
                         'reason' => 'candidate_ipv4_unreachable', 'created_at' => $this->clock()]);
@@ -304,7 +325,15 @@ class MachineCandidateRetry
         } else {
             $pin = $task->payload['pending_source'] ?? [];
             $journal = $task->payload['auto_candidate_cleanup'] ?? [];
-            if (($pin['operation'] ?? null) !== MachineFailoverChildReplacement::MODE
+            if ($member) {
+                $bound = Attempt::query()->where('execution_member_id',$member->id)->findOrFail($member->attempt_id);
+                if (!$run || !MachineManualChildReplacement::is($pin) || $bound->task_id !== $task->id
+                    || $bound->account_id !== $task->account_id || $bound->account_revision !== $task->account_revision
+                    || !MachineIntentJson::same($run->payload['manual_child'] ?? null,$pin)
+                    || self::closeoutKey($run,$member) !== 'planned_policy') throw new CloudException('candidate_cleanup_scope_changed');
+                app(MachineFailoverRunner::class)->guard($run->id);
+            }
+            if ((!$member && ($pin['operation'] ?? null) !== MachineFailoverChildReplacement::MODE)
                 || MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true
                 || $pin['policy'] !== $policy->id || $pin['revision'] !== $policy->revision
                 || (!isset($journal['delete_dispatched_at']) && $task->deadline_at <= $this->clock()))
@@ -337,6 +366,15 @@ class MachineCandidateRetry
 
     public function confirmed(Attempt $attempt, Task $task): array
     {
+        $pin = $task->payload['pending_source'] ?? [];
+        if (MachineManualChildReplacement::is($pin)) {
+            $step = Member::query()->findOrFail($attempt->execution_member_id);
+            $run = Execution::query()->findOrFail($step->execution_id);
+            if ($attempt->status !== 'cleaned' || $attempt->task_id !== $task->id || $step->attempt_id !== $attempt->id
+                || self::closeoutKey($run,$step) !== 'planned_policy'
+                || !MachineIntentJson::same($run->payload['manual_child'] ?? null,$pin)) throw new CloudException('candidate_cleanup_unconfirmed');
+            return $this->confirmedChild($task);
+        }
         if ($attempt->status !== 'cleaned' || !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task))
             throw new CloudException('candidate_cleanup_unconfirmed');
         return $this->verify($attempt->payload[self::KEY] ?? [], $task);
@@ -368,8 +406,9 @@ class MachineCandidateRetry
     {
         $pin = $task->payload['pending_source'] ?? [];
         $j = $task->payload['auto_candidate_cleanup'] ?? [];
-        if (($pin['operation'] ?? null) !== MachineFailoverChildReplacement::MODE
-            || ($j['auto_policy'] ?? null) !== $pin['policy']) throw new CloudException('candidate_cleanup_unconfirmed');
+        $manual = MachineManualChildReplacement::is($pin);
+        if ((!$manual && ($pin['operation'] ?? null) !== MachineFailoverChildReplacement::MODE)
+            || ($j[$manual ? 'planned_policy' : 'auto_policy'] ?? null) !== $pin['policy']) throw new CloudException('candidate_cleanup_unconfirmed');
         return $this->verify($j, $task);
     }
 

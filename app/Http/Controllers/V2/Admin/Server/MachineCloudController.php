@@ -5,6 +5,7 @@ use App\Http\Controllers\Controller;
 use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\MachineCloudService;
 use App\Services\ServerMachine\Cloud\MachineCloudCleanup;
+use App\Services\ServerMachine\Cloud\MachineFailoverPool;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Request;
 
@@ -20,6 +21,16 @@ class MachineCloudController extends Controller
         catch (CloudException $error) { return response()->json(['message' => $error->getMessage()], 422); }
     }
     public function fetch(Request $request, MachineCloudService $service) { return $this->run($request, $service, fn () => $service->overview(), false); }
+    public function pool(Request $request, MachineCloudService $service)
+    {
+        return $this->run($request, $service, function () use ($request) {
+            $v = $request->validate(['expected_revision'=>'required|integer|min:1',
+                'parallelism'=>'required|integer|between:1,'.MachineFailoverPool::MAX]);
+            MachineFailoverPool::configure((int)$v['parallelism'], (int)$v['expected_revision'], (int)$request->user()->id);
+            return true;
+        });
+    }
+
     public function cleanupPolicy(Request $request, MachineCloudService $service, MachineCloudCleanup $cleanup)
     {
         $v = $request->validate(['expected_revision' => 'required|integer|min:1', 'enabled' => 'required|boolean',

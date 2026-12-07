@@ -178,7 +178,7 @@ final class MachineFailoverManagedDns
         return self::bindingDigest($binding);
     }
 
-    private static function bindingDigest(Binding $binding): string
+    public static function bindingDigest(Binding $binding): string
     {
         return MachineFailoverHandoverEvidence::hash([$binding->id, $binding->service_id, $binding->service_revision,
             $binding->admin_id, $binding->context_hash, $binding->proof_hash, $binding->payload]);

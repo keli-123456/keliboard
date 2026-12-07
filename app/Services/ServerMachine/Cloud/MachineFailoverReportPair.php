@@ -88,10 +88,14 @@ final class MachineFailoverReportPair
     {
         if (!MachineFailoverOperatorPermit::enabled() || !$machine->is_active) return null;
         $now = time();
-        $grant = Grant::query()->useWritePdo()->where('writer_slot', 1)->whereNull('released_at')
+        $grants = Grant::query()->useWritePdo()->whereNotNull('writer_slot')->whereNull('released_at')
+            ->whereNotNull('execution_id')->whereIn('service_id', ConfiguredMember::query()
+                ->select('service_id')->where('machine_id',$machine->id)->where('enabled',true))
             ->when(!$expired, fn ($q) => $q->whereNull('revoked_at')->where('expires_at', '>', $now))
-            ->where('issued_at', '<=', $now)->whereNotNull('execution_id')->first();
-        if (!MachineFailoverOperatorPermit::issuedForOperator($grant)) return null;
+            ->where('issued_at', '<=', $now)->limit(2)->get();
+        $grant = $grants->first();
+        if ($grants->count() !== 1 || !MachineFailoverPool::valid($grant)
+            || !MachineFailoverOperatorPermit::issuedForOperator($grant)) return null;
         $run = Execution::query()->useWritePdo()->find($grant->execution_id);
         if (!$run || !MachineFailoverOperatorPermit::matches($run) || ($run->deadline_at <= $now) !== $expired
             || $run->admin_id !== $grant->admin_id || $run->service_id !== $grant->service_id

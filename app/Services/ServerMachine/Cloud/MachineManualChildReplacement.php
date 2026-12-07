@@ -54,7 +54,8 @@ final class MachineManualChildReplacement
             'member'=>$id,'name'=>$child->name,'policy'=>$p->id,'revision'=>$p->revision,'joined'=>$child->auto_joined_at,
             'id'=>$identity['id'],'source'=>$i->id,'context'=>$context,'generation'=>0,
             'attempt_limit'=>min($snapshot['service']['attempt_limit'],$child->attempt_limit ?? $snapshot['service']['attempt_limit'])];
-        $scope = ['planned'=>['member_id'=>$id],'child'=>$pin];
+        $scope = ['planned'=>['member_id'=>$id,'policy_id'=>$p->id,'policy_revision'=>$p->revision],
+            'child'=>$pin,'context'=>$context];
         if (!$snapshot['dns_sets']) {
             [$grant,$release,$expiry] = app(MachineFailoverOperator::class)->grant($service,$revision,$admin,$context);
             if (isset($grant->stop_receipt['manual_usdo1']) || isset($grant->stop_receipt['managed_record_id']))
@@ -70,7 +71,7 @@ final class MachineManualChildReplacement
         $managed->assertCurrent($binding,$snapshot,$admin,$anchor['member_id'],initiating:true,settingsOnly:true);
         $this->checkDnsReceipts($snapshot['member_dns_scope']['saved_set'] ?? $snapshot['dns_sets'][0],$service,$id,$anchor['ttl']);
         $this->handover->assertSettledForManaged($service);
-        if (Grant::query()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
+        if (MachineFailoverPool::conflicts($service, $anchor['hostname'])) throw new CloudException('handover_slot_held');
         return $scope + ['managed_record'=>$binding->id];
     }
 
@@ -90,7 +91,7 @@ final class MachineManualChildReplacement
         if ($aaaa && (int)($aaaa->publication_ttl ?? $set['ttl']) !== $set['ttl']) throw new CloudException('dns_ttl_readback_unconfirmed');
     }
 
-    public function start(array $scope,int $admin,string $request,int $expiry): array
+    public function start(array $scope,int $admin,string $request,int $expiry, ?array $retry = null): array
     {
         $pin = $scope['child'];
         $key = hash('sha256',json_encode([$admin,$request],JSON_THROW_ON_ERROR));
@@ -98,7 +99,7 @@ final class MachineManualChildReplacement
         $snapshot = $this->registry->snapshot($pin['service'],$pin['service_revision']);
         $binding = isset($scope['managed_record']) ? $managed->find($pin['service']) : null;
         $review = $binding ? $managed->reviewSettingsChange($binding,$snapshot,$admin,$binding->payload['pin']['member_id']) : null;
-        $run = $this->registry->lockedStart($expiry, fn () => DB::transaction(function () use ($scope,$pin,$admin,$key,$expiry,$binding,$review,$request) {
+        $run = $this->registry->lockedStart($expiry, fn () => DB::transaction(function () use ($scope,$pin,$admin,$key,$expiry,$binding,$review,$request,$retry) {
             if ($old = Run::query()->where('service_id',$pin['service'])->where('admin_id',$admin)->where('request_key',$key)->first()) return $old;
             $snapshot = $this->registry->snapshot($pin['service'],$pin['service_revision']);
             if ($expiry <= time() || $this->inspect($snapshot,$pin['member'],$admin) !== $scope) throw new CloudException('operator_scope_changed');
@@ -118,6 +119,7 @@ final class MachineManualChildReplacement
             Step::query()->create(['execution_id'=>$id,'member_id'=>$pin['member'],'policy_id'=>$pin['policy'],'policy_revision'=>$pin['revision'],
                 'plan_id'=>$plan->id,'episode_key'=>$episode,'payload'=>['priority'=>1,'planned'=>true,'source_instance_id'=>$pin['source']]]);
             $this->handover->bindExecution($grant->id,$id);
+            if ($retry) MachinePlannedRetry::attach($id, $retry);
             Runtime::query()->firstOrCreate(['execution_id'=>$id]);
             return $run->refresh();
         }));
@@ -207,7 +209,8 @@ final class MachineManualChildReplacement
         $task = $attempt ? Task::query()->findOrFail($attempt->task_id) : null;
         if ($task && !MachineIntentJson::same($task->payload['pending_source'] ?? [],$pin)) throw new CloudException('ownership_mismatch');
         if (!$task || $task->status !== 'accepted') {
-            MachineFailoverOperatorPermit::pending($pin,function () use ($pin,$task) {
+            MachinePlannedRetry::duringContinuation($step->payload['planned_retry'] ?? null,
+                fn () => MachineFailoverOperatorPermit::pending($pin,function () use ($pin,$task,$step,$run) {
                 if (!$task || MachineManualCredentialRetry::proven($task)) {
                     [$p] = app(MachineFailoverChildReplacement::class)->scope($pin);
                     $plan = ($task ? $this->retryChoice($pin,$task) : app(MachineFailoverCredentials::class)->selection($p,manualPreview:true))
@@ -217,7 +220,10 @@ final class MachineManualChildReplacement
                 }
                 if (in_array($task->status,['failed','cancelled','needs_review'],true)) throw new CloudException('candidate_not_ready');
                 app(MachineFailoverPendingSource::class)->progress($task,$pin);
-            });
+                if (isset($step->payload['planned_retry']) && $task->refresh()->status === 'waiting_ipv4_probe') {
+                    app(MachineCandidateRetry::class)->advancePlannedChild($task, $step->fresh(), $run);
+                }
+            }));
             return;
         }
         $child = Member::query()->where('service_id',$run->service_id)->where('enabled',true)->findOrFail($pin['member']);

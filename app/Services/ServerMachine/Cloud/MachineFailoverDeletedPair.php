@@ -143,7 +143,7 @@ final class MachineFailoverDeletedPair
         $grant = $q(Grant::class)->where('execution_id', $execution)->sole();
         app(MachineFailoverHandover::class)->assertOriginal($grant, $run);
         if ($run->status !== 'needs_review' || $rt->state !== 'finished' || $rt->lease_until || $rt->ticket_hash || $rt->stop_requested_at
-            || $run->admin_id !== $admin || $grant->admin_id !== $admin || $grant->writer_slot !== 1
+            || $run->admin_id !== $admin || $grant->admin_id !== $admin || !MachineFailoverPool::valid($grant)
             || $grant->released_at || $grant->revoked_at || $grant->closure_receipt !== null || $grant->expires_at > now()->timestamp
             || !MachineFailoverOperatorPermit::issuedForOperator($grant)
             || $q(Execution::class)->where('service_id', $run->service_id)->where('status', 'running')->exists()) $this->changed();
