@@ -48,6 +48,11 @@ final class MachineFailoverOperator
             $token['check_seconds'] = MachineFailoverOperatorRequests::CHECK_SECONDS;
             if (isset($scope['managed_record'])) $token['binding_digest'] = app(MachineFailoverManagedDns::class)
                 ->submissionProof($service, $scope['managed_record'], $admin);
+            if ($retry = MachinePlannedRetry::offer($token)) {
+                $view['retry_cooldown'] = $retry['cooldown'];
+                $view['retry_confirmation'] = Crypt::encryptString(json_encode($token + ['retry_generation' => $retry['generation']], JSON_THROW_ON_ERROR));
+                $view['scope_hash'] = MachineFailoverHandoverEvidence::hash([$view['scope_hash'], $retry]);
+            }
         }
         return $view + ['request_id' => $request, 'confirmation' => Crypt::encryptString(json_encode($token, JSON_THROW_ON_ERROR))];
     }
@@ -94,7 +99,12 @@ final class MachineFailoverOperator
             self::$checkingBinding = $token['binding_digest'] ?? null;
             $deadline = ($token['check_seconds'] ?? null) === MachineFailoverOperatorRequests::CHECK_SECONDS
                 ? $started + MachineFailoverOperatorRequests::CHECK_SECONDS : $token['expires_at'];
-            $work = fn () => $this->execute($token, $deadline);
+            $retry = null;
+            if (isset($token['retry_generation'])) {
+                $retry = MachinePlannedRetry::offer($token);
+                if (!$retry || $retry['generation'] !== $token['retry_generation']) throw new CloudException('operator_scope_changed');
+            }
+            $work = fn () => $this->execute($token, $deadline, $retry);
             $result = app()->bound(MachineFailoverWorkerHeartbeat::class)
                 ? app(MachineFailoverWorkerHeartbeat::class)->duringCheck($deadline, $work) : $work();
             if ($result['execution_id'] !== null) return;
@@ -112,7 +122,31 @@ final class MachineFailoverOperator
         MachineFailoverOperatorRequests::reject($token, $reason);
     }
 
-    private function execute(array $token, ?int $checkDeadline = null): array
+    public function continuePlanned(object $row, array $members): void
+    {
+        if (!app()->runningInConsole() || self::$checkingBinding !== null) return;
+        $retry = MachinePlannedRetry::next($row, $members);
+        if (!$retry) return;
+        // One deterministic successor per closed round, with a new verification
+        // budget and a new grant. Never extend or resubmit the old confirmation.
+        $deadline = time() + MachineFailoverOperatorRequests::CHECK_SECONDS;
+        $scope = $retry['scope'];
+        $scope['release_id'] = MachineFailoverAgentRelease::current()['id'];
+        $token = ['service' => (int) $row->service_id, 'revision' => (int) $row->service_revision,
+            'admin' => (int) $row->admin_id, 'scope' => $scope, 'deferred' => true,
+            'request' => substr(hash('sha256', 'planned-retry:' . $retry['parent']), 0, 32)];
+        self::$checkingBinding = $retry['binding_digest'];
+        try {
+            $work = fn () => $this->execute($token, $deadline, $retry);
+            if (app()->bound(MachineFailoverWorkerHeartbeat::class)) {
+                app(MachineFailoverWorkerHeartbeat::class)->duringCheck($deadline, $work);
+            } else $work();
+        } finally {
+            self::$checkingBinding = null;
+        }
+    }
+
+    private function execute(array $token, ?int $checkDeadline = null, ?array $retry = null): array
     {
         ['request' => $request, 'admin' => $admin, 'service' => $service] = $token;
 
@@ -129,7 +163,7 @@ final class MachineFailoverOperator
                 $result = app(MachineManualChildReplacement::class)->start($scope, $admin, $request, $expiry);
             } else {
                 $result = isset($scope['managed_record'])
-                    ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'], $expiry)
+                    ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'], $expiry, $retry)
                     : MachineFailoverOperatorPermit::start($scope['grant_id'], $service, $token['revision'], $scope['release_id'], $admin,
                         $scope['plan_ids'], fn () => $this->native->start($service, $token['revision'], $scope['plan_ids'], $scope['release_id'],
                             $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null,

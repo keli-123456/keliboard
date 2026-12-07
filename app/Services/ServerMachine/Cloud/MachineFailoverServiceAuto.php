@@ -225,6 +225,9 @@ final class MachineFailoverServiceAuto
                 }
             }
             // Only re-enter after untried members have had their turn, oldest cleanup first.
+            if (!$deferred && !$qualified && !$this->running($service)) {
+                app(MachineFailoverOperator::class)->continuePlanned($row, $snapshot['members']);
+            }
             usort($deferred, fn ($a, $b) => $a[0] <=> $b[0]);
             foreach ($deferred as [, $child, $decision]) {
                 try {

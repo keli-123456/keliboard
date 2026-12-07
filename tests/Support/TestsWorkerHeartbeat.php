@@ -14,7 +14,8 @@ trait TestsWorkerHeartbeat
         config(['database.redis.client'=>'phpredis','database.redis.options'=>[],
             'database.redis.failover_operator'=>['username'=>'operator-worker','password'=>str_repeat('c',64),
                 'host'=>Heartbeat::SOCKET,'port'=>0,'prefix'=>Heartbeat::PREFIX,'persistent'=>false],
-            'queue.connections.'.Queue::OPERATOR_CONNECTION=>['driver'=>'redis','connection'=>'failover_operator','queue'=>Queue::OPERATOR_NAME]]);
+            'queue.connections.'.Queue::OPERATOR_CONNECTION=>['driver'=>'redis','connection'=>'failover_operator',
+                'queue'=>Queue::OPERATOR_NAME,'retry_after'=>Queue::RETRY_AFTER]]);
     }
 
     private function workerHeartbeat($value, $ttl): void

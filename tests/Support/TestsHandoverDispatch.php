@@ -2484,6 +2484,107 @@ trait TestsHandoverDispatch
         $job->handle($operator);
     }
 
+    #[\PHPUnit\Framework\Attributes\TestWith([false], 'unreachable, cool down and succeed')]
+    #[\PHPUnit\Framework\Attributes\TestWith([true], 'disable and re-enable cancels further rounds')]
+    public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel): void
+    {
+        [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
+        self::assertArrayNotHasKey('retry_confirmation', $preview());
+        (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+        $auto = app(MachineFailoverServiceAuto::class);
+        $revision = $preview()['service_revision'];
+        $auto->configure($id, $revision, 0, true, $admin);
+        $view = $preview();
+        self::assertSame(300, $view['retry_cooldown']);
+        self::assertNotSame($view['confirmation'], $view['retry_confirmation']);
+        $operator->start($id, $view['retry_confirmation'], $admin);
+        $manualScopes = config('machine_failover.manual_record_enrollment_scopes');
+        config(['machine_failover.manual_record_enrollment_scopes' => []]);
+        $this->deliverStart(Bus::dispatched(MachineFailoverOperatorStartJob::class)->sole(), $operator);
+        $run = Execution::query()->sole();
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->sole()->handle($this->runner());
+        $task = $this->task();
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
+        $task->refresh();
+        $this->retryClock = new class extends \App\Services\ServerMachine\Cloud\MachineCandidateRetry {
+            public int $at;
+            protected function clock(): int { return $this->at; }
+        };
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
+        $base = $this->retryClock->at = time();
+        $task->fill(['dispatched_at' => $base - 15])->save();
+        $report = fn ($n) => $this->report($this->fixtures[0], $task, $task->public_ips[0], false, $base+$n, true, uptime: 110+$n);
+        $tick = fn () => $this->operatorTick(['id' => $run->id]);
+        $row = DB::table(MachineFailoverServiceAuto::TABLE)->sole();
+        $next = fn ($row) => \App\Services\ServerMachine\Cloud\MachinePlannedRetry::next($row, $run->payload['snapshot']['members']);
+        $report(-10); $report(-9); $tick();
+        $report(-8); $tick();
+        $report(-2); $tick(); $tick();
+        self::assertNull($next($row));
+        self::assertNotNull(Grant::query()->sole()->writer_slot);
+        $this->retryClock->at += 10;
+        self::assertSame('cancelled', $tick()['status']);
+        self::assertNull($next($row));
+        $this->retryClock->at += 300;
+        self::assertSame($run->id, $next($row)['parent']);
+        if ($cancel) {
+            $auto->configure($id, $revision, 1, false, $admin);
+            self::assertNull($next(DB::table(MachineFailoverServiceAuto::TABLE)->sole()));
+            config(['machine_failover.manual_record_enrollment_scopes' => $manualScopes]);
+            $auto->configure($id, $revision, 2, true, $admin);
+            self::assertNull($next(DB::table(MachineFailoverServiceAuto::TABLE)->sole()));
+            self::assertCount(1, $this->posts);
+            return;
+        }
+        // The proof clock moved forward, so also age the fixture's report and account history.
+        $machine = $this->fixtures[0]['machine'];
+        $key = 'machine_addresses:' . $machine->id . ':' . hash('sha256', (string) $machine->token);
+        $rows = \Illuminate\Support\Facades\Cache::get($key);
+        $rows[$task->installation_id]['at'] = $base - 310;
+        \Illuminate\Support\Facades\Cache::put($key, $rows, 3600);
+        Task::query()->whereKey($task->id)->update(['created_at' => $base - 310]);
+        $this->sourceReport($this->fixtures[0], true);
+        $new = $this->release->replicate();
+        $new->fill(['version' => 'v0.1.1000', 'sha256' => str_repeat('c', 64), 'binary_sha256' => str_repeat('d', 64)])->save();
+        config(['machine_provision.new_machine_version' => $new->version]);
+        $auto->schedule();
+        $scan = Bus::dispatched(\App\Jobs\MachineFailoverServiceAutoCheckJob::class)->sole();
+        $scan->handle($auto);
+        $scan->handle($auto);
+        self::assertSame(2, Execution::query()->count(), DB::table(MachineFailoverServiceAuto::TABLE)->value('blocker') ?? '');
+        $operator->continuePlanned($row, $run->payload['snapshot']['members']);
+        self::assertSame(1, Grant::query()->whereNotNull('writer_slot')->count());
+        $second = Execution::query()->where('status', 'running')->sole();
+        self::assertSame($new->id, $second->payload['release']['id']);
+        self::assertNotSame($new->id, $run->payload['release']['id']);
+        $this->release = $new;
+        $job = Bus::dispatched(MachineFailoverOperatorRunJob::class)->sole(fn ($job) => $job->execution === $second->id);
+        $job->handle($this->runner());
+        $job->handle($this->runner());
+        self::assertCount(2, $this->posts, json_encode(app(MachineFailoverNativeBridge::class)->report($second->id, $admin)));
+        self::assertNotSame($task->id, $this->task(1)->id);
+        self::assertSame(1, $this->candidateDeletes);
+        self::assertSame(0, $this->dnsWrites);
+        $nextTask = $this->task(1);
+        self::assertTrue(app(MachineProvisionService::class)->callback($nextTask->id, $nextTask->installation_id, $this->callbackSecret($nextTask), 'succeeded'));
+        $nextTask->refresh();
+        $nextTask->fill(['dispatched_at' => time() - 15])->save();
+        foreach ([-8, -7, -6] as $i) {
+            $this->report($this->fixtures[0], $nextTask, $nextTask->public_ips[0], true, time()+$i, true, uptime: 110+$i);
+        }
+        $target = ['id' => $second->id];
+        for ($i = 0; $i < 14 && ($target['status'] ?? 'running') === 'running'; ++$i) {
+            $nextTask->refresh()->fill(['next_check_at' => 0])->save();
+            $target = $this->operatorTick($target);
+        }
+        self::assertSame('completed', $target['status'], json_encode($target));
+        self::assertSame(1, $this->dnsWrites);
+        self::assertNull($next($row));
+        $operator->continuePlanned($row, $run->payload['snapshot']['members']);
+        self::assertSame(2, Execution::query()->count());
+        self::assertCount(2, $this->posts);
+    }
+
     public function test_deferred_operator_only_uses_the_web_verified_binding_without_enrollment_access(): void
     {
         [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
