@@ -343,7 +343,7 @@ class MachineProviderGroupsTest extends TestCase
         $auto->update(['enabled' => true, 'generation' => 1, 'service_revision' => $a['revision'], 'context_hash' => $registry->fingerprint($scope)]);
         $observer = $this->createMock(MachineFailoverObserver::class);
         $checked = []; $failedChild = null;
-        $observer->method('observeRegistered')->willReturnCallback(function ($id) use (&$checked, &$failedChild) {
+        $observer->method('latestRegistered')->willReturnCallback(function ($id) use (&$checked, &$failedChild) {
             $checked[] = $id;
             return ['state' => $id === $failedChild ? 'failed' : 'healthy', 'threshold_reached' => $id === $failedChild];
         });
@@ -904,8 +904,13 @@ class MachineProviderGroupsTest extends TestCase
         $real=new MachineFailoverObserver($inventory,$probe);
         $observer=$this->createMock(MachineFailoverObserver::class);
         $siblingWaiting = false;
-        $observer->method('observeRegistered')->willReturnCallback(function ($id) use ($policy,$real,&$siblingWaiting) {
-            return $id === $policy->id ? $real->observeRegistered($id)
+        $execute = $scan;
+        $scan = function (...$args) use ($execute, $policy, $real) {
+            \App\Services\ServerMachine\Cloud\MachineFailoverAcceptedReports::forObservation($policy->id, fn () => $real->observeRegistered($policy->id));
+            return $execute(...$args);
+        };
+        $observer->method('latestRegistered')->willReturnCallback(function ($id) use ($policy,$real,&$siblingWaiting) {
+            return $id === $policy->id ? $real->latestRegistered($id)
                 : ['state'=>$siblingWaiting ? 'failed' : 'healthy','threshold_reached'=>$siblingWaiting];
         });
         $observer->method('summary')->willReturnCallback(fn ($p,$at)=>$real->summary($p,$at));
@@ -1478,6 +1483,11 @@ class MachineProviderGroupsTest extends TestCase
         $policy = $this->policy();
         $pool = app(MachineFailoverCredentials::class)->pool($this->group->id, 'linode');
         Cache::forget('machine-cloud:catalog:v2:' . $pool['fingerprint']);
+        $before = Http::recorded()->count();
+        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, observationOnly: true);
+        self::assertContains('provider_not_checked', array_column($checks, 'code'));
+        self::assertNotContains('provider_template_valid', array_column($checks, 'code'));
+        Http::assertSentCount($before);
         $catalog = app(MachineCloudGroupService::class)->withGroup($this->group->id,
             fn () => app(MachineCloudCatalog::class)->validateSavedTemplate($policy));
         $this->assertSame($pool['fingerprint'], $catalog['pool_fingerprint']);

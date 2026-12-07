@@ -12,7 +12,6 @@ use App\Models\MachineFailoverObservation;
 use App\Models\MachineFailoverPlan;
 use App\Models\MachineFailoverPolicy;
 use App\Models\MachineFailoverService;
-use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -115,21 +114,6 @@ final class MachineFailoverServiceAuto
                     + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => $row->scan_due_at ?? $row->next_check_at] : []))) continue;
             MachineFailoverServiceAutoCheckJob::dispatch((int) $row->service_id, (int) $row->generation, $ticket);
         }
-        if (!$this->timingAvailable() || !Schema::hasTable('v2_machine_failover_execution')) return;
-        // A lost scan keeps its execution lease. Only observations may bypass it, never provider work.
-        $overdue = DB::table(self::TABLE)->useWritePdo()->where('enabled', true)
-            ->where('next_check_at', '>', $now)->where('scan_due_at', '<=', $now)
-            ->whereRaw('next_check_at + check_interval_seconds <= ?', [$now + self::SCAN_LEASE])
-            // Keep sampling through closeout until the ordinary scan resumes. A normal claim's
-            // original due time never exceeds its start; a recovery ticket advances it.
-            ->where(fn ($q) => $q->whereRaw('scan_due_at + ? > next_check_at', [self::SCAN_LEASE])
-                ->orWhereIn('service_id', MachineFailoverExecution::query()->select('service_id')->where('status', 'running')))
-            ->orderBy('scan_due_at')->limit(10)->get();
-        foreach ($overdue as $row) {
-            $until = $now + $row->check_interval_seconds;
-            if (!$this->leaseScope($row)->where('scan_due_at', $row->scan_due_at)->update(['scan_due_at' => $until])) continue;
-            MachineFailoverServiceAutoCheckJob::dispatch((int) $row->service_id, (int) $row->generation, null, (int) $row->next_check_at, $until);
-        }
     }
 
     private function leaseScope(object $row): \Illuminate\Database\Query\Builder
@@ -142,45 +126,6 @@ final class MachineFailoverServiceAuto
     {
         return Schema::hasTable('v2_machine_failover_execution') && MachineFailoverExecution::query()->useWritePdo()
             ->where('service_id', $service)->where('status', 'running')->exists();
-    }
-
-    public function observeOverdue(int $service, int $generation, int $lease, int $until): void
-    {
-        $row = DB::table(self::TABLE)->useWritePdo()->where('service_id', $service)->first();
-        $now = now()->timestamp;
-        if (!$row || !$row->enabled || (int) $row->generation !== $generation || (int) $row->next_check_at !== $lease
-            || (int) $row->scan_due_at !== $until || min($lease, $until) <= $now
-            || $row->last_checked_at >= $until - $row->check_interval_seconds) return;
-        MachineFailoverOperatorPermit::requireEnabled();
-        $this->registry->actor((int) $row->admin_id);
-        $reason = $this->observeMembers($service) ?? ($this->running($service) ? 'run_active' : null);
-        $this->leaseScope($row)->where('scan_due_at', $until)->where('last_checked_at', $row->last_checked_at)
-            ->update(['last_checked_at' => now()->timestamp, 'blocker' => $reason]);
-    }
-
-    private function observeMembers(int $service): ?string
-    {
-        $observer = app(MachineFailoverObserver::class);
-        $members = MachineFailoverMember::query()->useWritePdo()->where('service_id', $service)
-            ->where('enabled', true)->orderBy('id')->get();
-        $reason = null;
-        $failure = null;
-        foreach ($members as $member) {
-            try {
-                $read = fn () => $observer->observeRegistered((int) $member->policy_id);
-                if ($member->auto_joined_at !== null) MachineFailoverAcceptedReports::forObservation($member->policy_id, $read);
-                else $read();
-            } catch (LockTimeoutException) {
-                $reason = 'observation_busy';
-            } catch (CloudException $error) {
-                $reason = preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
-            } catch (\Throwable $error) {
-                // Preserve the worker's failure journal without starving later siblings.
-                $failure ??= $error;
-            }
-        }
-        if ($failure) throw $failure;
-        return $reason;
     }
 
     public function check(int $service, int $generation, string $ticket): void
@@ -204,7 +149,7 @@ final class MachineFailoverServiceAuto
         try {
             MachineFailoverOperatorPermit::requireEnabled();
             $this->registry->actor((int) $row->admin_id);
-            if ($this->running($service)) return $this->observeMembers($service) ?? 'run_active';
+            if ($this->running($service)) return 'run_active';
             $snapshot = $this->registry->latestSnapshot($service);
             $scopeVerified = $snapshot['service']['revision'] === (int) $row->service_revision
                 && hash_equals((string) $row->context_hash, $this->registry->fingerprint($snapshot));
@@ -227,8 +172,7 @@ final class MachineFailoverServiceAuto
                     ->where('enabled', true)->whereNotNull('auto_joined_at')->orderBy('id')->get();
                 foreach ($inherited as $child) {
                     try {
-                        $sample = MachineFailoverAcceptedReports::forObservation($child->policy_id,
-                            fn () => $observer->observeRegistered($child->policy_id));
+                        $sample = $observer->latestRegistered($child->policy_id);
                         if ($scopeVerified) {
                             $proof = !$child->auto_task_id && !empty($sample['threshold_reached'])
                                 ? app(MachineCandidateRetry::class)->lastAutomatic(MachineFailoverPolicy::findOrFail($child->policy_id)) : null;
@@ -251,7 +195,7 @@ final class MachineFailoverServiceAuto
                 }
             }
             foreach ($snapshot['members'] as $member) {
-                try { $sample = $observer->observeRegistered($member['policy_id']); }
+                try { $sample = $observer->latestRegistered($member['policy_id']); }
                 catch (CloudException $error) {
                     if ($error->getMessage() !== 'source_admission_not_pending') throw $error;
                     $reason ??= 'source_admission_not_pending';

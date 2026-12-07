@@ -221,7 +221,8 @@ class MachineFailoverPolicyService
     }
 
     public function localChecks(Policy $policy, ?\App\Models\MachineProvisionTask $task = null,
-        ?\App\Models\MachineFailoverAttempt $attempt = null, bool $readOnlyCatalog = false, bool $manualPreview = false): array
+        ?\App\Models\MachineFailoverAttempt $attempt = null, bool $readOnlyCatalog = false, bool $manualPreview = false,
+        bool $observationOnly = false): array
     {
         $credentials = app(MachineFailoverCredentials::class); $grouped = $credentials->grouped($policy);
         $account = Account::query()->find($policy->account_id, ['id', 'provider', 'revision']);
@@ -252,7 +253,8 @@ class MachineFailoverPolicyService
         try { $this->bootstrap->configuredOrigin(); } catch (\Throwable) { $add('panel_origin_invalid', 'blocked'); }
         $supported = MachineProvisionProviders::validTemplateIds($credentials->provider($policy) ?? '', $policy->region, $policy->size, $policy->image);
         $add($supported ? 'template_supported' : 'template_unsupported', $supported ? 'passed' : 'blocked');
-        if ($grouped && ($task === null || $task->dispatched_at === null)) {
+        // Observation snapshots remain provider_not_checked. Preview and dispatch still verify the catalog.
+        if (!$observationOnly && $grouped && ($task === null || $task->dispatched_at === null)) {
             try { app(MachineCloudCatalog::class)->validateSavedTemplate($policy, $readOnlyCatalog); $add('provider_template_valid', 'passed'); }
             catch (CloudException $error) { $add($error->getMessage(), 'blocked'); }
         }

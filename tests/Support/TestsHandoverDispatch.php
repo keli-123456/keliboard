@@ -5,6 +5,7 @@ namespace Tests\Support;
 use App\Jobs\MachineFailoverOperatorRunJob;
 use App\Jobs\MachineFailoverRunJob;
 use App\Jobs\MachineFailoverServiceAutoCheckJob;
+use App\Services\ServerMachine\Cloud\MachineFailoverSourceCollector;
 use App\Models\MachineDnsCredential;
 use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverDnsRun as DnsRun;
@@ -728,7 +729,9 @@ trait TestsHandoverDispatch
         $auto = app(MachineFailoverServiceAuto::class);
         $prefs = DB::table(MachineFailoverServiceAuto::TABLE);
         $set = fn ($g, $on) => $auto->configure($service['id'], $service['revision'], $g, $on, $this->admin->id);
-        $tick = function () use ($prefs, $auto) {
+        $tick = function () use ($prefs, $auto, $source) {
+            // This fixture forces scans faster than the configured interval. Supply the independent sample first.
+            if ((clone $prefs)->value('enabled')) app(MachineFailoverObserver::class)->observeRegistered($source['policy']->id);
             $prefs->update(['next_check_at' => 0]); $auto->schedule();
             $job = Bus::dispatched(\App\Jobs\MachineFailoverServiceAutoCheckJob::class)->last();
             if ($job) {
@@ -1003,6 +1006,7 @@ trait TestsHandoverDispatch
         foreach ([6, 12] as $at) {
             $job = $next($at);
             $this->report($source, $seed, $source['sourceIp'], false, $base + $at, true);
+            app(MachineFailoverSourceCollector::class)->tick();
             $job->handle($auto);
             self::assertSame($base + $at, (int) DB::table('v2_machine_failover_observation')->where('policy_id', $source['policy']->id)->max('checked_at'));
         }
@@ -1834,83 +1838,180 @@ trait TestsHandoverDispatch
         $peerTask = Task::findOrFail($peer->task_id);
         (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
         $prefs = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $run->service_id);
-        $base = time();
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => $seed->evidence + ['initial_source_verified' => true]])->save();
+        $base = time() + 10;
         $prefs->insert(['service_id' => $run->service_id, 'enabled' => true, 'generation' => 1,
             'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id, 'changed_at' => $base-60,
             'next_check_at' => $base, 'check_interval_seconds' => 5]);
         $auto = app(MachineFailoverServiceAuto::class);
-        $schedule = function () use ($auto) {
-            $auto->schedule();
-            return Bus::dispatched(MachineFailoverServiceAutoCheckJob::class)->last();
-        };
-        $sample = fn () => DB::table('v2_machine_failover_observation')->where('policy_id', $peer->policy_id)->latest('id')->first();
-        $publish = function (int $at) use ($source, $peerTask, $peer, $task) {
+        $collector = app(MachineFailoverSourceCollector::class);
+        $publish = function (int $at) use ($source, $seed, $peerTask, $peer, $task) {
             Carbon::setTestNow(Carbon::createFromTimestampUTC($at));
+            $this->report($source, $seed, $source['sourceIp'], true, $at, true);
             $this->report($source, $peerTask, $peer->ip, true, $at, true);
             $this->report($source, $task, $task->public_ips[0], false, $at, true);
         };
-        $real = app(MachineFailoverObserver::class);
-        $busy = $this->createMock(MachineFailoverObserver::class);
-        $busy->expects(self::exactly(2))->method('observeRegistered')->willReturnCallback(
-            function (int $id) use ($source, $real) {
-                if ($id === $source['policy']->id) throw new \Illuminate\Contracts\Cache\LockTimeoutException();
-                return $real->observeRegistered($id);
-            });
-        app()->instance(MachineFailoverObserver::class, $busy);
+        $samples = fn () => DB::table('v2_machine_failover_observation')->where('observed_at', '>=', $base);
         $publish($base);
-        $first = $schedule();
-        $first->handle($auto);
-        app()->instance(MachineFailoverObserver::class, $real);
-        self::assertSame('observation_busy', (clone $prefs)->value('blocker'));
-        self::assertSame($base, $sample()?->checked_at, json_encode((clone $prefs)->first()));
-        self::assertSame($base + 5, (clone $prefs)->value('next_check_at'));
-
-        // The second scan was claimed but never finished. Its 180s execution lease is not a sampling interval.
-        $publish($base + 5);
-        $lost = $schedule();
+        $auto->schedule();
+        $lost = Bus::dispatched(MachineFailoverServiceAutoCheckJob::class)->sole();
         $prefs->update(['scan_ticket' => null]);
-        $lease = (clone $prefs)->value('next_check_at');
-        self::assertSame($base + 185, $lease);
-        $schedule();
-        Bus::assertDispatchedTimes(MachineFailoverServiceAutoCheckJob::class, 2);
-        foreach (['creating', 'waiting_reports', 'checking_ipv4', 'confirming_candidate_cleanup'] as $i => $phase) {
-            Member::where('execution_id', $run->id)->update(['phase' => $phase]);
-            $at = $base + 10 + 5 * $i;
-            $publish($at);
-            $job = $schedule();
-            $schedule();
-            Bus::assertDispatchedTimes(MachineFailoverServiceAutoCheckJob::class, 3 + $i);
-            self::assertNull($job->ticket);
-            $job->handle($auto);
-            $observation = $sample();
-            self::assertSame($at, $observation->checked_at, $phase);
-            self::assertSame($peer->installation_id, $observation->installation_id);
-            self::assertSame('healthy', $observation->state);
-            self::assertSame(0, $observation->consecutive_failures);
-            $job->handle($auto);
-            $lost->handle($auto);
-            self::assertSame($observation->id, $sample()->id);
-            self::assertSame($lease, (clone $prefs)->value('next_check_at'));
-            self::assertSame($at, (clone $prefs)->value('last_checked_at'));
+        $lease = $base + 180;
+        $this->operatorConsumer(false);
+        $locks = [];
+        foreach (['machine-failover:write', 'machine-cloud:credential-groups', 'machine-cloud:account:'.$seed->account_id] as $name) {
+            $locks[] = $lock = \Illuminate\Support\Facades\Cache::lock($name, 300);
+            self::assertTrue($lock->get());
         }
-        $run->update(['status' => 'cancelled']);
-        $publish($base + 30);
-        $after = $schedule();
-        $job->handle($auto);
-        self::assertSame($base + 25, $sample()->checked_at);
-        $after->handle($auto);
-        self::assertSame($base + 30, $sample()->checked_at);
-        self::assertSame($lease, (clone $prefs)->value('next_check_at'));
-        $publish($base + 35);
-        $late = $schedule();
-        $prefs->update(['enabled' => false, 'generation' => 2]);
-        $late->handle($auto);
-        self::assertSame($base + 30, $sample()->checked_at);
-        self::assertNull(MachineFailoverAcceptedReports::reading());
-        self::assertCount(1, $this->posts);
-        self::assertSame(0, $this->candidateDeletes);
-        self::assertSame(0, $this->dnsWrites);
-        Carbon::setTestNow();
+        try {
+            self::assertSame(0, app(MachineFailoverObserver::class)->collectOperator()['policies_checked']);
+            // No heartbeat, no queue consumption, execution locks held throughout all three stages.
+            foreach (['creating', 'waiting_reports', 'checking_ipv4', 'confirming_candidate_cleanup'] as $i => $phase) {
+                Member::where('execution_id', $run->id)->update(['phase' => $phase]);
+                for ($j = 0; $j < 3; ++$j) {
+                    $at = $base + ($i * 3 + $j) * 5;
+                    $publish($at);
+                    $result = $collector->tick();
+                    self::assertSame([], $result['errors'], json_encode($result));
+                    self::assertSame(2, $result['checked']);
+                    self::assertSame(0, $collector->tick()['checked']);
+                    $auto->schedule();
+                    $lost->handle($auto);
+                    (new MachineFailoverServiceAutoCheckJob($run->service_id, 1, null, $lease, $at+5))->handle($auto);
+                    $publish($at + 1);
+                    app(MachineFailoverSourceCollector::class)->tick();
+                    self::assertSame(($i * 3 + $j + 1) * 2, $samples()->count(), $phase);
+                }
+            }
+            foreach ([$source['policy']->id => $seed->installation_id, $peer->policy_id => $peer->installation_id] as $policy => $identity) {
+                $rows = $samples()->where('policy_id', $policy)->orderBy('id')->get();
+                self::assertSame(range($base, $base + 55, 5), $rows->pluck('observed_at')->all());
+                self::assertSame([$identity], $rows->pluck('installation_id')->unique()->values()->all());
+                self::assertSame(['healthy'], $rows->pluck('state')->unique()->values()->all());
+                self::assertSame([0], $rows->pluck('consecutive_failures')->unique()->values()->all());
+            }
+            self::assertSame($lease, (clone $prefs)->value('next_check_at'));
+            self::assertNull((clone $prefs)->value('last_checked_at'));
+            Bus::assertDispatchedTimes(MachineFailoverServiceAutoCheckJob::class, 1);
+            $prefs->update(['check_interval_seconds' => 60]);
+            $publish($base + 60);
+            $collector->tick();
+            self::assertSame(24, $samples()->count());
+            $publish($base + 115);
+            $collector->tick();
+            self::assertSame(26, $samples()->count());
+            $prefs->update(['enabled' => false, 'generation' => 2]);
+            $publish($base + 175);
+            $collector->tick();
+            self::assertSame(26, $samples()->count());
+            self::assertNull(MachineFailoverAcceptedReports::reading());
+            self::assertCount(1, $this->posts);
+            self::assertSame(0, $this->candidateDeletes);
+            self::assertSame(0, $this->dnsWrites);
+        } finally {
+            foreach ($locks as $lock) $lock->release();
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_collector_cli_without_a_consumer_owns_sampling_but_not_execution_tickets(): void
+    {
+        [$source, , $task, $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => $seed->evidence + ['initial_source_verified' => true]])->save();
+        $at = time() + 10;
+        $prefs = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $run->service_id);
+        $prefs->insert(['service_id' => $run->service_id, 'enabled' => true, 'generation' => 1,
+            'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id, 'changed_at' => $at - 60]);
+        try {
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($at));
+            $this->report($source, $seed, $source['sourceIp'], true, $at, true);
+            $this->report($source, Task::findOrFail($peer->task_id), $peer->ip, true, $at, true);
+            $auto = app(MachineFailoverServiceAuto::class);
+            $auto->schedule();
+            Bus::dispatched(MachineFailoverServiceAutoCheckJob::class)->sole()->handle($auto);
+            $before = (array) (clone $prefs)->first();
+            self::assertSame('run_active', $before['blocker']);
+            $samples = fn () => DB::table('v2_machine_failover_observation')->where('observed_at', $at)->count();
+            self::assertSame(0, $samples());
+            $this->operatorConsumer(false);
+            $command = new \App\Console\Commands\CollectMachineFailoverSources();
+            $command->setLaravel(app());
+            $tester = new \Symfony\Component\Console\Tester\CommandTester($command);
+            self::assertSame(0, $tester->execute(['--once' => true]), $tester->getDisplay());
+            self::assertSame(2, $samples());
+            self::assertSame($before, (array) (clone $prefs)->first());
+            self::assertNull(Cache::get(MachineFailoverQueue::OPERATOR_HEARTBEAT));
+            Bus::assertDispatchedTimes(MachineFailoverServiceAutoCheckJob::class, 1);
+            self::assertCount(1, $this->posts);
+            self::assertSame(0, $this->candidateDeletes);
+            self::assertSame(0, $this->dnsWrites);
+        } finally { Carbon::setTestNow(); }
+    }
+
+    public function test_collector_retries_only_the_busy_member_and_never_promotes_stale_evidence(): void
+    {
+        [$source, , $task, $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => $seed->evidence + ['initial_source_verified' => true]])->save();
+        $prefs = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $run->service_id);
+        $base = time() + 10;
+        $prefs->insert(['service_id' => $run->service_id, 'enabled' => true, 'generation' => 1,
+            'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id, 'changed_at' => $base - 60]);
+        $real = app(MachineFailoverObserver::class);
+        $observer = $this->createMock(MachineFailoverObserver::class);
+        $busy = true;
+        $observer->method('collectLocked')->willReturnCallback(function ($policy) use ($real, &$busy, $source) {
+            if ($busy && $policy->id === $source['policy']->id) throw new \Illuminate\Contracts\Cache\LockTimeoutException();
+            return $real->collectLocked($policy);
+        });
+        $collector = new MachineFailoverSourceCollector($observer, app(MachineFailoverServiceRegistry::class));
+        $original = $source['policy']->id;
+        try {
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($base - 5));
+            $this->report($source, $seed, $source['sourceIp'], true, $base - 5, true);
+            self::assertSame('healthy', $real->observeRegistered($original)['state']);
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($base));
+            $this->report($source, $seed, $source['sourceIp'], false, $base, true);
+            $this->report($source, Task::findOrFail($peer->task_id), $peer->ip, true, $base, true);
+            $result = $collector->tick();
+            self::assertCount(1, $result['errors']);
+            self::assertSame(1, $result['checked']);
+            self::assertSame($base, $real->latestRegistered($peer->policy_id)['checked_at']);
+            $busy = false;
+            Carbon::setTestNow(now()->addSecond());
+            self::assertSame(['checked' => 1, 'errors' => []], $collector->tick());
+            $first = $real->latestRegistered($original);
+            self::assertSame(1, $first['consecutive_failures']);
+            Carbon::setTestNow(now()->addSeconds(5));
+            $collector->tick();
+            self::assertSame($first['id'], $real->latestRegistered($original)['id']);
+            self::assertFalse($real->latestRegistered($original)['threshold_reached']);
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($first['valid_until'] + 1));
+            self::assertSame([], $real->latestRegistered($original));
+            $prefs->update(['enabled' => false, 'generation' => 2]);
+            $run->update(['payload' => ['automatic_generation' => 1] + $run->payload]);
+            $at = now()->timestamp + 10;
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($at));
+            $this->report($source, $seed, $source['sourceIp'], true, $at, true);
+            $this->report($source, Task::findOrFail($peer->task_id), $peer->ip, true, $at, true);
+            self::assertSame(['checked' => 1, 'errors' => []], $collector->tick());
+            self::assertSame($at, $real->latestRegistered($original)['checked_at']);
+            self::assertSame($base, DB::table('v2_machine_failover_observation')->where('policy_id', $peer->policy_id)->max('checked_at'));
+            $run->update(['status' => 'cancelled']);
+            Carbon::setTestNow(now()->addSeconds(5));
+            self::assertSame(['checked' => 0, 'errors' => []], $collector->tick());
+            self::assertNull(MachineFailoverAcceptedReports::reading());
+            Bus::assertNotDispatched(MachineFailoverServiceAutoCheckJob::class);
+            self::assertSame(0, $this->candidateDeletes);
+            self::assertSame(0, $this->dnsWrites);
+        } finally { Carbon::setTestNow(); }
     }
 
     public function test_planned_shared_reports_isolate_the_worker_and_sibling_and_reject_unknown_installations(): void

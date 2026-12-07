@@ -27,10 +27,7 @@ final class MachineFailoverServiceAutoCheckJob implements ShouldQueue
     {
         if ($this->job && ($this->job->getConnectionName() !== MachineFailoverQueue::CONNECTION
             || $this->job->getQueue() !== MachineFailoverQueue::OPERATOR_NAME)) return;
-        if ($this->ticket !== null) {
-            $auto->check($this->service, $this->generation, $this->ticket);
-        } elseif (isset($this->lease, $this->until)) {
-            $auto->observeOverdue($this->service, $this->generation, $this->lease, $this->until);
-        }
+        // Old observation-only tickets must never become execution tickets.
+        if ($this->ticket !== null) $auto->check($this->service, $this->generation, $this->ticket);
     }
 }

@@ -34,7 +34,7 @@ class MachineFailoverObserver
     {
         $result = ['enabled' => config('machine_failover.observe_enabled') === true, 'policies_checked' => 0, 'errors' => 0, 'executed' => false];
         if (!$result['enabled'] || !$this->available()) return $result;
-        $policies = Policy::query();
+        $policies = $this->legacyPolicies();
         if (Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at'))
             $policies->whereNotIn('id', Member::query()->whereNotNull('auto_joined_at')->select('policy_id'));
         foreach ($policies->orderBy('id')->limit(100)->pluck('id') as $id) {
@@ -55,12 +55,22 @@ class MachineFailoverObserver
         return $this->recordObservation($id);
     }
 
+    private function legacyPolicies(): \Illuminate\Database\Eloquent\Builder
+    {
+        $policies = Policy::query();
+        if (Schema::hasTable(MachineFailoverServiceAuto::TABLE)) {
+            $policies->whereNotIn('id', Member::query()->select('policy_id')->where('enabled', true)
+                ->whereIn('service_id', DB::table(MachineFailoverServiceAuto::TABLE)->select('service_id')->where('enabled', true)));
+        }
+        return $policies;
+    }
+
     public function collectOperator(): array
     {
         MachineFailoverOperatorPermit::requireLegacyClosed();
         if (!$this->available()) throw new CloudException('migration_required');
         $result = ['policies_checked' => 0, 'errors' => 0, 'executed' => false];
-        $ids = Policy::query()
+        $ids = $this->legacyPolicies()
             ->whereIn('id', Member::query()->where('enabled', true)
                 ->when(Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at'), fn ($q) => $q->whereNull('auto_joined_at'))
                 ->select('policy_id'))
@@ -88,55 +98,81 @@ class MachineFailoverObserver
         return Cache::lock('machine-failover:write', 60)->block(2, function () use ($id, $operator) {
             $policy = Policy::query()->findOrFail($id);
             $lock = $policy->credential_group_id ? 'machine-cloud:credential-groups' : 'machine-cloud:account:' . $policy->account_id;
-            return Cache::lock($lock, 60)->block(2, fn () => DB::transaction(function () use ($id, $operator) {
-                $policy = Policy::query()->whereKey($id)->lockForUpdate()->firstOrFail();
-                if ($operator && !$this->operatorSource($policy)) throw new CloudException('source_admission_not_pending');
-                $now = now()->getTimestamp();
-                $sample = $operator
-                    ? MachineFailoverAcceptedReports::forMonitoring($policy->id, fn () => $this->capture($policy, $now))
-                    : $this->capture($policy, $now);
-                $previous = Observation::query()->where('policy_id', $id)->where('policy_revision', $policy->revision)->latest('id')->first();
-                $valid = in_array($sample['state'], ['healthy', 'failed'], true);
-                $same = $previous && hash_equals($previous->context_key, $sample['context_key']);
-                $key = $this->hash([$id, $policy->revision, $sample['context_key'], $valid ? $sample['checked_at']
-                    : [$sample['state'], $sample['reason'], $previous?->id]]);
-                if ($valid) {
-                    $lastAt = Observation::query()->where('policy_id', $id)->where('policy_revision', $policy->revision)
-                        ->where('context_key', $sample['context_key'])->whereIn('state', ['healthy', 'failed'])->max('checked_at');
-                    if ($lastAt !== null && $sample['checked_at'] < $lastAt + $sample['interval']) {
-                        $this->prune($id, $now); return $this->present($previous);
-                    }
-                } elseif ($same && $previous->state === $sample['state'] && $previous->reason === $sample['reason']) {
-                    $this->prune($id, $now); return $this->present($previous);
-                }
-                $baseline = $same ? $previous->baseline_at : null;
-                $count = 0; $firstFailure = null;
-                if ($sample['state'] === 'healthy') $baseline = $sample['checked_at'];
-                if ($sample['state'] === 'failed') {
-                    $continuous = $same && $previous->state === 'failed' && $previous->checked_at < $sample['checked_at']
-                        && $sample['checked_at'] - $previous->checked_at <= $sample['interval'] * 2 + 10;
-                    // Only a sealed cleanup can split a continuing outage into a new automatic intent.
-                    if ($operator && $continuous) {
-                        $cutoff = app(MachineCandidateRetry::class)->lastAutomatic($policy)['confirmed_at'] ?? 0;
-                        if ($previous->first_failure_at <= $cutoff && $sample['checked_at'] > $cutoff) $continuous = false;
-                    }
-                    $count = $continuous ? min(1000000, $previous->consecutive_failures + 1) : 1;
-                    $firstFailure = $continuous ? $previous->first_failure_at : $sample['checked_at'];
-                }
-                $reached = $count >= $policy->failure_threshold;
-                $row = Observation::query()->create(array_intersect_key($sample, array_flip(['context_key', 'installation_id', 'state', 'reason', 'checked_at', 'valid_until']))
-                    + ['policy_id' => $id, 'policy_revision' => $policy->revision, 'sample_key' => $key, 'observed_at' => $now,
-                        'baseline_at' => $baseline, 'first_failure_at' => $firstFailure, 'consecutive_failures' => $count, 'threshold_reached' => $reached]);
-                // A plan is an immutable decision snapshot, never a provisioning request or budget reservation.
-                $obsolete = Plan::query()->where('policy_id', $id)->where('status', 'blocked');
-                if (!$reached || !$same) $obsolete->update(['status' => 'superseded', 'closed_at' => $now,
-                    'closed_reason' => $sample['state'] === 'healthy' ? 'recovered' : 'evidence_changed']);
-                else $obsolete->where('policy_revision', '!=', $policy->revision)->update(['status' => 'superseded', 'closed_at' => $now, 'closed_reason' => 'policy_changed']);
-                if ($reached) $this->plan($policy, $row, $now);
-                $this->prune($id, $now);
-                return $this->present($row);
-            }));
+            return Cache::lock($lock, 60)->block(2, fn () => DB::transaction(fn () =>
+                $this->recordLocked(Policy::query()->lockForUpdate()->findOrFail($id), $operator)));
         });
+    }
+
+    /** Execution consumes evidence, never manufactures another observation while advancing a task. */
+    public function latestRegistered(int $id): array
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $policy = Policy::query()->useWritePdo()->findOrFail($id);
+        if (!$this->operatorSource($policy)) throw new CloudException('source_admission_not_pending');
+        $row = Observation::query()->useWritePdo()->where('policy_id', $id)
+            ->where('policy_revision', $policy->revision)->latest('id')->first();
+        if (!$row || $row->valid_until < now()->timestamp || !MachineOwnedInstance::query()->useWritePdo()
+            ->where('active_policy_id', $id)->where('policy_revision', $policy->revision)
+            ->where('status', 'active')->where('installation_id', $row->installation_id)->exists()) return [];
+        return $this->present($row);
+    }
+
+    /** The collector already holds this policy's row lock. No provider or global writer lock is needed. */
+    public function collectLocked(Policy $policy): array
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        if (DB::transactionLevel() < 1) throw new \LogicException('observation_transaction_required');
+        return $this->recordLocked($policy, true);
+    }
+
+    private function recordLocked(Policy $policy, bool $operator): array
+    {
+        $id = $policy->id;
+        if ($operator && !$this->operatorSource($policy)) throw new CloudException('source_admission_not_pending');
+        $now = now()->getTimestamp();
+        $sample = $operator
+            ? MachineFailoverAcceptedReports::forMonitoring($policy->id, fn () => $this->capture($policy, $now))
+            : $this->capture($policy, $now);
+        $previous = Observation::query()->where('policy_id', $id)->where('policy_revision', $policy->revision)->latest('id')->first();
+        $valid = in_array($sample['state'], ['healthy', 'failed'], true);
+        $same = $previous && hash_equals($previous->context_key, $sample['context_key']);
+        $key = $this->hash([$id, $policy->revision, $sample['context_key'], $valid ? $sample['checked_at']
+            : [$sample['state'], $sample['reason'], $previous?->id]]);
+        if ($valid) {
+            $lastAt = Observation::query()->where('policy_id', $id)->where('policy_revision', $policy->revision)
+                ->where('context_key', $sample['context_key'])->whereIn('state', ['healthy', 'failed'])->max('checked_at');
+            if ($lastAt !== null && $sample['checked_at'] < $lastAt + $sample['interval']) {
+                $this->prune($id, $now); return $this->present($previous);
+            }
+        } elseif ($same && $previous->state === $sample['state'] && $previous->reason === $sample['reason']) {
+            $this->prune($id, $now); return $this->present($previous);
+        }
+        $baseline = $same ? $previous->baseline_at : null;
+        $count = 0; $firstFailure = null;
+        if ($sample['state'] === 'healthy') $baseline = $sample['checked_at'];
+        if ($sample['state'] === 'failed') {
+            $continuous = $same && $previous->state === 'failed' && $previous->checked_at < $sample['checked_at']
+                && $sample['checked_at'] - $previous->checked_at <= $sample['interval'] * 2 + 10;
+            // Only a sealed cleanup can split a continuing outage into a new automatic intent.
+            if ($operator && $continuous) {
+                $cutoff = app(MachineCandidateRetry::class)->lastAutomatic($policy)['confirmed_at'] ?? 0;
+                if ($previous->first_failure_at <= $cutoff && $sample['checked_at'] > $cutoff) $continuous = false;
+            }
+            $count = $continuous ? min(1000000, $previous->consecutive_failures + 1) : 1;
+            $firstFailure = $continuous ? $previous->first_failure_at : $sample['checked_at'];
+        }
+        $reached = $count >= $policy->failure_threshold;
+        $row = Observation::query()->create(array_intersect_key($sample, array_flip(['context_key', 'installation_id', 'state', 'reason', 'checked_at', 'valid_until']))
+            + ['policy_id' => $id, 'policy_revision' => $policy->revision, 'sample_key' => $key, 'observed_at' => $now,
+                'baseline_at' => $baseline, 'first_failure_at' => $firstFailure, 'consecutive_failures' => $count, 'threshold_reached' => $reached]);
+        // A plan is an immutable decision snapshot, never a provisioning request or budget reservation.
+        $obsolete = Plan::query()->where('policy_id', $id)->where('status', 'blocked');
+        if (!$reached || !$same) $obsolete->update(['status' => 'superseded', 'closed_at' => $now,
+            'closed_reason' => $sample['state'] === 'healthy' ? 'recovered' : 'evidence_changed']);
+        else $obsolete->where('policy_revision', '!=', $policy->revision)->update(['status' => 'superseded', 'closed_at' => $now, 'closed_reason' => 'policy_changed']);
+        if ($reached) $this->plan($policy, $row, $now);
+        $this->prune($id, $now);
+        return $this->present($row);
     }
 
     public function history(int $id, int $revision): array
@@ -283,7 +319,7 @@ class MachineFailoverObserver
     private function plan(Policy $policy, Observation $row, int $now): void
     {
         $episode = $this->hash([$policy->id, $policy->revision, $row->context_key, $row->baseline_at, $row->first_failure_at]);
-        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy);
+        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, observationOnly: true);
         $blockers = array_column(array_filter($checks, fn ($check) => $check['status'] !== 'passed'), 'code');
         $actor = User::query()->find($policy->getRawOriginal('updated_by'), ['id', 'is_admin', 'banned']);
         if (!$actor || !$actor->is_admin || $actor->banned) $blockers[] = 'permission_revoked';

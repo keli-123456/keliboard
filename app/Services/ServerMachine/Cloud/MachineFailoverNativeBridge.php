@@ -225,10 +225,6 @@ class MachineFailoverNativeBridge
         if ($run->status !== 'running') return $this->report($id, $admin);
         $runner = app(MachineFailoverRunner::class); $runner->guard($id);
         $members = Member::query()->where('execution_id', $id)->get();
-        // Turning off admission must not strand an already committed run waiting for source evidence.
-        if (isset($run->payload['automatic_generation'])) {
-            foreach ($members as $member) app(MachineFailoverObserver::class)->observeRegistered($member->policy_id);
-        }
         $members = $singleMember ? $runner->order($id, $members) : $members->sortBy(fn ($row) => [$row->payload['priority'], $row->id]);
         foreach ($members as $row) {
             if (in_array($row->phase, self::FINISHED, true)) continue;
