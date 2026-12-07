@@ -14,6 +14,8 @@ use Illuminate\Support\Facades\DB;
 /** No queue, execution ticket, heartbeat or provider call participates in the sampling clock. */
 final class MachineFailoverSourceCollector
 {
+    private const SAMPLE_STATES = ['healthy', 'failed'];
+
     private array $next = [];
 
     public function __construct(private MachineFailoverObserver $observer, private MachineFailoverServiceRegistry $registry) {}
@@ -86,15 +88,18 @@ final class MachineFailoverSourceCollector
 
             // Recheck after serialization, including on restart or overlapping collector processes.
             $last = Observation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)
-                ->latest('id')->value('observed_at');
+                ->latest('id')->first(['id', 'observed_at', 'state']);
             $now = now()->timestamp;
-            if ($last !== null && $last + $interval > $now) return $last + $interval;
+            if ($last && in_array($last->state, self::SAMPLE_STATES, true) && $last->observed_at + $interval > $now)
+                return $last->observed_at + $interval;
             $read = fn () => $this->observer->collectLocked($policy);
             $observe = fn () => $member->auto_joined_at !== null
                 ? MachineFailoverAcceptedReports::forObservation($policy->id, $read) : $read();
-            if (class_exists(MachineFailoverDomainState::class)) MachineFailoverDomainState::withEvidence($observe);
-            else $observe();
-            return $now + $interval;
+            $row = class_exists(MachineFailoverDomainState::class)
+                ? MachineFailoverDomainState::withEvidence($observe) : $observe();
+            // A deduplicated report or a diagnostic row must not consume another full interval.
+            if (!in_array($row['state'] ?? null, self::SAMPLE_STATES, true) || $row['id'] === $last?->id) return $now + 1;
+            return $row['observed_at'] + $interval;
         });
     }
 }

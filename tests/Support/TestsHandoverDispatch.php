@@ -1955,6 +1955,60 @@ trait TestsHandoverDispatch
         } finally { Carbon::setTestNow(); }
     }
 
+    public function test_collector_rechecks_late_probes_every_second_without_recounting_failures_or_delaying_siblings(): void
+    {
+        [$source, , , $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        $peerTask = Task::findOrFail($peer->task_id);
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => $seed->evidence + ['initial_source_verified' => true]])->save();
+        $base = time() + 10;
+        DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id' => $run->service_id, 'enabled' => true,
+            'generation' => 1, 'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id, 'changed_at' => $base - 60]);
+        $collector = app(MachineFailoverSourceCollector::class);
+        $history = fn ($policy) => DB::table('v2_machine_failover_observation')->where('policy_id', $policy)
+            ->where('observed_at', '>=', $base)->orderBy('id')->get();
+        $original = $source['policy']->id;
+        try {
+            for ($second = 0; $second <= 15; $second++) {
+                Carbon::setTestNow(Carbon::createFromTimestampUTC($base + $second));
+                if ($second % 5 === 0) $this->report($source, $peerTask, $peer->ip, true, $base + $second, true);
+                // The probe completed at +5, but wasn't visible until +6. A too-close report at +12 is not another failure.
+                $probe = [0 => 0, 6 => 5, 12 => 9, 13 => 10][$second] ?? null;
+                if ($probe !== null) $this->report($source, $seed, $source['sourceIp'], $probe === 0, $base + $probe, true);
+                $expected = (int) ($second % 5 === 0) + (int) in_array($second, [0, 5, 6, 11, 12, 13], true);
+                self::assertSame(['checked' => $expected, 'errors' => []], $collector->tick(), "second $second");
+                self::assertSame(0, $collector->tick()['checked']);
+                if ($second === 12) self::assertSame([0, 1], $history($original)->pluck('consecutive_failures')->all());
+            }
+            $rows = $history($original);
+            self::assertSame([$base, $base+6, $base+13], $rows->pluck('observed_at')->all());
+            self::assertSame([$base, $base+5, $base+10], $rows->pluck('checked_at')->all());
+            self::assertSame([0, 1, 2], $rows->pluck('consecutive_failures')->all());
+            self::assertSame(range($base, $base+15, 5), $history($peer->policy_id)->pluck('observed_at')->all());
+
+            // An expired probe records a diagnostic, not a new sampling deadline, even across a restart.
+            $expired = $rows->last()->valid_until + 1;
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($expired));
+            self::assertSame([], $collector->tick()['errors']);
+            self::assertSame('unknown', $history($original)->last()->state);
+            Carbon::setTestNow(now()->addSecond());
+            $this->report($source, $seed, $source['sourceIp'], true, $expired + 1, true);
+            self::assertSame([], app(MachineFailoverSourceCollector::class)->tick()['errors']);
+            $recovered = $history($original)->last();
+            self::assertSame('healthy', $recovered->state);
+            self::assertSame($expired + 1, $recovered->observed_at);
+            self::assertSame(0, $recovered->consecutive_failures);
+            self::assertSame([], $collector->tick()['errors']);
+            self::assertCount(5, $history($original));
+            Bus::assertNotDispatched(MachineFailoverServiceAutoCheckJob::class);
+            self::assertCount(1, $this->posts);
+            self::assertSame(0, $this->candidateDeletes);
+            self::assertSame(0, $this->dnsWrites);
+        } finally { Carbon::setTestNow(); }
+    }
+
     public function test_collector_retries_only_the_busy_member_and_never_promotes_stale_evidence(): void
     {
         [$source, , $task, $run] = $this->plannedOverlapFixture();
