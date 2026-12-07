@@ -16,8 +16,10 @@ final class MachineFailoverServiceAutoCheckJob implements ShouldQueue
     public int $tries = 1;
     public int $timeout = MachineFailoverQueue::JOB_TIMEOUT;
 
-    public function __construct(public readonly int $service, public readonly int $generation, public readonly string $ticket)
-    {
+    public function __construct(
+        public readonly int $service, public readonly int $generation, public readonly ?string $ticket,
+        public readonly ?int $lease = null, public readonly ?int $until = null,
+    ) {
         $this->onConnection(MachineFailoverQueue::CONNECTION)->onQueue(MachineFailoverQueue::OPERATOR_NAME);
     }
 
@@ -25,6 +27,10 @@ final class MachineFailoverServiceAutoCheckJob implements ShouldQueue
     {
         if ($this->job && ($this->job->getConnectionName() !== MachineFailoverQueue::CONNECTION
             || $this->job->getQueue() !== MachineFailoverQueue::OPERATOR_NAME)) return;
-        $auto->check($this->service, $this->generation, $this->ticket);
+        if ($this->ticket !== null) {
+            $auto->check($this->service, $this->generation, $this->ticket);
+        } elseif (isset($this->lease, $this->until)) {
+            $auto->observeOverdue($this->service, $this->generation, $this->lease, $this->until);
+        }
     }
 }

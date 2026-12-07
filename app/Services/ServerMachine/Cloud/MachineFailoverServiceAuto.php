@@ -12,6 +12,7 @@ use App\Models\MachineFailoverObservation;
 use App\Models\MachineFailoverPlan;
 use App\Models\MachineFailoverPolicy;
 use App\Models\MachineFailoverService;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -20,6 +21,7 @@ final class MachineFailoverServiceAuto
     public const TABLE = 'v2_machine_failover_service_auto';
     public const NEW_INTERVAL = 60;
     public const LEGACY_INTERVAL = 5;
+    private const SCAN_LEASE = 180;
 
     public function __construct(private MachineFailoverServiceRegistry $registry) {}
 
@@ -109,22 +111,100 @@ final class MachineFailoverServiceAuto
             $ticket = bin2hex(random_bytes(16));
             if (!DB::table(self::TABLE)->where('service_id', $row->service_id)->where('generation', $row->generation)
                 ->where('enabled', true)->where('next_check_at', $row->next_check_at)
-                ->where('next_check_at', '<=', $now)->update(['next_check_at' => $now + 180, 'scan_ticket' => $ticket]
+                ->where('next_check_at', '<=', $now)->update(['next_check_at' => $now + self::SCAN_LEASE, 'scan_ticket' => $ticket]
                     + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => $row->scan_due_at ?? $row->next_check_at] : []))) continue;
             MachineFailoverServiceAutoCheckJob::dispatch((int) $row->service_id, (int) $row->generation, $ticket);
         }
+        if (!$this->timingAvailable() || !Schema::hasTable('v2_machine_failover_execution')) return;
+        // A lost scan keeps its execution lease. Only observations may bypass it, never provider work.
+        $overdue = DB::table(self::TABLE)->useWritePdo()->where('enabled', true)
+            ->where('next_check_at', '>', $now)->where('scan_due_at', '<=', $now)
+            ->whereRaw('next_check_at + check_interval_seconds <= ?', [$now + self::SCAN_LEASE])
+            // Keep sampling through closeout until the ordinary scan resumes. A normal claim's
+            // original due time never exceeds its start; a recovery ticket advances it.
+            ->where(fn ($q) => $q->whereRaw('scan_due_at + ? > next_check_at', [self::SCAN_LEASE])
+                ->orWhereIn('service_id', MachineFailoverExecution::query()->select('service_id')->where('status', 'running')))
+            ->orderBy('scan_due_at')->limit(10)->get();
+        foreach ($overdue as $row) {
+            $until = $now + $row->check_interval_seconds;
+            if (!$this->leaseScope($row)->where('scan_due_at', $row->scan_due_at)->update(['scan_due_at' => $until])) continue;
+            MachineFailoverServiceAutoCheckJob::dispatch((int) $row->service_id, (int) $row->generation, null, (int) $row->next_check_at, $until);
+        }
+    }
+
+    private function leaseScope(object $row): \Illuminate\Database\Query\Builder
+    {
+        return DB::table(self::TABLE)->where('service_id', $row->service_id)->where('enabled', true)
+            ->where('generation', $row->generation)->where('next_check_at', $row->next_check_at);
+    }
+
+    private function running(int $service): bool
+    {
+        return Schema::hasTable('v2_machine_failover_execution') && MachineFailoverExecution::query()->useWritePdo()
+            ->where('service_id', $service)->where('status', 'running')->exists();
+    }
+
+    public function observeOverdue(int $service, int $generation, int $lease, int $until): void
+    {
+        $row = DB::table(self::TABLE)->useWritePdo()->where('service_id', $service)->first();
+        $now = now()->timestamp;
+        if (!$row || !$row->enabled || (int) $row->generation !== $generation || (int) $row->next_check_at !== $lease
+            || (int) $row->scan_due_at !== $until || min($lease, $until) <= $now
+            || $row->last_checked_at >= $until - $row->check_interval_seconds) return;
+        MachineFailoverOperatorPermit::requireEnabled();
+        $this->registry->actor((int) $row->admin_id);
+        $reason = $this->observeMembers($service) ?? ($this->running($service) ? 'run_active' : null);
+        $this->leaseScope($row)->where('scan_due_at', $until)->where('last_checked_at', $row->last_checked_at)
+            ->update(['last_checked_at' => now()->timestamp, 'blocker' => $reason]);
+    }
+
+    private function observeMembers(int $service): ?string
+    {
+        $observer = app(MachineFailoverObserver::class);
+        $members = MachineFailoverMember::query()->useWritePdo()->where('service_id', $service)
+            ->where('enabled', true)->orderBy('id')->get();
+        $reason = null;
+        $failure = null;
+        foreach ($members as $member) {
+            try {
+                $read = fn () => $observer->observeRegistered((int) $member->policy_id);
+                if ($member->auto_joined_at !== null) MachineFailoverAcceptedReports::forObservation($member->policy_id, $read);
+                else $read();
+            } catch (LockTimeoutException) {
+                $reason = 'observation_busy';
+            } catch (CloudException $error) {
+                $reason = preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
+            } catch (\Throwable $error) {
+                // Preserve the worker's failure journal without starving later siblings.
+                $failure ??= $error;
+            }
+        }
+        if ($failure) throw $failure;
+        return $reason;
     }
 
     public function check(int $service, int $generation, string $ticket): void
     {
         $row = DB::table(self::TABLE)->useWritePdo()->where('service_id', $service)->first();
         if (!$row || !$row->enabled || (int) $row->generation !== $generation || $row->next_check_at <= now()->timestamp) return;
-        $scope = DB::table(self::TABLE)->where('service_id', $row->service_id)->where('enabled', true)->where('generation', $row->generation);
+        $scope = $this->leaseScope($row);
         if (!(clone $scope)->where('scan_ticket', $ticket)->update(['scan_ticket' => null])) return;
+        $reason = $this->scan($row);
+        $completed = now()->timestamp;
+        $scope->whereNull('scan_ticket')->update(['blocker' => $reason] + (property_exists($row, 'check_interval_seconds')
+            ? ['last_checked_at' => $completed, 'scan_due_at' => null, 'next_check_at' => DB::raw($completed . ' + check_interval_seconds')]
+            : ['next_check_at' => $completed + self::LEGACY_INTERVAL]));
+    }
+
+    private function scan(object $row): ?string
+    {
+        $service = (int) $row->service_id;
+        $generation = (int) $row->generation;
         $reason = null; $scopeVerified = false;
         try {
             MachineFailoverOperatorPermit::requireEnabled();
             $this->registry->actor((int) $row->admin_id);
+            if ($this->running($service)) return $this->observeMembers($service) ?? 'run_active';
             $snapshot = $this->registry->latestSnapshot($service);
             $scopeVerified = $snapshot['service']['revision'] === (int) $row->service_revision
                 && hash_equals((string) $row->context_hash, $this->registry->fingerprint($snapshot));
@@ -185,7 +265,7 @@ final class MachineFailoverServiceAuto
             if (!$scopeVerified) {
                 // Observe the saved roster, but never execute with a ticket from before the edit.
                 $this->refreshExecutionScope($row, $snapshot, $reason);
-                return;
+                return null;
             }
             if ($qualified && !(Schema::hasColumn('v2_machine_failover_member','auto_task_id')
                 && MachineFailoverMember::query()->where('service_id',$service)->whereNotNull('auto_task_id')->exists())
@@ -226,11 +306,7 @@ final class MachineFailoverServiceAuto
             $firstIssue = app(MachineFailoverPendingSource::class)->advance($row);
             $reason ??= $firstIssue;
         }
-        $completed = now()->timestamp;
-        $scope->where('next_check_at', $row->next_check_at)->whereNull('scan_ticket')
-            ->update(['blocker' => $reason] + (property_exists($row, 'check_interval_seconds')
-                ? ['last_checked_at' => $completed, 'scan_due_at' => null, 'next_check_at' => DB::raw($completed . ' + check_interval_seconds')]
-                : ['next_check_at' => $completed + self::LEGACY_INTERVAL]));
+        return $reason;
     }
 
     private function refreshExecutionScope(object $claim, array $snapshot, ?string $observationIssue): void

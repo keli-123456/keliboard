@@ -4,6 +4,7 @@ namespace Tests\Support;
 
 use App\Jobs\MachineFailoverOperatorRunJob;
 use App\Jobs\MachineFailoverRunJob;
+use App\Jobs\MachineFailoverServiceAutoCheckJob;
 use App\Models\MachineDnsCredential;
 use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverDnsRun as DnsRun;
@@ -23,6 +24,7 @@ use App\Services\ServerMachine\Cloud\MachineFailoverHandover;
 use App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence;
 use App\Services\ServerMachine\Cloud\MachineFailoverHandoverRecovery;
 use App\Services\ServerMachine\Cloud\MachineFailoverNativeBridge;
+use App\Services\ServerMachine\Cloud\MachineFailoverObserver;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperator;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorControl;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
@@ -1823,6 +1825,92 @@ trait TestsHandoverDispatch
             'request_id' => bin2hex(random_bytes(16)), 'status' => 'completed', 'payload' => ['native_completion' => $receipt]])->save();
         $task->fill(['evidence' => ['acceptance_instance_id' => $instance->id, 'readiness_verified' => true,
             'ipv4_probe' => 'reachable', 'native_dns_completion' => $receipt['seal']]])->save();
+    }
+
+    public function test_active_replacement_keeps_collecting_siblings_even_if_a_scan_is_lost(): void
+    {
+        [$source, $machine, $task, $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        $peerTask = Task::findOrFail($peer->task_id);
+        (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
+        $prefs = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $run->service_id);
+        $base = time();
+        $prefs->insert(['service_id' => $run->service_id, 'enabled' => true, 'generation' => 1,
+            'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id, 'changed_at' => $base-60,
+            'next_check_at' => $base, 'check_interval_seconds' => 5]);
+        $auto = app(MachineFailoverServiceAuto::class);
+        $schedule = function () use ($auto) {
+            $auto->schedule();
+            return Bus::dispatched(MachineFailoverServiceAutoCheckJob::class)->last();
+        };
+        $sample = fn () => DB::table('v2_machine_failover_observation')->where('policy_id', $peer->policy_id)->latest('id')->first();
+        $publish = function (int $at) use ($source, $peerTask, $peer, $task) {
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($at));
+            $this->report($source, $peerTask, $peer->ip, true, $at, true);
+            $this->report($source, $task, $task->public_ips[0], false, $at, true);
+        };
+        $real = app(MachineFailoverObserver::class);
+        $busy = $this->createMock(MachineFailoverObserver::class);
+        $busy->expects(self::exactly(2))->method('observeRegistered')->willReturnCallback(
+            function (int $id) use ($source, $real) {
+                if ($id === $source['policy']->id) throw new \Illuminate\Contracts\Cache\LockTimeoutException();
+                return $real->observeRegistered($id);
+            });
+        app()->instance(MachineFailoverObserver::class, $busy);
+        $publish($base);
+        $first = $schedule();
+        $first->handle($auto);
+        app()->instance(MachineFailoverObserver::class, $real);
+        self::assertSame('observation_busy', (clone $prefs)->value('blocker'));
+        self::assertSame($base, $sample()?->checked_at, json_encode((clone $prefs)->first()));
+        self::assertSame($base + 5, (clone $prefs)->value('next_check_at'));
+
+        // The second scan was claimed but never finished. Its 180s execution lease is not a sampling interval.
+        $publish($base + 5);
+        $lost = $schedule();
+        $prefs->update(['scan_ticket' => null]);
+        $lease = (clone $prefs)->value('next_check_at');
+        self::assertSame($base + 185, $lease);
+        $schedule();
+        Bus::assertDispatchedTimes(MachineFailoverServiceAutoCheckJob::class, 2);
+        foreach (['creating', 'waiting_reports', 'checking_ipv4', 'confirming_candidate_cleanup'] as $i => $phase) {
+            Member::where('execution_id', $run->id)->update(['phase' => $phase]);
+            $at = $base + 10 + 5 * $i;
+            $publish($at);
+            $job = $schedule();
+            $schedule();
+            Bus::assertDispatchedTimes(MachineFailoverServiceAutoCheckJob::class, 3 + $i);
+            self::assertNull($job->ticket);
+            $job->handle($auto);
+            $observation = $sample();
+            self::assertSame($at, $observation->checked_at, $phase);
+            self::assertSame($peer->installation_id, $observation->installation_id);
+            self::assertSame('healthy', $observation->state);
+            self::assertSame(0, $observation->consecutive_failures);
+            $job->handle($auto);
+            $lost->handle($auto);
+            self::assertSame($observation->id, $sample()->id);
+            self::assertSame($lease, (clone $prefs)->value('next_check_at'));
+            self::assertSame($at, (clone $prefs)->value('last_checked_at'));
+        }
+        $run->update(['status' => 'cancelled']);
+        $publish($base + 30);
+        $after = $schedule();
+        $job->handle($auto);
+        self::assertSame($base + 25, $sample()->checked_at);
+        $after->handle($auto);
+        self::assertSame($base + 30, $sample()->checked_at);
+        self::assertSame($lease, (clone $prefs)->value('next_check_at'));
+        $publish($base + 35);
+        $late = $schedule();
+        $prefs->update(['enabled' => false, 'generation' => 2]);
+        $late->handle($auto);
+        self::assertSame($base + 30, $sample()->checked_at);
+        self::assertNull(MachineFailoverAcceptedReports::reading());
+        self::assertCount(1, $this->posts);
+        self::assertSame(0, $this->candidateDeletes);
+        self::assertSame(0, $this->dnsWrites);
+        Carbon::setTestNow();
     }
 
     public function test_planned_shared_reports_isolate_the_worker_and_sibling_and_reject_unknown_installations(): void
