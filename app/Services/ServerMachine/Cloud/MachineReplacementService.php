@@ -63,7 +63,7 @@ class MachineReplacementService
             'monthly_limit_usd' => $policy->monthly_limit_usd];
     }
 
-    public function plannedBlockers(array $snapshot, int $memberId): array
+    public function plannedBlockers(array $snapshot, int $memberId, bool $worker = false): array
     {
         $member = collect($snapshot['members'])->firstWhere('id', $memberId);
         if (!$member) throw new CloudException('member_missing');
@@ -71,14 +71,14 @@ class MachineReplacementService
         if ($policy->revision !== $member['policy_revision']) throw new CloudException('config_changed');
         $mode = MachineFailoverWorkflow::configured();
         $workflow = MachineFailoverAgentOnly::eligible($policy, $snapshot, $mode) ? $mode : MachineFailoverWorkflow::PROTOCOL;
-        return $this->policyBlockers($policy, $snapshot, $workflow, manualPreview: true);
+        return $this->policyBlockers($policy, $snapshot, $workflow, manualPreview: true, warmCatalog: $worker);
     }
 
     private function policyBlockers(Policy $policy, ?array $dnsScope, ?string $workflow,
-        ?Task $task = null, ?Attempt $attempt = null, bool $manualPreview = false): array
+        ?Task $task = null, ?Attempt $attempt = null, bool $manualPreview = false, bool $warmCatalog = false): array
     {
         $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, $task, $attempt,
-            readOnlyCatalog: $manualPreview, manualPreview: $manualPreview);
+            readOnlyCatalog: $manualPreview && !$warmCatalog, manualPreview: $manualPreview);
         $checks = app(MachineNativeDnsAdmission::class)->policyChecks($policy, $checks, $dnsScope, $workflow);
         $blocked = array_filter($checks, fn ($check) => $check['status'] !== 'passed'
             && !in_array($check['code'], ['execution_disabled', 'provider_not_checked',

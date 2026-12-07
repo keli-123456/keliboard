@@ -75,7 +75,7 @@ final class MachineFailoverOperatorPermit
     {
         if (!self::enabled()) throw new CloudException('orchestration_disabled');
         self::requireLegacyClosed();
-        $queue = config('queue.connections.' . MachineFailoverQueue::CONNECTION, []);
+        $queue = config('queue.connections.' . MachineFailoverQueue::operatorConnection(), []);
         if (($queue['driver'] ?? null) !== 'redis' || ($queue['retry_after'] ?? 0) <= MachineFailoverQueue::JOB_TIMEOUT
             || ($queue['block_for'] ?? null) !== null) throw new CloudException('runner_disabled');
     }

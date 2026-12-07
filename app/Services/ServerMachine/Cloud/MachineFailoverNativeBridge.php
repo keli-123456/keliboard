@@ -194,6 +194,7 @@ class MachineFailoverNativeBridge
                         + ($retry === null ? [] : ['candidate_retry' => $retry])];
             }
             if ($admission !== null) app(MachineFailoverAdmission::class)->assertStart($admission, $snapshot, $release, array_column($rows, 'episode_key', 'plan_id'));
+            if ($planned !== null) MachineFailoverOperatorRequests::register($key);
             $run = Execution::query()->create(['id' => (string) Str::uuid(), 'service_id' => $service, 'service_revision' => $revision,
                 'admin_id' => $admin, 'request_key' => $key, 'intent_hash' => $intent, 'context_hash' => $this->registry->fingerprint($snapshot),
                 'payload' => ['snapshot' => $snapshot, 'release' => $release]

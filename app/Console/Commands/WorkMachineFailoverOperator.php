@@ -91,7 +91,7 @@ class WorkMachineFailoverOperator extends Command
             memory_reset_peak_usage();
         });
         $apply = static function ($event, callable $record) use ($worker): void {
-            if ($event->connectionName !== Queue::CONNECTION || $event->job->getQueue() !== Queue::OPERATOR_NAME) return;
+            if ($event->connectionName !== Queue::operatorConnection() || $event->job->getQueue() !== Queue::OPERATOR_NAME) return;
             try { $record($event); }
             catch (Throwable $error) { $worker->shouldQuit = true; throw $error; }
         };
@@ -104,7 +104,7 @@ class WorkMachineFailoverOperator extends Command
 
         $owner = bin2hex(random_bytes(16)); $lastHeartbeat = 0;
         $events->listen(Looping::class, function (Looping $event) use ($journal, $owner, &$lastHeartbeat) {
-            if ($event->connectionName !== Queue::CONNECTION || $event->queue !== Queue::OPERATOR_NAME) return;
+            if ($event->connectionName !== Queue::operatorConnection() || $event->queue !== Queue::OPERATOR_NAME) return;
             $journal->requireCapacity();
             if ($lastHeartbeat + 3 > time()) return;
             if (!Cache::put(Queue::OPERATOR_HEARTBEAT, $owner, Queue::OPERATOR_HEARTBEAT_SECONDS))
@@ -119,7 +119,7 @@ class WorkMachineFailoverOperator extends Command
         if ($directBinding !== null) $app->instance(DispatcherContract::class, $events);
         Facade::clearResolvedInstance('events');
         try {
-            return $worker->setCache(Cache::store())->daemon(Queue::CONNECTION, Queue::OPERATOR_NAME,
+            return $worker->setCache(Cache::store())->daemon(Queue::operatorConnection(), Queue::OPERATOR_NAME,
                 new WorkerOptions(memory: 128, timeout: Queue::JOB_TIMEOUT, sleep: 1, maxTries: 1, maxJobs: 100, maxTime: 900));
         } catch (Throwable $error) {
             try { $journal->workerError($error); } catch (Throwable) { /* Leave the prior durable state intact. */ }

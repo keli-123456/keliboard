@@ -16,6 +16,12 @@ final class MachineFailoverOperator
 {
     private const PURPOSE = 'native_failover_start_v1';
     private const ENROLL = 'native_failover_dns_enroll_v1';
+    private static ?string $checkingBinding = null;
+
+    public static function checkingBinding(string $digest): bool
+    {
+        return self::$checkingBinding !== null && hash_equals(self::$checkingBinding, $digest);
+    }
 
     public function __construct(private MachineFailoverServiceRegistry $registry, private MachineFailoverShadow $shadow,
         private MachineFailoverTriggerPreview $plans, private MachineFailoverNativeBridge $native, private MachineFailoverRunner $runner,
@@ -35,12 +41,32 @@ final class MachineFailoverOperator
         $request = bin2hex(random_bytes(16));
         $token = ['purpose' => self::PURPOSE, 'admin' => $admin, 'service' => $service, 'revision' => $revision,
             'request' => $request, 'expires_at' => $view['valid_until'], 'scope' => $scope];
+        if ($plannedMember !== null && MachineFailoverOperatorRequests::available()) {
+            $token['deferred'] = true;
+            if (isset($scope['managed_record'])) $token['binding_digest'] = app(MachineFailoverManagedDns::class)
+                ->submissionProof($service, $scope['managed_record'], $admin);
+        }
         return $view + ['request_id' => $request, 'confirmation' => Crypt::encryptString(json_encode($token, JSON_THROW_ON_ERROR))];
     }
 
     public function start(int $service, string $confirmation, int $admin): array
     {
         $this->registry->actor($admin);
+        $token = $this->decode($service, $confirmation, $admin);
+        $existing = $this->receipt($service, $token['request'], $admin);
+        if ($existing['status'] !== null) return $existing;
+        if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
+        if (!empty($token['deferred'])) {
+            if (isset($token['binding_digest']) && !hash_equals($token['binding_digest'],
+                app(MachineFailoverManagedDns::class)->submissionProof($service, $token['scope']['managed_record'], $admin)))
+                throw new CloudException('managed_dns_scope_changed');
+            return MachineFailoverOperatorRequests::submit($token, $confirmation);
+        }
+        return $this->execute($token);
+    }
+
+    private function decode(int $service, string $confirmation, int $admin): array
+    {
         try {
             $token = json_decode(Crypt::decryptString($confirmation), true, 8, JSON_THROW_ON_ERROR);
         } catch (DecryptException | \JsonException) {
@@ -51,15 +77,42 @@ final class MachineFailoverOperator
             || !is_int($token['expires_at'] ?? null) || !is_array($token['scope'] ?? null)
             || !is_string($token['request'] ?? null)) throw new CloudException('operator_confirmation_invalid');
 
-        $request = $token['request'];
-        $existing = $this->receipt($service, $request, $admin);
-        if ($existing['execution_id'] !== null) return $existing;
-        if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
+        return $token;
+    }
+
+    public function processStart(int $service, string $confirmation, int $admin): void
+    {
+        $token = $this->decode($service, $confirmation, $admin);
+        if (!app()->runningInConsole() || self::$checkingBinding !== null || empty($token['deferred']) || !isset($token['scope']['planned']['member_id'])
+            || !MachineFailoverOperatorRequests::claim($token, $confirmation)) return;
+
+        try {
+            if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
+            self::$checkingBinding = $token['binding_digest'] ?? null;
+            $result = $this->execute($token);
+            if ($result['execution_id'] !== null) return;
+            $reason = 'operator_start_busy';
+        } catch (CloudException $error) {
+            $reason = preg_match('/^[a-z][a-z0-9_]{0,63}$/D', $error->getMessage()) ? $error->getMessage() : 'unavailable';
+        } catch (\Throwable $error) {
+            MachineFailoverOperatorRequests::reject($token, 'unavailable');
+            throw $error;
+        } finally {
+            self::$checkingBinding = null;
+        }
+        // A committed run has already changed 'checking' to 'registered', so a
+        // post-commit notification failure cannot turn success into rejection.
+        MachineFailoverOperatorRequests::reject($token, $reason);
+    }
+
+    private function execute(array $token): array
+    {
+        ['request' => $request, 'admin' => $admin, 'service' => $service] = $token;
 
         $checking = true;
         try {
             $plannedMember = $token['scope']['planned']['member_id'] ?? null;
-            [$view, $scope] = $this->inspect($service, $token['revision'], $admin, $plannedMember);
+            [$view, $scope] = $this->inspect($service, $token['revision'], $admin, $plannedMember, !empty($token['deferred']));
             if ($scope === null) throw new CloudException($view['blocker']);
             if ($scope !== $token['scope']) throw new CloudException('operator_scope_changed');
             if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
@@ -92,10 +145,17 @@ final class MachineFailoverOperator
         $this->registry->actor($admin);
         if (!preg_match('/^[a-f0-9]{32}$/D', $request)) throw new CloudException('invalid_request_id');
         if (!Schema::hasTable('v2_machine_failover_execution')) throw new CloudException('runtime_migration_required');
-        $run = Execution::query()->useWritePdo()->where('admin_id', $admin)->where('service_id', $service)
+        $run = $this->execution($service, $request, $admin);
+        if (!$run) return MachineFailoverOperatorRequests::receipt($service, $admin, $request)
+            ?? ['execution_id' => null, 'status' => null];
+        return ['execution_id' => $run->id, 'status' => $run->status];
+    }
+
+    private function execution(int $service, string $request, int $admin): ?Execution
+    {
+        return Execution::query()->useWritePdo()->where('admin_id', $admin)->where('service_id', $service)
             ->where('request_key', hash('sha256', json_encode([$admin, $request], JSON_THROW_ON_ERROR)))
             ->first(['id', 'status']);
-        return ['execution_id' => $run?->id, 'status' => $run?->status];
     }
 
     public function enroll(int $service, string $confirmation, int $admin): array
@@ -112,7 +172,7 @@ final class MachineFailoverOperator
         return ['managed' => true];
     }
 
-    private function inspect(int $service, int $revision, int $admin, ?int $plannedMember = null): array
+    private function inspect(int $service, int $revision, int $admin, ?int $plannedMember = null, bool $worker = false): array
     {
         $this->registry->actor($admin);
         $report = $plannedMember === null ? $this->shadow->report($service, $revision, $admin, manualPreview: true) : null;
@@ -210,7 +270,7 @@ final class MachineFailoverOperator
                 throw new CloudException($view['blockers'][0]);
             }
             if ($plannedMember !== null) {
-                $checks = app(MachineReplacementService::class)->plannedBlockers($snapshot, $plannedMember);
+                $checks = app(MachineReplacementService::class)->plannedBlockers($snapshot, $plannedMember, $worker);
                 if ($checks) {
                     $view['blockers'] = array_values(array_unique(array_map(
                         fn ($code) => $code === 'pre_create_check_unknown' ? 'replacement_guard_failed' : $code, $checks)));

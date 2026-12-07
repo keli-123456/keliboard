@@ -167,6 +167,31 @@ final class MachineFailoverManagedDns
         return is_array($policy) ? $policy : null;
     }
 
+    // Recheck the Web-only enrollment policy on submission. A worker can verify
+    // the signed digest of this existing binding, never enroll a new record.
+    public function submissionProof(int $service, string $id, int $admin): string
+    {
+        $binding = $this->find($service);
+        if (!$binding || $binding->id !== $id || $binding->admin_id !== $admin)
+            throw new CloudException('managed_dns_scope_changed');
+        if (isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) $this->assertManualPolicy($binding);
+        return self::bindingDigest($binding);
+    }
+
+    private static function bindingDigest(Binding $binding): string
+    {
+        return MachineFailoverHandoverEvidence::hash([$binding->id, $binding->service_id, $binding->service_revision,
+            $binding->admin_id, $binding->context_hash, $binding->proof_hash, $binding->payload]);
+    }
+
+    private function assertManualPolicy(Binding $binding): void
+    {
+        $policy = $this->manualPolicy($binding->service_id);
+        if (!array_key_exists('release', $binding->payload)) unset($policy['release_id']);
+        if ($policy === null || !hash_equals($binding->payload['authority_sha256'], MachineFailoverHandoverEvidence::hash($policy)))
+            throw new CloudException('managed_dns_scope_changed');
+    }
+
     public function assertCurrent(Binding $binding, array $snapshot, int $admin, int $member, bool $initiating = false, bool $settingsOnly = false, ?int $automaticGeneration = null): void
     {
         if ($binding->admin_id !== $admin || $binding->active_service_id !== $snapshot['service']['id']
@@ -185,12 +210,10 @@ final class MachineFailoverManagedDns
             if (!$anchored || !isset($snapshot['member_dns_scope']) || !app()->runningInConsole()) throw new CloudException('managed_dns_scope_changed');
             $this->assertAutomationOwnsBinding($binding, $admin, $automaticGeneration);
         } elseif ($initiating && isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) {
-            $policy = $this->manualPolicy($binding->service_id);
-            // Preserve the exact signed scope of legacy receipts, including their historical release ID.
-            if (!array_key_exists('release', $binding->payload)) unset($policy['release_id']);
-            if ($policy === null
-                || !hash_equals($binding->payload['authority_sha256'], MachineFailoverHandoverEvidence::hash($policy)))
-                throw new CloudException('managed_dns_scope_changed');
+            if ($settingsOnly && app()->runningInConsole() && MachineFailoverOperator::checkingBinding(self::bindingDigest($binding))
+                && env('MACHINE_FAILOVER_MANUAL_RECORD_ENROLLMENT') === null
+                && config('machine_failover.manual_record_enrollment_scopes', []) === []) return;
+            $this->assertManualPolicy($binding);
         }
     }
 

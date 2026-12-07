@@ -20,12 +20,12 @@ final class MachineFailoverServiceAutoCheckJob implements ShouldQueue
         public readonly int $service, public readonly int $generation, public readonly ?string $ticket,
         public readonly ?int $lease = null, public readonly ?int $until = null,
     ) {
-        $this->onConnection(MachineFailoverQueue::CONNECTION)->onQueue(MachineFailoverQueue::OPERATOR_NAME);
+        $this->onConnection(MachineFailoverQueue::operatorConnection())->onQueue(MachineFailoverQueue::OPERATOR_NAME);
     }
 
     public function handle(MachineFailoverServiceAuto $auto): void
     {
-        if ($this->job && ($this->job->getConnectionName() !== MachineFailoverQueue::CONNECTION
+        if ($this->job && ($this->job->getConnectionName() !== MachineFailoverQueue::operatorConnection()
             || $this->job->getQueue() !== MachineFailoverQueue::OPERATOR_NAME)) return;
         // Old observation-only tickets must never become execution tickets.
         if ($this->ticket !== null) $auto->check($this->service, $this->generation, $this->ticket);

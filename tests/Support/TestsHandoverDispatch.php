@@ -3,6 +3,7 @@
 namespace Tests\Support;
 
 use App\Jobs\MachineFailoverOperatorRunJob;
+use App\Jobs\MachineFailoverOperatorStartJob;
 use App\Jobs\MachineFailoverRunJob;
 use App\Jobs\MachineFailoverServiceAutoCheckJob;
 use App\Services\ServerMachine\Cloud\MachineFailoverSourceCollector;
@@ -2451,6 +2452,138 @@ trait TestsHandoverDispatch
         self::assertSame(0, Execution::query()->count());
         self::assertCount(0, $this->posts);
         self::assertSame(0, $this->dnsWrites);
+    }
+
+    private function deferredOperator(bool $managed = false): array
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        if ($managed) {
+            $this->handoverSchema();
+            $this->enrollManualRecord($service, $operator, $member);
+        } else $this->issueHandover($service['id'], $service['revision'], operator: true);
+        (require base_path('database/migrations/2026_12_07_000001_create_failover_operator_requests.php'))->up();
+        config(['queue.connections.'.MachineFailoverQueue::OPERATOR_CONNECTION => [
+            'driver' => 'redis', 'connection' => 'failover_operator', 'queue' => MachineFailoverQueue::OPERATOR_NAME,
+            'retry_after' => MachineFailoverQueue::RETRY_AFTER,
+        ]]);
+        $admin = $this->admin->id;
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $admin, $member);
+        return [$service['id'], $operator, $admin, $preview];
+    }
+
+    private function deliverStart(MachineFailoverOperatorStartJob $job, MachineFailoverOperator $operator,
+        string $connection = MachineFailoverQueue::OPERATOR_CONNECTION): void
+    {
+        $delivery = $this->createStub(\Illuminate\Contracts\Queue\Job::class);
+        $delivery->method('getConnectionName')->willReturn($connection);
+        $delivery->method('getQueue')->willReturn(MachineFailoverQueue::OPERATOR_NAME);
+        $job->setJob($delivery);
+        $job->handle($operator);
+    }
+
+    public function test_deferred_operator_only_uses_the_web_verified_binding_without_enrollment_access(): void
+    {
+        [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
+        $view = $preview();
+        $path = 'machine_failover.manual_record_enrollment_scopes';
+        $policy = config($path);
+        config([$path => []]);
+        $this->code('managed_dns_scope_changed', fn () => $operator->start($id, $view['confirmation'], $admin));
+        Bus::assertNotDispatched(MachineFailoverOperatorStartJob::class);
+        config([$path => $policy]);
+        $operator->start($id, $view['confirmation'], $admin);
+        config([$path => []]);
+        $this->deliverStart(Bus::dispatched(MachineFailoverOperatorStartJob::class)->sole(), $operator);
+        $read = $operator->receipt($id, $view['request_id'], $admin);
+        self::assertNotNull($read['execution_id'], json_encode($read));
+        self::assertSame('registered', DB::table('v2_failover_operator_request')->sole()->status);
+        self::assertSame([], config($path));
+        self::assertSame(1, ManagedRecord::query()->count());
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_deferred_operator_receipt_survives_lost_reply_and_duplicate_delivery(): void
+    {
+        [$id, $operator, $admin, $preview] = $this->deferredOperator();
+        $first = $preview();
+        $second = $preview();
+        $submit = fn ($view) => $operator->start($id, $view['confirmation'], $admin);
+        $read = fn () => $operator->receipt($id, $first['request_id'], $admin);
+        $accepted = $submit($first);
+        self::assertSame('queued', $accepted['status']);
+        self::assertSame($first['request_id'], $accepted['request_id']);
+        self::assertSame($accepted, $read());
+        self::assertSame($accepted, $submit($first));
+        $this->code('run_active', fn () => $submit($second));
+        $job = Bus::dispatched(MachineFailoverOperatorStartJob::class)->sole();
+        self::assertSame(MachineFailoverQueue::OPERATOR_CONNECTION, $job->connection);
+        self::assertSame(MachineFailoverQueue::OPERATOR_NAME, $job->queue);
+        $job->handle($operator);
+        $this->deliverStart($job, $operator, MachineFailoverQueue::CONNECTION);
+        self::assertSame($accepted, $read());
+        self::assertSame(0, Execution::query()->count());
+        $this->deliverStart($job, $operator);
+        $this->deliverStart($job, $operator);
+        self::assertSame(Execution::query()->sole()->id, $read()['execution_id']);
+        self::assertSame($read(), $submit($first));
+        self::assertSame(MachineFailoverQueue::OPERATOR_CONNECTION, Bus::dispatched(MachineFailoverOperatorRunJob::class)->sole()->connection);
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_deferred_operator_interrupted_claim_cannot_register_after_timeout(): void
+    {
+        [$id, $operator, $admin, $preview] = $this->deferredOperator();
+        $view = $preview();
+        $operator->start($id, $view['confirmation'], $admin);
+        $inbox = DB::table('v2_failover_operator_request');
+        $inbox->update(['status' => 'checking', 'started_at' => time() - 100]);
+        $key = $inbox->sole()->request_key;
+        self::assertSame('rejected', $operator->receipt($id, $view['request_id'], $admin)['status']);
+        $late = fn () => DB::transaction(fn () => \App\Services\ServerMachine\Cloud\MachineFailoverOperatorRequests::register($key));
+        $this->code('operator_scope_changed', $late);
+        self::assertSame('queued', $operator->start($id, $preview()['confirmation'], $admin)['status']);
+        $this->code('operator_scope_changed', $late);
+        self::assertSame(0, Execution::query()->count());
+    }
+
+    public function test_deferred_operator_rechecks_dns_and_rejects_changed_scope_before_dispatch(): void
+    {
+        [$id, $operator, $admin, $preview] = $this->deferredOperator();
+        $view = $preview();
+        $this->replacePlannedDnsRecord('6321');
+        self::assertSame('queued', $operator->start($id, $view['confirmation'], $admin)['status']);
+        $job = Bus::dispatched(MachineFailoverOperatorStartJob::class)->sole();
+        $this->deliverStart($job, $operator);
+        $receipt = $operator->receipt($id, $view['request_id'], $admin);
+        self::assertSame('rejected', $receipt['status']);
+        self::assertSame('operator_scope_changed', $receipt['reason']);
+        self::assertSame($receipt, $operator->start($id, $view['confirmation'], $admin));
+        self::assertSame('queued', $operator->start($id, $preview()['confirmation'], $admin)['status']);
+        $this->deliverStart($job, $operator);
+        self::assertSame(0, Execution::query()->count());
+        Bus::assertNotDispatched(MachineFailoverOperatorRunJob::class);
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_deferred_operator_rejects_missing_dedicated_queue_and_expired_confirmation(): void
+    {
+        [$id, $operator, $admin, $preview] = $this->deferredOperator();
+        $view = $preview();
+        $path = 'queue.connections.'.MachineFailoverQueue::OPERATOR_CONNECTION.'.connection';
+        config([$path => 'default']);
+        $this->code('runner_disabled', fn () => $operator->start($id, $view['confirmation'], $admin));
+        Bus::assertNotDispatched(MachineFailoverOperatorStartJob::class);
+        config([$path => 'failover_operator']);
+        $operator->start($id, $view['confirmation'], $admin);
+        Carbon::setTestNow(now()->addMinutes(2));
+        try {
+            $this->deliverStart(Bus::dispatched(MachineFailoverOperatorStartJob::class)->sole(), $operator);
+            self::assertSame('operator_confirmation_expired', $operator->receipt($id, $view['request_id'], $admin)['reason']);
+            self::assertSame(0, Execution::query()->count());
+        } finally { Carbon::setTestNow(); }
     }
 
     public function test_planned_operator_refuses_a_replaced_provider_record_even_with_the_same_address(): void

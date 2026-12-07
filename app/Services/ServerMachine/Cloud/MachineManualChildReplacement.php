@@ -110,6 +110,7 @@ final class MachineManualChildReplacement
             $grant->fill(['stop_receipt'=>array_merge($grant->stop_receipt,['manual_child_hash'=>$episode])])->save();
             $plan = Plan::query()->create(['policy_id'=>$pin['policy'],'policy_revision'=>$pin['revision'],'observation_id'=>0,
                 'decision_key'=>$episode,'status'=>self::MODE,'created_at'=>time(),'blockers'=>[],'evidence'=>['mode'=>self::MODE,'pin'=>$pin]]);
+            MachineFailoverOperatorRequests::register($key);
             $run = Run::query()->create(['id'=>$id,'service_id'=>$pin['service'],'service_revision'=>$pin['service_revision'],'admin_id'=>$admin,
                 'request_key'=>$key,'intent_hash'=>$episode,'context_hash'=>$pin['context'],'deadline_at'=>min(time()+1200,$grant->expires_at),
                 'payload'=>['launch_mode'=>MachineFailoverOperatorPermit::MODE,'workflow'=>MachineFailoverWorkflow::READINESS,

@@ -1005,8 +1005,26 @@ class MachineProviderGroupsTest extends TestCase
             $this->code('source_ownership_unverified',fn ()=>$op->start($service,$view['confirmation'],$this->admin->id));
             self::assertNull($op->receipt($service,$view['request_id'],$this->admin->id)['execution_id']);
             $seed->update(['evidence'=>$original]);
+            if ($inherited) {
+                (require base_path('database/migrations/2026_12_07_000001_create_failover_operator_requests.php'))->up();
+                config(['queue.connections.redis_failover_operator'=>['driver'=>'redis','queue'=>'machine_failover_operator',
+                    'connection'=>'failover_operator','retry_after'=>90]]);
+                $view=$op->preview($service,$rev,$this->admin->id,$member->id);
+            }
             $reply=$op->start($service,$view['confirmation'],$this->admin->id);
             self::assertSame($reply,$op->start($service,$view['confirmation'],$this->admin->id)); self::assertSame(0,$creates);
+            if ($inherited) {
+                self::assertSame('queued',$reply['status']);
+                config(['machine_failover.manual_record_enrollment_scopes'=>[]]);
+                $job=Bus::dispatched(\App\Jobs\MachineFailoverOperatorStartJob::class)->sole();
+                $delivery=$this->createStub(\Illuminate\Contracts\Queue\Job::class);
+                $delivery->method('getConnectionName')->willReturn('redis_failover_operator');
+                $delivery->method('getQueue')->willReturn('machine_failover_operator');
+                $job->setJob($delivery);
+                $job->handle($op);
+                $reply=$op->receipt($service,$view['request_id'],$this->admin->id);
+                self::assertNotNull($reply['execution_id'],json_encode($reply));
+            }
             $runId=$reply['execution_id'];
             config(['machine_failover.manual_record_enrollment_scopes'=>[]]); // The dedicated worker never gets the Web enrollment policy.
             $run=\App\Models\MachineFailoverExecution::findOrFail($runId);

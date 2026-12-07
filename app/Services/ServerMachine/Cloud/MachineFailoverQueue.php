@@ -13,6 +13,13 @@ final class MachineFailoverQueue
     public const JOB_TIMEOUT = 75;
     public const RETRY_AFTER = 90;
 
+    // Legacy installations do not have the dedicated queue profile. Deferred starts
+    // always require that profile and must never be submitted to the legacy queue.
+    public static function operatorConnection(): string
+    {
+        return config()->has('queue.connections.'.self::OPERATOR_CONNECTION) ? self::OPERATOR_CONNECTION : self::CONNECTION;
+    }
+
     public static function supervisor(): array
     {
         return ['connection' => self::CONNECTION, 'queue' => [self::NAME], 'balance' => false,
