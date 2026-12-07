@@ -22,6 +22,14 @@ class MachineCandidateRetry
     private const KEY = 'candidate_retry';
     private const READBACK_GAP = 10;
 
+    // These runs end at confirmed cleanup; another creation requires a new intent.
+    public static function closeoutKey(Execution $run, Member $member): ?string
+    {
+        if (isset($run->payload['automatic_generation'])) return 'auto_policy';
+        return ($member->payload['planned'] ?? false) === true && ($member->payload['agent_only'] ?? false) === true
+            && isset($member->payload[self::KEY]) ? 'planned_policy' : null;
+    }
+
     public function pin(Policy $policy, string $workflow): ?array
     {
         return $workflow === MachineFailoverWorkflow::READINESS && $this->allowed($policy->id)
@@ -219,7 +227,8 @@ class MachineCandidateRetry
             if (count($journal['absent_at']) >= 2) {
                 $journal['state'] = 'confirmed'; $journal['confirmed_at'] = $this->clock();
                 $journal['retry_at'] = $this->clock() + $journal['retry_after_seconds'];
-                if (!$attempt || isset($run->payload['automatic_generation'])) $journal['auto_policy'] = $policy->id;
+                $scope = $attempt ? self::closeoutKey($run, $member) : 'auto_policy';
+                if ($scope !== null) $journal[$scope] = $policy->id;
                 $journal['seal'] = $this->seal($journal);
                 DB::transaction(function () use ($attempt, $task, $journal) {
                     $this->save($attempt, $task, $journal);
@@ -335,6 +344,28 @@ class MachineCandidateRetry
         if ($attempt->status !== 'cleaned' || !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task))
             throw new CloudException('candidate_cleanup_unconfirmed');
         return $this->verify($attempt->payload[self::KEY] ?? [], $task);
+    }
+
+    // The identity guard retains recent installation IDs after deletion. This is never report authority.
+    public function recentlyCleaned(ServerMachine $machine, int $service, string $installation): bool
+    {
+        if (!Schema::hasTable((new Attempt())->getTable())) return false;
+        $now = $this->clock();
+        $since = $now - max(180, (int) admin_setting('server_push_interval', 60) * 3);
+        $tasks = Task::query()->useWritePdo()->where('machine_id', $machine->id)->where('installation_id', $installation)
+            ->where('status', 'failed')->where('reason', 'candidate_ipv4_unreachable')->whereBetween('finished_at', [$since, $now])->limit(2)->get();
+        if ($tasks->count() !== 1) return false;
+        $task = $tasks->first();
+        if ($task->installation_id !== $installation || !hash_equals((string) $task->machine_authority, hash('sha256', (string) $machine->token))) return false;
+        $attempt = Attempt::query()->useWritePdo()->where('task_id', $task->id)->where('status', 'cleaned')->first();
+        if (!$attempt) return false;
+        $member = Member::query()->useWritePdo()->find($attempt->execution_member_id);
+        if (!$member || $member->attempt_id !== $attempt->id) return false;
+        $run = Execution::query()->useWritePdo()->find($member->execution_id);
+        if (!$run || $run->service_id !== $service || self::closeoutKey($run, $member) !== 'planned_policy') return false;
+        try { $proof = $this->confirmed($attempt, $task); } catch (CloudException) { return false; }
+        return ($proof['planned_policy'] ?? null) === $member->policy_id
+            && $proof['confirmed_at'] >= $since && $proof['confirmed_at'] <= $task->finished_at;
     }
 
     public function confirmedChild(Task $task): array

@@ -29,6 +29,7 @@ use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
 use App\Services\ServerMachine\Cloud\MachineFailoverPlannedReplacement;
 use App\Services\ServerMachine\Cloud\MachineFailoverQueue;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportConflict;
+use App\Services\ServerMachine\Cloud\MachineFailoverAcceptedReports;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportPair;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto;
@@ -1654,6 +1655,191 @@ trait TestsHandoverDispatch
         return [$source, $machine, $task, $run, $pair, $this->release];
     }
 
+    private function overlapRedis(): Connection
+    {
+        return new class extends Connection {
+            public array $values = [];
+            public function createSubscription($channels, \Closure $callback, $method = 'subscribe') {}
+            public function command($method, array $parameters = [])
+            {
+                return match ($method) {
+                    'get' => $this->values[$parameters[0]] ?? false,
+                    'setex' => $this->values[$parameters[0]] = $parameters[2],
+                    default => throw new \LogicException('unexpected Redis operation'),
+                };
+            }
+        };
+    }
+
+    private function addOverlapPeer(array $source, Execution $run): MachineOwnedInstance
+    {
+        foreach (['2026_12_03_230000_scope_failover_members_to_independent_policies','2026_12_04_000001_add_failover_member_auto_enrollment',
+            '2026_12_03_000001_create_machine_failover_service_auto'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $pin = ['id' => bin2hex(random_bytes(16)), 'service' => $run->service_id];
+        $policy = $source['policy']->fresh()->replicate();
+        $policy->fill(['slot' => \App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::slot($pin),
+            'dns_credential_id' => null, 'dns_scope' => null, 'dns_hostname' => ''])->save();
+        $member = \App\Models\MachineFailoverMember::where('policy_id', $source['policy']->id)->sole()->replicate();
+        $member->forceFill(['policy_id' => $policy->id, 'name' => 'peer', 'auto_joined_at' => time()-60])->save();
+        $instance = MachineOwnedInstance::where('task_id', $source['source']->id)->sole()->replicate();
+        $resource = \App\Models\MachineCloudResource::findOrFail($instance->resource_id)->replicate();
+        $installation = bin2hex(random_bytes(16));
+        $resource->fill(['installation_id' => $installation, 'external_id' => '9991', 'public_ips' => ['9.9.9.11']])->save();
+        $task = $source['source']->fresh()->replicate();
+        $task->forceFill(['id' => (string) Str::uuid(), 'slot' => $policy->slot, 'request_key' => hash('sha256', $installation),
+            'marker' => 'synthetic-peer', 'installation_id' => $installation, 'external_id' => '9991', 'public_ips' => $resource->public_ips,
+            'payload' => ['pending_source' => $pin] + $task->payload,
+            'evidence' => ['ipv4_probe' => 'reachable', 'first_resource_id' => $resource->id]])->save();
+        $instance->fill(['policy_id' => $policy->id, 'active_policy_id' => $policy->id, 'resource_id' => $resource->id,
+            'task_id' => $task->id, 'ip' => $resource->public_ips[0], 'installation_id' => $installation])->save();
+        $this->priorSourceReceipt($source, $run);
+        return $instance;
+    }
+
+    // The original member on a shared host must also have its own sealed acceptance.
+    private function priorSourceReceipt(array $source, Execution $run): void
+    {
+        $task = $source['source']->fresh();
+        $instance = MachineOwnedInstance::where('task_id', $task->id)->sole();
+        $previous = $run->replicate();
+        $previous->forceFill(['id' => (string) Str::uuid(), 'request_key' => hash('sha256', $task->id.'prior'),
+            'status' => 'completed', 'payload' => []])->save();
+        $member = Member::where('execution_id', $run->id)->sole()->replicate();
+        $attempt = Attempt::findOrFail($member->attempt_id)->replicate();
+        $attemptId = (string) Str::uuid();
+        $member->forceFill(['execution_id' => $previous->id, 'episode_key' => hash('sha256', $attemptId),
+            'phase' => 'completed', 'attempt_id' => $attemptId, 'payload' => []])->save();
+        $receipt = ['execution_id' => $previous->id, 'attempt_id' => $attemptId, 'completed_at' => time()-60,
+            'published_pin' => app(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class)->sourcePin($source['policy']->fresh(), $instance)];
+        $receipt['seal'] = hash_hmac('sha256', 'native-dns-admission-v1:' .
+            \App\Services\ServerMachine\Cloud\MachineIntentJson::encode($receipt), config('app.key'));
+        $attempt->forceFill(['id' => $attemptId, 'execution_member_id' => $member->id, 'task_id' => $task->id,
+            'request_id' => bin2hex(random_bytes(16)), 'status' => 'completed', 'payload' => ['native_completion' => $receipt]])->save();
+        $task->fill(['evidence' => ['acceptance_instance_id' => $instance->id, 'readiness_verified' => true,
+            'ipv4_probe' => 'reachable', 'native_dns_completion' => $receipt['seal']]])->save();
+    }
+
+    public function test_planned_shared_reports_isolate_the_worker_and_sibling_and_reject_unknown_installations(): void
+    {
+        [$source, $machine, $task, $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        $redis = $this->overlapRedis();
+        $origin = $source['source']->installation_id;
+        $other = $peer->installation_id;
+        $next = $task->installation_id;
+        $ids = [$other, $next, $origin];
+        $observe = fn ($ids) => MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
+        $publish = fn ($id, $rows, $row) => MachineFailoverReportConflict::mergeReports($redis, $machine, $rows, fn () => [$id => $row], $id);
+        $row = fn ($id, $ip) => ['installation_id' => $id, 'at' => $task->dispatched_at+1, 'ips' => [['ip' => $ip, 'observed' => false]],
+            'runtime' => ['version' => $peer->version, 'binary_sha256' => $peer->binary_sha256, 'configured_nodes' => []]];
+        $candidate = $row($next, $task->public_ips[0]);
+        $sibling = $row($other, $peer->ip);
+        $task->fill(['bootstrap_state' => null])->save();
+        $known = app(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class)->siblings($machine, null, $run->service_id);
+        self::assertCount(2, $known);
+        self::assertNotNull(MachineFailoverReportPair::shared($machine, $run->service_id, $known));
+        $known->firstWhere('id', $peer->id)->ip = $task->public_ips[0];
+        self::assertNull(MachineFailoverReportPair::shared($machine, $run->service_id, $known));
+        $observe($ids);
+        self::assertSame($ids, MachineFailoverReportConflict::pair($redis, $machine->id));
+        self::assertSame([], $publish($next, [], $candidate));
+        $rows = $publish($other, [], $sibling);
+        self::assertSame([$other => $sibling], $rows);
+        $task->fill(['bootstrap_state' => 'succeeded'])->save();
+        self::assertSame($rows, $publish($next, $rows, $row($next, $peer->ip)));
+        self::assertSame($rows, $publish($next, $rows, ['runtime' => ['version' => 'bad'] + $candidate['runtime']] + $candidate));
+        $rows = $publish($next, $rows, $candidate);
+        $read = fn () => MachineFailoverReportConflict::workerReports($redis, $machine, fn () => $rows);
+        self::assertSame([], $read());
+        self::assertSame([$next => $candidate], MachineFailoverOperatorPermit::worker($run, $read));
+        self::assertSame([$other => $sibling], MachineFailoverAcceptedReports::forMonitoring($peer->policy_id, $read));
+        $observe([$origin, $next]);
+        self::assertSame($sibling, $publish($next, $rows, ['at' => $candidate['at']+1]+$candidate)[$other]);
+        $observe([...$ids, str_repeat('9', 32)]);
+        $observe($ids);
+        self::assertSame([], MachineFailoverOperatorPermit::worker($run, $read));
+    }
+
+    #[\PHPUnit\Framework\Attributes\TestWith([true], 'reachable after three reports')]
+    #[\PHPUnit\Framework\Attributes\TestWith([false], 'unreachable closes after two absences without reissuing')]
+    public function test_planned_shared_candidate_follows_its_own_probe_and_never_reissues(bool $reachable): void
+    {
+        [$source, $machine, $task, $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id' => $run->service_id, 'enabled' => true,
+            'generation' => 1, 'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id, 'changed_at' => time()-60]);
+        $redis = $this->overlapRedis();
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180,
+            [$source['source']->installation_id, $peer->installation_id, $task->installation_id]);
+        app()->instance(\App\Services\ServerMachine\MachineAddressInventory::class,
+            new class($redis) extends \App\Services\ServerMachine\MachineAddressInventory {
+                public function __construct(private Connection $redis) {}
+                public function snapshots(iterable $machines, bool $strict = false): array
+                {
+                    $rows = parent::snapshots($machines, $strict);
+                    foreach ($machines as $machine) {
+                        $private = [];
+                        foreach ($rows[$machine->id] ?? [] as $id => $row) {
+                            $private = MachineFailoverReportConflict::mergeReports($this->redis, $machine, $private, fn () => [$id => $row], $id);
+                        }
+                        $rows[$machine->id] = MachineFailoverReportConflict::workerReports($this->redis, $machine, fn () => $private);
+                    }
+                    return $rows;
+                }
+            });
+        $this->retryClock = new class extends \App\Services\ServerMachine\Cloud\MachineCandidateRetry {
+            public int $at;
+            protected function clock(): int { return $this->at; }
+        };
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
+        $base = $this->retryClock->at = time();
+        $task->fill(['dispatched_at' => $base-15])->save();
+        $tick = fn () => $this->operatorTick(['id' => $run->id]);
+        $this->report($source, Task::findOrFail($peer->task_id), $peer->ip, true, $base-1, true, uptime: 200);
+        foreach ([-10,-9] as $i) $this->report($source, $task, $task->public_ips[0], $reachable, $base+$i, true, uptime: 110+$i);
+        $result = $tick();
+        self::assertSame('waiting_reports', $result['members'][0]['phase'], json_encode($result));
+        $this->report($source, $task, $task->public_ips[0], $reachable, $base-8, true, uptime: 102);
+        $result = $tick();
+        if ($reachable) {
+            self::assertSame('awaiting_dns', $result['members'][0]['phase'], json_encode($result));
+            self::assertSame('active', $peer->fresh()->status);
+            self::assertCount(1, $this->posts);
+            self::assertSame(0, $this->candidateDeletes);
+            self::assertSame(0, $this->dnsWrites);
+            return;
+        }
+        self::assertSame('checking_ipv4', $result['members'][0]['phase'], json_encode($result));
+        $tick();
+        self::assertSame(0, $this->candidateDeletes);
+        $this->report($source, $task, $task->public_ips[0], false, $base-2, true, uptime: 108);
+        $result = $tick();
+        self::assertSame('confirming_candidate_cleanup', $result['members'][0]['phase'], json_encode($result));
+        $tick();
+        self::assertNotNull(Grant::query()->sole()->writer_slot);
+        $this->retryClock->at += 10;
+        $result = $tick();
+        self::assertSame('cancelled', $result['status'], json_encode($result));
+        self::assertNull(Grant::query()->sole()->writer_slot);
+        self::assertSame('candidate_cleaned', Grant::query()->sole()->closure_receipt['result']);
+        self::assertSame('active', $peer->fresh()->status);
+        self::assertSame(1, $this->candidateDeletes);
+        self::assertCount(1, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+
+        $ids = [$source['source']->installation_id, $peer->installation_id, $task->installation_id];
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
+        $monitor = fn ($policy) => MachineFailoverAcceptedReports::forMonitoring($policy, fn () =>
+            app(\App\Services\ServerMachine\MachineAddressInventory::class)->snapshots([$machine], true)[$machine->id]);
+        self::assertSame([$peer->installation_id], array_keys($monitor($peer->policy_id)));
+        self::assertSame([$ids[0]], array_keys($monitor($source['policy']->id)));
+        self::assertSame([], MachineFailoverReportConflict::mergeReports($redis, $machine, [], fn () =>
+            throw new \LogicException('deleted reporter cannot publish'), $task->installation_id));
+        $this->retryClock->at += 3600;
+        self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, $ids));
+    }
+
     public function test_planned_agent_overlap_only_accepts_the_bound_pair_and_fresh_provider_identity(): void
     {
         [$source, $machine, $task, $run, $pair] = $this->plannedOverlapFixture();
@@ -1674,18 +1860,7 @@ trait TestsHandoverDispatch
                 'version' => ltrim($this->release->version, 'v')]];
         self::assertSame([$origin => $old, $next => $candidate], $pair->reports(
             [$origin => $old, $next => $candidate, $third => array_replace($candidate, ['installation_id' => $third])]));
-        $redis = new class extends Connection {
-            public array $values = [];
-            public function createSubscription($channels, \Closure $callback, $method = 'subscribe') {}
-            public function command($method, array $parameters = [])
-            {
-                return match ($method) {
-                    'get' => $this->values[$parameters[0]] ?? false,
-                    'setex' => $this->values[$parameters[0]] = $parameters[2],
-                    default => throw new \LogicException('unexpected Redis operation'),
-                };
-            }
-        };
+        $redis = $this->overlapRedis();
         $key = 'state:conflict:' . $machine->id;
         MachineFailoverReportConflict::observe($redis, $machine->id, 180, [$origin, $next]);
         self::assertSame('1', $redis->get($key));

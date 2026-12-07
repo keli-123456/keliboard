@@ -93,7 +93,8 @@ final class MachineFailoverReportConflict
         $current = self::scope($redis, $machine);
         $delta = $current?->reports([$requiredReporter => $accepted[$requiredReporter]]) ?? [];
         if (!$delta || !$pair->matches(self::pair($redis, $id) ?? []) || $redis->get('state:conflict:' . $id) !== '1') return $rows;
-        return array_replace($current->reports($rows), $delta);
+        // A delayed two-Agent observation must not evict another member's cached report.
+        return array_replace($rows, $delta);
     }
 
     private static function validPair(array $ids): bool

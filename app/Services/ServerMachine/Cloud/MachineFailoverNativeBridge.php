@@ -185,12 +185,14 @@ class MachineFailoverNativeBridge
                     $dnsPayload = ['dns' => $dns->only(['id', 'revision', 'zone', 'record_id', 'marker', 'ip', 'active_instance_id'])];
                 }
                 if (Member::query()->where('episode_key', $source['episode_key'])->exists()) throw new CloudException('replacement_episode_used');
+                $agentOnly = MachineFailoverAgentOnly::eligible($policy, $snapshot, $workflow);
+                $retry = $planned === null || ($operator && $agentOnly) ? app(MachineCandidateRetry::class)->pin($policy, $workflow) : null;
                 $rows[] = ['member_id' => $match[0]['id'], 'policy_id' => $policy->id, 'policy_revision' => $policy->revision, 'plan_id' => $id,
                     'episode_key' => $source['episode_key'], 'payload' => ['source' => $source, 'priority' => $match[0]['priority'],
                         'source_instance_id' => $active->id] + $dnsPayload
-                        + (MachineFailoverAgentOnly::eligible($policy, $snapshot, $workflow) ? ['agent_only' => true] : [])
+                        + ($agentOnly ? ['agent_only' => true] : [])
                         + ($planned !== null ? ['planned' => true] : [])
-                        + (($retry = $planned === null ? app(MachineCandidateRetry::class)->pin($policy, $workflow) : null) === null ? [] : ['candidate_retry' => $retry])];
+                        + ($retry === null ? [] : ['candidate_retry' => $retry])];
             }
             if ($admission !== null) app(MachineFailoverAdmission::class)->assertStart($admission, $snapshot, $release, array_column($rows, 'episode_key', 'plan_id'));
             $run = Execution::query()->create(['id' => (string) Str::uuid(), 'service_id' => $service, 'service_revision' => $revision,
@@ -286,9 +288,10 @@ class MachineFailoverNativeBridge
         if ($attempt->status === 'rejected') {
             $attempt = $this->reserve($member->fresh(), $run, $policy, $attempt);
         }
+        $closeout = MachineCandidateRetry::closeoutKey($run, $member);
         if ($attempt->status === 'cleaned') {
-            if (isset($run->payload['automatic_generation'])) {
-                $this->finishAutomaticCleanup($attempt, $member);
+            if ($closeout !== null) {
+                $this->finishCleanup($attempt, $member, $closeout);
                 return;
             }
             $retry = app(MachineCandidateRetry::class); $retry->assertEnabled($member);
@@ -305,8 +308,8 @@ class MachineFailoverNativeBridge
         $retry = app(MachineCandidateRetry::class);
         if ($retry->pending($attempt)) {
             $phase = $retry->advance($attempt, $task, $member, $run, $policy);
-            if ($phase === 'candidate_retry_cooldown' && isset($run->payload['automatic_generation'])) {
-                $this->finishAutomaticCleanup($attempt, $member);
+            if ($phase === 'candidate_retry_cooldown' && $closeout !== null) {
+                $this->finishCleanup($attempt, $member, $closeout);
                 return;
             }
             $this->phase($member, $phase, 'candidate_ipv4_unreachable'); return;
@@ -717,11 +720,10 @@ class MachineFailoverNativeBridge
         return $error->decision['outcome'] === 'rejected' && $error->decision['rotation_candidate'] && !$error->decision['requires_review'];
     }
 
-    private function finishAutomaticCleanup(Attempt $attempt, Member $member): void
+    private function finishCleanup(Attempt $attempt, Member $member, string $scope): void
     {
-        // A new automatic round needs fresh evidence and a new budget, not a still-running lease.
         $proof = app(MachineCandidateRetry::class)->confirmed($attempt->fresh(), Task::query()->findOrFail($attempt->task_id));
-        if (($proof['auto_policy'] ?? null) !== $member->policy_id) throw new CloudException('candidate_cleanup_unconfirmed');
+        if (($proof[$scope] ?? null) !== $member->policy_id) throw new CloudException('candidate_cleanup_unconfirmed');
         $this->phase($member, 'cancelled', 'candidate_ipv4_unreachable');
     }
 
