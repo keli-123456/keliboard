@@ -20,15 +20,19 @@ final class MachinePlannedRetry
     private const RETRY_SECONDS = 60;
     private const ACTIVE = 'failover.planned-retry-history';
 
-    public static function offer(array $token): ?array
+    public static function offer(array $token, bool $requireCurrentScope = false): ?array
     {
         $scope = $token['scope'];
         if (!isset($token['binding_digest'], $scope['planned']['policy_id'], $scope['context'])
             || !Schema::hasTable(MachineFailoverServiceAuto::TABLE)) return null;
         $row = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $token['service'])->first();
-        if (!$row || !$row->enabled || (int) $row->admin_id !== $token['admin']
+        if (!$row || !$row->enabled) return null;
+        if ((int) $row->admin_id !== $token['admin']
             || $row->binding_id !== $scope['managed_record'] || $row->context_hash !== $scope['context']
-            || (int) $row->service_revision !== $token['revision']) return null;
+            || (int) $row->service_revision !== $token['revision']) {
+            if ($requireCurrentScope) throw new CloudException('operator_scope_changed');
+            return null;
+        }
         $policy = Policy::query()->findOrFail($scope['planned']['policy_id']);
         if (!MachineFailoverAgentOnly::unbound($policy->machine_id)
             || MachineFailoverWorkflow::configured() !== MachineFailoverWorkflow::READINESS) return null;

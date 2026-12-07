@@ -27,7 +27,7 @@ final class MachineFailoverOperator
         private MachineFailoverTriggerPreview $plans, private MachineFailoverNativeBridge $native, private MachineFailoverRunner $runner,
         private MachineFailoverHandover $handover) {}
 
-    public function preview(int $service, int $revision, int $admin, ?int $plannedMember = null): array
+    public function preview(int $service, int $revision, int $admin, ?int $plannedMember = null, bool $retryDefault = false): array
     {
         [$view, $scope] = $this->inspect($service, $revision, $admin, $plannedMember);
         if ($scope === null) return $view + ['request_id' => null, 'confirmation' => null];
@@ -48,10 +48,17 @@ final class MachineFailoverOperator
             $token['check_seconds'] = MachineFailoverOperatorRequests::CHECK_SECONDS;
             if (isset($scope['managed_record'])) $token['binding_digest'] = app(MachineFailoverManagedDns::class)
                 ->submissionProof($service, $scope['managed_record'], $admin);
-            if ($retry = MachinePlannedRetry::offer($token)) {
+            if ($retry = MachinePlannedRetry::offer($token, $retryDefault)) {
                 $view['retry_cooldown'] = $retry['cooldown'];
-                $view['retry_confirmation'] = Crypt::encryptString(json_encode($token + [
-                    'retry_generation' => $retry['generation'], 'retry_cooldown' => $retry['cooldown']], JSON_THROW_ON_ERROR));
+                $continuous = $token + ['retry_generation' => $retry['generation'], 'retry_cooldown' => $retry['cooldown']];
+                // Legacy clients submit confirmation when the checkbox is cleared. Never
+                // change its meaning unless the client requested the new default.
+                if ($retryDefault) {
+                    $view['single_confirmation'] = Crypt::encryptString(json_encode($token, JSON_THROW_ON_ERROR));
+                    $token = $continuous;
+                } else {
+                    $view['retry_confirmation'] = Crypt::encryptString(json_encode($continuous, JSON_THROW_ON_ERROR));
+                }
                 $view['scope_hash'] = MachineFailoverHandoverEvidence::hash([$view['scope_hash'], $retry]);
             }
         }

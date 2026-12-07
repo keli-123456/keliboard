@@ -1749,14 +1749,25 @@ trait TestsHandoverDispatch
         self::assertCount(1, $this->posts);
     }
 
-    protected function plannedOverlapFixture(): array
+    protected function plannedOverlapFixture(bool $pooled = false): array
     {
         [$service, $source, $operator, $member] = $this->plannedOperator();
         $this->handoverSchema();
         $this->enrollManualRecord($service, $operator, $member);
         $admin = $this->admin->id;
+        if ($pooled) {
+            (require base_path('database/migrations/2026_12_07_000002_create_machine_failover_pool.php'))->up();
+            $other = $service['id'] + 100;
+            $slot = DB::transaction(fn () => \App\Services\ServerMachine\Cloud\MachineFailoverPool::reserve($other, 'other.example.test'));
+            Grant::create(['id' => (string) Str::uuid(), 'service_id' => $other, 'service_revision' => 1,
+                'admin_id' => $admin, 'release' => [], 'context_hash' => str_repeat('1', 64),
+                'evidence_sha256' => bin2hex(random_bytes(32)), 'execution_id' => (string) Str::uuid(),
+                'writer_slot' => $slot['slot'], 'issued_at' => time(), 'expires_at' => time() + 300,
+                'stop_receipt' => ['managed_record_id' => 'other', 'pool' => $slot]]);
+        }
         $view = $operator->preview($service['id'], $service['revision'], $admin, $member);
         $accepted = $operator->start($service['id'], $view['confirmation'], $admin);
+        self::assertSame($pooled ? 3 : 1, Grant::where('execution_id', $accepted['execution_id'])->sole()->writer_slot);
         Bus::dispatched(MachineFailoverOperatorRunJob::class)->first()->handle($this->runner());
         $machine = $source['machine']->fresh();
         self::assertNull(MachineFailoverReportPair::current($machine));
@@ -1836,9 +1847,11 @@ trait TestsHandoverDispatch
             'ipv4_probe' => 'reachable', 'native_dns_completion' => $receipt['seal']]])->save();
     }
 
-    public function test_active_replacement_keeps_collecting_siblings_even_if_a_scan_is_lost(): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false], 'exclusive grant')]
+    #[\PHPUnit\Framework\Attributes\TestWith([true], 'two concurrent grants')]
+    public function test_active_replacement_keeps_collecting_siblings_even_if_a_scan_is_lost(bool $pooled): void
     {
-        [$source, $machine, $task, $run] = $this->plannedOverlapFixture();
+        [$source, $machine, $task, $run] = $this->plannedOverlapFixture($pooled);
         $peer = $this->addOverlapPeer($source, $run);
         $peerTask = Task::findOrFail($peer->task_id);
         (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
@@ -1920,6 +1933,20 @@ trait TestsHandoverDispatch
         } finally {
             foreach ($locks as $lock) $lock->release();
             Carbon::setTestNow();
+        }
+    }
+
+    public function test_collector_revision_includes_the_loaded_pool_and_report_rules(): void
+    {
+        $command = app(\App\Console\Commands\CollectMachineFailoverSources::class);
+        $read = fn () => (new \ReflectionMethod($command, 'samplingRevision'))->invoke($command);
+        $before = $read();
+        self::assertSame($before, $read());
+        foreach ([MachineFailoverReportPair::class, MachineFailoverAcceptedReports::class,
+            \App\Services\ServerMachine\Cloud\MachineFailoverPool::class] as $class) {
+            $source = new \ReflectionClass($class);
+            $key = substr($source->getShortName(), strlen('MachineFailover'));
+            self::assertSame(hash_file('sha256', $source->getFileName()), $before[$key]);
         }
     }
 
@@ -2471,7 +2498,16 @@ trait TestsHandoverDispatch
             'retry_after' => MachineFailoverQueue::RETRY_AFTER,
         ]]);
         $admin = $this->admin->id;
-        $preview = fn () => $operator->preview($service['id'], $service['revision'], $admin, $member);
+        $preview = function (bool $retryDefault = false) use ($operator, $service, $admin, $member) {
+            if (!$retryDefault) return $operator->preview($service['id'], $service['revision'], $admin, $member);
+            $request = \Illuminate\Http\Request::create('/synthetic', 'GET', [
+                'service_id' => (string) $service['id'], 'service_revision' => (string) $service['revision'],
+                'planned_member_id' => (string) $member, 'retry_default' => '1',
+            ]);
+            $request->setUserResolver(fn () => $this->admin);
+            $response = app(\App\Http\Controllers\V2\Admin\Server\MachineFailoverOperatorController::class)->preview($request, $operator);
+            return $response->getData(true);
+        };
         return [$service['id'], $operator, $admin, $preview];
     }
 
@@ -2485,23 +2521,56 @@ trait TestsHandoverDispatch
         $job->handle($operator);
     }
 
+    #[\PHPUnit\Framework\Attributes\TestWith([true], 'explicit single round')]
+    #[\PHPUnit\Framework\Attributes\TestWith([false], 'legacy single ticket')]
+    public function test_retry_default_never_upgrades_a_single_confirmation(bool $modern): void
+    {
+        [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
+        (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+        $revision = $preview()['service_revision'];
+        app(MachineFailoverServiceAuto::class)->configure($id, $revision, 0, true, $admin);
+        $view = $modern ? $preview(true)['data'] : $preview();
+        $operator->start($id, $view[$modern ? 'single_confirmation' : 'confirmation'], $admin);
+        $this->deliverStart(Bus::dispatched(MachineFailoverOperatorStartJob::class)->sole(), $operator);
+        self::assertArrayNotHasKey('planned_retry', Member::query()->sole()->payload);
+        self::assertSame([], $this->posts);
+    }
+
+    public function test_retry_default_rejects_stale_service_scope_instead_of_silent_one_shot(): void
+    {
+        [$id, , $admin, $preview] = $this->deferredOperator(true);
+        (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+        $revision = $preview()['service_revision'];
+        app(MachineFailoverServiceAuto::class)->configure($id, $revision, 0, true, $admin);
+        DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $id)->increment('service_revision');
+        self::assertSame('operator_scope_changed', $preview(true)['message']);
+        Bus::assertNotDispatched(MachineFailoverOperatorStartJob::class);
+    }
+
     #[\PHPUnit\Framework\Attributes\TestWith([false], 'unreachable, cool down and succeed')]
     #[\PHPUnit\Framework\Attributes\TestWith([true], 'disable and re-enable cancels further rounds')]
     #[\PHPUnit\Framework\Attributes\TestWith([false, true], 'shared source with both previous and current candidate reporters')]
-    public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel, bool $shared = false): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false, false, true], 'two unreachable pooled rounds get exactly one successor each')]
+    public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel, bool $shared = false, bool $twice = false): void
     {
         [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
-        if ($shared) (require base_path('database/migrations/2026_12_07_000002_create_machine_failover_pool.php'))->up();
+        $modern = $shared || $twice;
+        if ($modern) (require base_path('database/migrations/2026_12_07_000002_create_machine_failover_pool.php'))->up();
         self::assertArrayNotHasKey('retry_confirmation', $preview());
         (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
         $auto = app(MachineFailoverServiceAuto::class);
         $revision = $preview()['service_revision'];
         $auto->configure($id, $revision, 0, true, $admin);
-        $view = $preview();
+        $view = $modern ? $preview(true)['data'] : $preview();
         self::assertSame(300, $this->fixtures[0]['policy']->cooldown_seconds);
         self::assertSame(60, $view['retry_cooldown']);
-        self::assertNotSame($view['confirmation'], $view['retry_confirmation']);
-        $operator->start($id, $view['retry_confirmation'], $admin);
+        self::assertNotSame($view['confirmation'], $view[$modern ? 'single_confirmation' : 'retry_confirmation']);
+        $request = \Illuminate\Http\Request::create('/synthetic', 'POST', [
+            'service_id' => $id, 'confirmation' => $view[$modern ? 'confirmation' : 'retry_confirmation'], 'confirmed' => true,
+        ]);
+        $request->setUserResolver(fn () => $this->admin);
+        $response = app(\App\Http\Controllers\V2\Admin\Server\MachineFailoverOperatorController::class)->start($request, $operator);
+        self::assertSame('queued', $response->getData(true)['data']['status']);
         $manualScopes = config('machine_failover.manual_record_enrollment_scopes');
         config(['machine_failover.manual_record_enrollment_scopes' => []]);
         $this->deliverStart(Bus::dispatched(MachineFailoverOperatorStartJob::class)->sole(), $operator);
@@ -2569,6 +2638,39 @@ trait TestsHandoverDispatch
         $nextTask = $this->task(1);
         self::assertTrue(app(MachineProvisionService::class)->callback($nextTask->id, $nextTask->installation_id, $this->callbackSecret($nextTask), 'succeeded'));
         $nextTask->refresh();
+        if ($twice) {
+            // Provisioning uses wall time. Start the second cleanup clock from
+            // its real callback, not the first round's simulated cooldown.
+            $at = $this->retryClock->at = time();
+            $nextTask->fill(['dispatched_at' => $at - 15])->save();
+            $secondTick = function () use ($second, $nextTask) {
+                $nextTask->refresh()->fill(['next_check_at' => 0])->save();
+                return $this->operatorTick(['id' => $second->id]);
+            };
+            foreach ([-10, -9, -8, -2] as $offset) {
+                $this->report($this->fixtures[0], $nextTask, $nextTask->public_ips[0], false, $at+$offset, true, uptime: 110+$offset);
+                if ($offset !== -10) $secondTick();
+            }
+            $secondTick();
+            self::assertNull($next($row));
+            $this->retryClock->at += 10;
+            $result = $secondTick();
+            self::assertSame('cancelled', $result['status'], json_encode($result));
+            self::assertSame(2, $this->candidateDeletes);
+            $this->retryClock->at += 59;
+            self::assertNull($next($row));
+            ++$this->retryClock->at;
+            self::assertSame($second->id, $next($row)['parent']);
+            $this->sourceReport($this->fixtures[0], true);
+            for ($i = 0; $i < 2; ++$i) $operator->continuePlanned($row, $run->payload['snapshot']['members']);
+            $third = Execution::where('status', 'running')->sole();
+            $thirdJob = Bus::dispatched(MachineFailoverOperatorRunJob::class)->sole(fn ($job) => $job->execution === $third->id);
+            $thirdJob->handle($this->runner());
+            $thirdJob->handle($this->runner());
+            self::assertCount(3, $this->posts);
+            self::assertSame(0, $this->dnsWrites);
+            return;
+        }
         if ($shared) {
             $machine = $this->fixtures[0]['machine']->fresh();
             $peer = $this->addOverlapPeer($this->fixtures[0], $second, '9.9.9.12');

@@ -15,10 +15,26 @@ final class CollectMachineFailoverSources extends Command
     protected $signature = 'machines:collect-failover-sources {--once}';
     protected $description = 'Sample registered failover sources independently of the execution queue';
 
+    // The collector and execution worker share a read-only code tree, not a PHP
+    // process. A pool rollout must not leave the collector on old grant rules.
+    private function samplingRevision(): array
+    {
+        $hashes = [];
+        foreach (['SourceCollector', 'Observer', 'AcceptedReports', 'ReportPair', 'Pool', 'OperatorPermit'] as $name) {
+            $path = app_path("Services/ServerMachine/Cloud/MachineFailover{$name}.php");
+            clearstatcache(true, $path);
+            $hash = hash_file('sha256', $path);
+            if ($hash === false) throw new \RuntimeException('collector_source_unreadable');
+            $hashes[$name] = $hash;
+        }
+        return $hashes;
+    }
+
     public function handle(MachineFailoverSourceCollector $collector): int
     {
         $stop = false;
         $daemon = !$this->option('once');
+        $revision = $daemon ? $this->samplingRevision() : null;
         if ($daemon && function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
             pcntl_async_signals(true);
             $quit = static function () use (&$stop) { $stop = true; };
@@ -50,6 +66,12 @@ final class CollectMachineFailoverSources extends Command
         $previous = [];
         do {
             $started = hrtime(true);
+            if ($daemon && $revision !== $this->samplingRevision()) {
+                // Exit between ticks. The supervisor starts a fresh interpreter;
+                // the per-policy database check preserves the sampling interval.
+                $this->line('collector_source_changed');
+                return self::SUCCESS;
+            }
             $result = $collector->tick();
             foreach (array_diff_assoc($result['errors'], $previous) as $scope => $type)
                 $this->error("collection_failed $scope $type");

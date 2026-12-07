@@ -13,9 +13,11 @@ final class MachineFailoverOperatorController extends Controller
     public function preview(Request $request, MachineFailoverOperator $operator)
     {
         return $this->run($request, ['service_id' => 'required|integer|min:1', 'service_revision' => 'required|integer|min:1',
-            'planned_member_id' => 'sometimes|required|integer|min:1'],
+            'planned_member_id' => 'required_with:retry_default|integer|min:1',
+            'retry_default' => 'sometimes|required|boolean'],
             fn ($input, $admin) => $operator->preview((int) $input['service_id'], (int) $input['service_revision'], $admin,
-                isset($input['planned_member_id']) ? (int) $input['planned_member_id'] : null));
+                isset($input['planned_member_id']) ? (int) $input['planned_member_id'] : null,
+                (bool) ($input['retry_default'] ?? false)));
     }
 
     public function start(Request $request, MachineFailoverOperator $operator)
