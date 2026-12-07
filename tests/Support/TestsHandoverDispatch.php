@@ -32,6 +32,7 @@ use App\Services\ServerMachine\Cloud\MachineFailoverOperatorControl;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
 use App\Services\ServerMachine\Cloud\MachineFailoverPlannedReplacement;
 use App\Services\ServerMachine\Cloud\MachineFailoverQueue;
+use App\Services\ServerMachine\Cloud\MachineFailoverWorkerHeartbeat;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportConflict;
 use App\Services\ServerMachine\Cloud\MachineFailoverAcceptedReports;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportPair;
@@ -44,8 +45,10 @@ use Illuminate\Redis\Connections\Connection;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -2530,6 +2533,68 @@ trait TestsHandoverDispatch
         self::assertSame(MachineFailoverQueue::OPERATOR_CONNECTION, Bus::dispatched(MachineFailoverOperatorRunJob::class)->sole()->connection);
         self::assertCount(0, $this->posts);
         self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_deferred_operator_renews_its_heartbeat_and_finishes_a_slow_claim_once(): void
+    {
+        [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
+        $view = $preview();
+        $token = json_decode(Crypt::decryptString($view['confirmation']), true, 8, JSON_THROW_ON_ERROR);
+        $start = time();
+        $token['expires_at'] = $start + 13;
+        $confirmation = Crypt::encryptString(json_encode($token, JSON_THROW_ON_ERROR));
+        self::assertSame('queued', $operator->start($id, $confirmation, $admin)['status']);
+        $job = Bus::dispatched(MachineFailoverOperatorStartJob::class)->sole();
+
+        $this->workerProfile();
+        config(['queue.connections.'.MachineFailoverQueue::OPERATOR_CONNECTION.'.retry_after' => MachineFailoverQueue::RETRY_AFTER]);
+        $owner = str_repeat('d', 32);
+        $until = $start + 12;
+        $pulses = [];
+        $redis = \Mockery::mock();
+        Redis::shouldReceive('connection')->with(MachineFailoverWorkerHeartbeat::CONNECTION)->andReturn($redis);
+        $redis->shouldReceive('get')->with(MachineFailoverQueue::OPERATOR_HEARTBEAT)->andReturn($owner);
+        $redis->shouldReceive('pttl')->with(MachineFailoverQueue::OPERATOR_HEARTBEAT)
+            ->andReturnUsing(function () use (&$until) { return ($until - now()->timestamp) * 1000; });
+        $redis->shouldReceive('setex')->with(MachineFailoverQueue::OPERATOR_HEARTBEAT, 15, $owner)
+            ->andReturnUsing(function () use (&$pulses, &$until) {
+                $pulses[] = now()->timestamp;
+                $until = now()->timestamp + 15;
+                return true;
+            });
+        app()->instance(MachineFailoverWorkerHeartbeat::class, new MachineFailoverWorkerHeartbeat($owner));
+        Http::globalRequestMiddleware(function ($request) use ($start) {
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($start + 14));
+            return $request;
+        });
+        try {
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($start));
+            $this->deliverStart($job, $operator);
+            $this->deliverStart($job, $operator);
+            $row = DB::table('v2_failover_operator_request')->sole();
+            self::assertSame([$start, $start + 14], $pulses);
+            self::assertSame($start + 13, $row->expires_at);
+            self::assertSame('registered', $row->status, $row->reason ?? '');
+            self::assertNull($row->active_service_id);
+            self::assertSame(1, Execution::query()->count());
+            Bus::assertDispatchedTimes(MachineFailoverOperatorRunJob::class, 1);
+            self::assertCount(0, $this->posts);
+            self::assertSame(0, $this->dnsWrites);
+        } finally { Carbon::setTestNow(); }
+    }
+
+    public function test_deferred_operator_refuses_registration_at_check_deadline_even_before_queue_retry(): void
+    {
+        [$id, $operator, $admin, $preview] = $this->deferredOperator();
+        $view = $preview();
+        $operator->start($id, $view['confirmation'], $admin);
+        $inbox = DB::table('v2_failover_operator_request');
+        $inbox->update(['status' => 'checking', 'started_at' => time() - 60]);
+        $key = $inbox->sole()->request_key;
+        $this->code('operator_confirmation_expired', fn () => DB::transaction(fn () =>
+            \App\Services\ServerMachine\Cloud\MachineFailoverOperatorRequests::register($key)));
+        self::assertSame('checking', $inbox->sole()->status);
+        self::assertSame(0, Execution::query()->count());
     }
 
     public function test_deferred_operator_interrupted_claim_cannot_register_after_timeout(): void

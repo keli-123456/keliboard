@@ -6,12 +6,14 @@ use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
 use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\MachineFailoverOperatorFailureJournal;
 use App\Services\ServerMachine\Cloud\MachineFailoverQueue as Queue;
+use App\Services\ServerMachine\Cloud\MachineFailoverWorkerHeartbeat as Heartbeat;
 use App\Services\ServerMachine\Cloud\ProvisionBootstrap;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Events\Dispatcher as DispatcherContract;
 use Illuminate\Contracts\Queue\Factory;
 use Illuminate\Events\Dispatcher;
+use Illuminate\Http\Client\Events\RequestSending;
 use Illuminate\Queue\Events\JobAttempted;
 use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Queue\Events\JobFailed;
@@ -103,11 +105,18 @@ class WorkMachineFailoverOperator extends Command
             ? $journal->completed($e->job) : $journal->failed($e->job)));
 
         $owner = bin2hex(random_bytes(16)); $lastHeartbeat = 0;
-        $events->listen(Looping::class, function (Looping $event) use ($journal, $owner, &$lastHeartbeat) {
+        $dedicated = Queue::operatorConnection() === Queue::OPERATOR_CONNECTION;
+        $heartbeat = $dedicated ? new Heartbeat($owner) : null;
+        if ($heartbeat) {
+            $app->instance(Heartbeat::class, $heartbeat);
+            $events->listen(RequestSending::class, fn () => $heartbeat->pulse());
+        }
+        $events->listen(Looping::class, function (Looping $event) use ($journal, $heartbeat, $owner, &$lastHeartbeat) {
             if ($event->connectionName !== Queue::operatorConnection() || $event->queue !== Queue::OPERATOR_NAME) return;
             $journal->requireCapacity();
             if ($lastHeartbeat + 3 > time()) return;
-            if (!Cache::put(Queue::OPERATOR_HEARTBEAT, $owner, Queue::OPERATOR_HEARTBEAT_SECONDS))
+            if ($heartbeat) $heartbeat->publish();
+            elseif (!Cache::put(Queue::OPERATOR_HEARTBEAT, $owner, Queue::OPERATOR_HEARTBEAT_SECONDS))
                 throw new RuntimeException('operator_heartbeat_unavailable');
             $lastHeartbeat = time();
             try { app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto::class)->schedule(); }
@@ -126,7 +135,9 @@ class WorkMachineFailoverOperator extends Command
             throw $error;
         } finally {
             try {
-                if (Cache::get(Queue::OPERATOR_HEARTBEAT) === $owner) Cache::forget(Queue::OPERATOR_HEARTBEAT);
+                if ($dedicated) $app->forgetInstance(Heartbeat::class);
+                // The dedicated key expires naturally; its ACL does not grant DEL.
+                if (!$dedicated && Cache::get(Queue::OPERATOR_HEARTBEAT) === $owner) Cache::forget(Queue::OPERATOR_HEARTBEAT);
             } finally {
                 $app->instance('events', $original);
                 if ($directBinding !== null) $app->instance(DispatcherContract::class, $directBinding);

@@ -43,6 +43,9 @@ final class MachineFailoverOperator
             'request' => $request, 'expires_at' => $view['valid_until'], 'scope' => $scope];
         if ($plannedMember !== null && MachineFailoverOperatorRequests::available()) {
             $token['deferred'] = true;
+            // The short preview is valid only for submission and claim. Pin a separate,
+            // bounded verification budget in new tickets, never in the service settings.
+            $token['check_seconds'] = MachineFailoverOperatorRequests::CHECK_SECONDS;
             if (isset($scope['managed_record'])) $token['binding_digest'] = app(MachineFailoverManagedDns::class)
                 ->submissionProof($service, $scope['managed_record'], $admin);
         }
@@ -84,12 +87,16 @@ final class MachineFailoverOperator
     {
         $token = $this->decode($service, $confirmation, $admin);
         if (!app()->runningInConsole() || self::$checkingBinding !== null || empty($token['deferred']) || !isset($token['scope']['planned']['member_id'])
-            || !MachineFailoverOperatorRequests::claim($token, $confirmation)) return;
+            || ($started = MachineFailoverOperatorRequests::claim($token, $confirmation)) === null) return;
 
         try {
             if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
             self::$checkingBinding = $token['binding_digest'] ?? null;
-            $result = $this->execute($token);
+            $deadline = ($token['check_seconds'] ?? null) === MachineFailoverOperatorRequests::CHECK_SECONDS
+                ? $started + MachineFailoverOperatorRequests::CHECK_SECONDS : $token['expires_at'];
+            $work = fn () => $this->execute($token, $deadline);
+            $result = app()->bound(MachineFailoverWorkerHeartbeat::class)
+                ? app(MachineFailoverWorkerHeartbeat::class)->duringCheck($deadline, $work) : $work();
             if ($result['execution_id'] !== null) return;
             $reason = 'operator_start_busy';
         } catch (CloudException $error) {
@@ -105,7 +112,7 @@ final class MachineFailoverOperator
         MachineFailoverOperatorRequests::reject($token, $reason);
     }
 
-    private function execute(array $token): array
+    private function execute(array $token, ?int $checkDeadline = null): array
     {
         ['request' => $request, 'admin' => $admin, 'service' => $service] = $token;
 
@@ -115,17 +122,18 @@ final class MachineFailoverOperator
             [$view, $scope] = $this->inspect($service, $token['revision'], $admin, $plannedMember, !empty($token['deferred']));
             if ($scope === null) throw new CloudException($view['blocker']);
             if ($scope !== $token['scope']) throw new CloudException('operator_scope_changed');
-            if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
+            $expiry = $checkDeadline === null ? $token['expires_at'] : min($checkDeadline, $view['valid_until']);
+            if ($expiry <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
             $checking = false;
             if (isset($scope['child'])) {
-                $result = app(MachineManualChildReplacement::class)->start($scope, $admin, $request, $token['expires_at']);
+                $result = app(MachineManualChildReplacement::class)->start($scope, $admin, $request, $expiry);
             } else {
                 $result = isset($scope['managed_record'])
-                    ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'], $token['expires_at'])
+                    ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'], $expiry)
                     : MachineFailoverOperatorPermit::start($scope['grant_id'], $service, $token['revision'], $scope['release_id'], $admin,
                         $scope['plan_ids'], fn () => $this->native->start($service, $token['revision'], $scope['plan_ids'], $scope['release_id'],
                             $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null,
-                            confirmationExpiry: $token['expires_at']), $plannedMember);
+                            confirmationExpiry: $expiry), $plannedMember);
             }
         } catch (CloudException|LockTimeoutException $error) {
             // A concurrent submission can bind this grant before the second check finishes.
@@ -218,6 +226,7 @@ final class MachineFailoverOperator
                 if (!isset($candidates[$plannedMember])) {
                     $child = app(MachineManualChildReplacement::class);
                     $scope = $child->inspect($snapshot, $plannedMember, $admin);
+                    if ($worker) MachineFailoverWorkerHeartbeat::progress();
                     MachineFailoverOperatorPermit::requireConsumer();
                     $view['members'][] = ['id'=>$plannedMember,'name'=>$scope['child']['name'],'decision'=>'planned','reason'=>null];
                     $view['valid_until'] = min($view['valid_until'], $scope['until'] ?? PHP_INT_MAX);
@@ -228,7 +237,7 @@ final class MachineFailoverOperator
                 try {
                     if ($managed) app(MachineFailoverManagedDns::class)->assertCurrent($managed, $snapshot, $admin, $plannedMember, initiating: true, settingsOnly: true);
                     $planned = $serviceCheck->inspect($snapshot, $plannedMember);
-                    $view['valid_until'] = min($view['valid_until'], $planned['valid_until']);
+                    if (!$worker) $view['valid_until'] = min($view['valid_until'], $planned['valid_until']);
                     $planned['pin']['dns_baseline'] = $serviceCheck->dnsBaseline($snapshot, $plannedMember, $managed);
                     if ($managed) $view['dns_managed'] = true;
                     $view['members'][] = ['id' => $plannedMember, 'name' => $candidates[$plannedMember]['name'], 'decision' => 'planned', 'reason' => null];
@@ -270,12 +279,24 @@ final class MachineFailoverOperator
                 throw new CloudException($view['blockers'][0]);
             }
             if ($plannedMember !== null) {
+                if ($worker) MachineFailoverWorkerHeartbeat::progress();
                 $checks = app(MachineReplacementService::class)->plannedBlockers($snapshot, $plannedMember, $worker);
                 if ($checks) {
                     $view['blockers'] = array_values(array_unique(array_map(
                         fn ($code) => $code === 'pre_create_check_unknown' ? 'replacement_guard_failed' : $code, $checks)));
                     throw new CloudException($view['blockers'][0]);
                 }
+            }
+            if ($worker) {
+                MachineFailoverWorkerHeartbeat::progress();
+                // Provider reads can outlive the first probe. Only a fresh report
+                // for the exact same installation and probe context may replace it.
+                $fresh = $serviceCheck->inspect($snapshot, $plannedMember);
+                $pin = $planned['pin'];
+                unset($pin['dns_baseline']);
+                if ($pin !== $fresh['pin']) throw new CloudException('planned_source_changed');
+                $view['valid_until'] = min(now()->getTimestamp() + 30, $fresh['valid_until']);
+                if ($managed) $expiry = $view['valid_until'];
             }
             MachineFailoverOperatorPermit::requireConsumer();
             $view['valid_until'] = min($view['valid_until'], $expiry);

@@ -14,6 +14,8 @@ use Illuminate\Support\Facades\Schema;
 final class MachineFailoverOperatorRequests
 {
     public const TABLE = 'v2_failover_operator_request';
+    // Leave headroom for rollback/rejection before the worker's 75-second hard timeout.
+    public const CHECK_SECONDS = MachineFailoverQueue::JOB_TIMEOUT - 15;
 
     public static function available(): bool
     {
@@ -90,13 +92,15 @@ final class MachineFailoverOperatorRequests
         return self::receipt($service, $admin, $request);
     }
 
-    public static function claim(array $token, string $confirmation): bool
+    public static function claim(array $token, string $confirmation): ?int
     {
-        return self::row($token['service'], $token['admin'], $token['request'])
+        $started = time();
+        $claimed = self::row($token['service'], $token['admin'], $token['request'])
             ->where('active_service_id', $token['service'])->where('status', 'queued')
-            ->where('expires_at', '>', time())
+            ->where('expires_at', $token['expires_at'])->where('expires_at', '>', $started)
             ->where('confirmation_hash', hash('sha256', $confirmation))
-            ->update(['status' => 'checking', 'started_at' => time()]) === 1;
+            ->update(['status' => 'checking', 'started_at' => $started]);
+        return $claimed === 1 ? $started : null;
     }
 
     // Fence late deliveries and commit the receipt in the same transaction as the
@@ -105,9 +109,16 @@ final class MachineFailoverOperatorRequests
     {
         if (!self::available()) return;
         $row = DB::table(self::TABLE)->where('request_key', $key);
-        if (!(clone $row)->lockForUpdate()->first()) return;
-        if ($row->where('status', 'checking')->whereNotNull('active_service_id')
-            ->where('started_at', '>', time() - MachineFailoverQueue::RETRY_AFTER)
+        $claim = (clone $row)->lockForUpdate()->first();
+        if (!$claim) return;
+        $now = now()->getTimestamp();
+        if ($claim->status !== 'checking' || !$claim->started_at || $claim->started_at >= $claim->expires_at
+            || $claim->started_at + MachineFailoverQueue::RETRY_AFTER <= $now)
+            throw new CloudException('operator_scope_changed');
+        if ($claim->started_at + self::CHECK_SECONDS <= $now) throw new CloudException('operator_confirmation_expired');
+        MachineFailoverWorkerHeartbeat::progress();
+        if ($row->where('status', 'checking')->whereColumn('active_service_id', 'service_id')
+            ->where('started_at', '>', time() - self::CHECK_SECONDS)
             ->update(['status' => 'registered', 'active_service_id' => null, 'finished_at' => time()]) !== 1)
             throw new CloudException('operator_scope_changed');
     }
