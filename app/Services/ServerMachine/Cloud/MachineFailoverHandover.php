@@ -115,13 +115,14 @@ final class MachineFailoverHandover
         if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
         $this->releasePreviouslySettledReservations($binding);
         if ($automaticGeneration === null) $binding = $dns->bindingForStart($binding, $snapshot, $admin, $member, $review);
+        $release = MachineFailoverAgentRelease::current();
         $now = time();
         try {
             $grant = Grant::query()->create(['id' => (string) Str::uuid(), 'service_id' => $binding->service_id,
                 'service_revision' => $binding->service_revision, 'admin_id' => $admin, 'context_hash' => $binding->context_hash,
-                'release' => $binding->payload['release'], 'writer_slot' => self::SLOT, 'issued_at' => $now, 'expires_at' => $now + 1200,
+                'release' => $release, 'writer_slot' => self::SLOT, 'issued_at' => $now, 'expires_at' => $now + 1200,
                 'evidence_sha256' => MachineFailoverHandoverEvidence::hash([MachineFailoverManagedDns::PURPOSE, $binding->id, $admin, $request]),
-                'stop_receipt' => $binding->payload['stop_receipt'] + ['launch_mode' => MachineFailoverOperatorPermit::MODE,
+                'stop_receipt' => ['task_release_sha256' => MachineFailoverHandoverEvidence::hash($release)] + $binding->payload['stop_receipt'] + ['launch_mode' => MachineFailoverOperatorPermit::MODE,
                     'managed_record_id' => $binding->id, 'ownership_proof' => $binding->proof_hash,
                     'authority_sha256' => $binding->payload['authority_sha256']]]);
         } catch (UniqueConstraintViolationException) { throw new CloudException('handover_conflict'); }

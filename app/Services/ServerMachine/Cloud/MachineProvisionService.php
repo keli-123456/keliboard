@@ -181,9 +181,20 @@ class MachineProvisionService
             app(MachineProvisionLimits::class)->assertAvailable($account, null, $attempt?->id);
             $id = (string) Str::uuid(); $installation = bin2hex(random_bytes(16)); $secret = bin2hex(random_bytes(32));
             $marker = 'keli-create-' . bin2hex(random_bytes(12));
-            $data = $this->bootstrap->build($machine, $plan['panel_origin'], $id, $installation, $secret, $usdo1, managedFirstInstall: $isolated === null);
+            $release = null;
+            if ($operator && !$usdo1) {
+                if ($attempt) $release = MachineFailoverAgentRelease::checked($execution->payload['release']);
+                elseif (MachineManualChildReplacement::is($pending)) {
+                    $run = \App\Models\MachineFailoverExecution::query()->findOrFail($pending['execution']);
+                    $release = MachineFailoverAgentRelease::checked($run->payload['release']);
+                } elseif ($retryOf !== null) {
+                    $release = MachineFailoverAgentRelease::checked(Task::query()->findOrFail($retryOf)->payload['agent_release'] ?? []);
+                } else $release = MachineFailoverAgentRelease::current();
+            }
+            $data = $this->bootstrap->build($machine, $plan['panel_origin'], $id, $installation, $secret, $usdo1,
+                managedFirstInstall: $isolated === null, release: $release);
             $request = $provider->buildRequest($plan, $id, $marker, $data);
-            $task = DB::transaction(function () use ($id, $key, $admin, $account, $machine, $plan, $hash, $installation, $secret, $marker, $request, $replacement, $isolated, $attempt, $usdo1, $initial, $pending, $retryOf) {
+            $task = DB::transaction(function () use ($id, $key, $admin, $account, $machine, $plan, $hash, $installation, $secret, $marker, $request, $replacement, $isolated, $attempt, $usdo1, $initial, $pending, $retryOf, $release) {
                 $replacementId = $replacement === null ? null : MachineReplacementTask::query()->create($replacement + [
                     'task_id' => $id, 'status' => 'queued', 'notice_event' => (string) Str::uuid(),
                     'steps' => [['state' => 'queued', 'reason' => null, 'created_at' => time()]],
@@ -195,6 +206,7 @@ class MachineProvisionService
                     'payload' => ['plan' => $plan, 'request' => $request] + ($isolated === null ? [] : ['isolated_acceptance' => $isolated])
                         + ($initial === null ? [] : ['initial_source' => $initial])
                         + ($pending === null ? [] : ['pending_source' => $pending])
+                        + ($release === null ? [] : ['agent_release' => $release])
                         + ($retryOf === null ? [] : [(MachineManualChildReplacement::is($pending) ? 'manual_child_previous' : 'auto_child_previous') => $retryOf])
                         + ($usdo1 === null ? [] : ['usdo1_callback_origin' => $usdo1->origin,
                             'usdo1_callback_transport_sha256' => $usdo1->privateCallback->fingerprint()])
@@ -299,6 +311,7 @@ class MachineProvisionService
                     $claimed = DB::transaction(function () use ($task, $dispatchAt, $permit) {
                         $pending = isset($task->payload['pending_source']);
                         if ($pending) $permit->fencePendingDispatch($task);
+                        if (isset($task->payload['agent_release'])) MachineFailoverAgentRelease::checked($task->payload['agent_release']);
                         if (isset($task->payload['coordinated_attempt'])) app(MachineFailoverNativeBridge::class)->assertTask($task);
                         if ($pending || (isset($task->payload['coordinated_attempt']) && $permit?->automaticGeneration !== null)) {
                             // Even an expired Redis lock must not let two stale workers send the same POST.

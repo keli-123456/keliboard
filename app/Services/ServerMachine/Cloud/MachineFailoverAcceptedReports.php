@@ -96,7 +96,9 @@ final class MachineFailoverAcceptedReports
         if (count($extra) > 1 || $allowed->unique()->count() !== $allowed->count()) return null;
         $pair = ($extra || !$automatic) ? MachineFailoverReportPair::shared($machine, $service, $known) : null;
         if ($extra && $extra[0] !== $pair?->reporter()) {
-            if ($pair || !$automatic || !app(MachineCandidateRetry::class)->recentlyCleaned($machine, $service, $extra[0])) return null;
+            if ($pair || !$automatic) return null;
+            if (!MachineFailoverReportPair::expiredReporter($machine, $service, $known, $extra[0])
+                && !app(MachineCandidateRetry::class)->recentlyCleaned($machine, $service, $extra[0])) return null;
         }
         if (!$automatic && !$pair) {
             if (!Schema::hasTable('v2_machine_failover_execution')) return null;

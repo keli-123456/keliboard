@@ -9,7 +9,6 @@ use App\Models\MachineFailoverService as Service;
 use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask as Task;
 use App\Models\ServerMachine;
-use App\Models\ServerMachineRelease;
 use App\Services\ServerMachine\MachineAddressInventory;
 use App\Services\ServerMachine\MachineEntryProbe;
 use Illuminate\Support\Facades\DB;
@@ -42,9 +41,9 @@ final class MachineFailoverPendingSource
                     $provision = app(MachineProvisionService::class);
                     if (!$task) {
                         $this->entry($pin);
-                        if (!Schema::hasTable('v2_machine_owned_instance') || !Schema::hasColumn('v2_server_machine_release', 'binary_sha256')
-                            || !ServerMachineRelease::query()->where('status', ServerMachineRelease::STATUS_ACTIVE)->where('component', 'kelinode-rs')
-                                ->where('platform', 'linux-x86_64')->whereNotNull('binary_sha256')->exists()) throw new CloudException('release_unavailable');
+                        if (!Schema::hasTable('v2_machine_owned_instance') || !Schema::hasColumn('v2_server_machine_release', 'binary_sha256'))
+                            throw new CloudException('release_unavailable');
+                        MachineFailoverAgentRelease::current();
                         $policy = new Policy($row['policy'] + ['slot' => self::slot($pin)]);
                         $catalog = app(MachineCloudCatalog::class);
                         $fresh = $catalog->read($policy->credential_group_id, $policy->provider);
@@ -300,8 +299,7 @@ final class MachineFailoverPendingSource
             $machine = ServerMachine::query()->findOrFail($row->machine_id);
             $report = app(MachineAddressInventory::class)->snapshots([$machine], true)[$machine->id][$row->installation_id] ?? [];
             $runtime = $report['runtime'] ?? [];
-            $release = ServerMachineRelease::query()->where('status', ServerMachineRelease::STATUS_ACTIVE)->where('component', 'kelinode-rs')
-                ->where('platform', 'linux-x86_64')->where('version', $runtime['version'] ?? '')->where('binary_sha256', $runtime['binary_sha256'] ?? '')->first();
+            $release = MachineFailoverAgentRelease::reported($row->payload, $runtime);
             $ips = array_values(array_filter($row->public_ips, fn ($ip) => MachineEntryProbe::publicIp($ip) === $ip && !str_contains($ip, ':')));
             if (!$release || count($ips) !== 1) throw new CloudException('source_identity_unverified');
             if (!$rotation) {

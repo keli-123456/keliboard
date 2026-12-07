@@ -182,7 +182,7 @@ final class MachineFailoverOperator
                 if ($managed) {
                     $this->handover->assertSettledForManaged($service);
                     if (Grant::query()->useWritePdo()->whereNotNull('writer_slot')->exists()) throw new CloudException('handover_slot_held');
-                    $release = $managed->payload['release']['id'];
+                    $release = MachineFailoverAgentRelease::current()['id'];
                     $expiry = $view['valid_until'];
                 } else {
                     [$grant, $release, $expiry] = $this->grant($service, $revision, $admin, $context);

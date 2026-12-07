@@ -8,7 +8,6 @@ use App\Models\MachineFailoverMember;
 use App\Models\MachineFailoverService;
 use App\Models\MachineProvisionTask as Task;
 use App\Models\ServerMachine;
-use App\Models\ServerMachineRelease;
 use App\Services\ServerMachine\MachineEntryProbe;
 use Illuminate\Support\Facades\Schema;
 
@@ -75,8 +74,7 @@ final class MachineFailoverPendingReportPair
         if (($r['installation_id'] ?? null) !== $id || ($r['at'] ?? 0) <= $task->dispatched_at || $r['at'] > time() + 3
             || !in_array($ip, array_column(array_filter($r['ips'] ?? [], fn ($i) => ($i['observed'] ?? null) === false), 'ip'), true)
             || !preg_match('/^[a-f0-9]{64}$/D', $v['binary_sha256'] ?? '') || !is_string($v['version'] ?? null)) return [];
-        $release = ServerMachineRelease::query()->useWritePdo()->where('status', ServerMachineRelease::STATUS_ACTIVE)->where('component','kelinode-rs')
-            ->where('platform','linux-x86_64')->where('binary_sha256',$v['binary_sha256'])->where('version',$v['version'])->exists();
+        $release = MachineFailoverAgentRelease::reported($task->payload, $v);
         return $release ? [$id => $r] : [];
     }
 }

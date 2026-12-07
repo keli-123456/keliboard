@@ -506,6 +506,7 @@ trait TestsHandoverDispatch
         self::assertSame(['managed' => true], $operator->enroll($id, $token, $admin));
         $binding = ManagedRecord::query()->sole();
         self::assertArrayHasKey('manual_attestation_sha256', $binding->payload['stop_receipt']);
+        self::assertArrayNotHasKey('release', $binding->payload);
         self::assertArrayNotHasKey('fence_sha256', $binding->payload['stop_receipt']);
         self::assertSame(0, Grant::query()->count());
         self::assertSame(0, Execution::query()->count());
@@ -1600,7 +1601,7 @@ trait TestsHandoverDispatch
         $start();
         app()->instance(ProvisionBootstrap::class, new class extends ProvisionBootstrap {
             public function build(\App\Models\ServerMachine $machine, string $origin, string $task, string $installation,
-                string $secret, ?\App\Services\ServerMachine\Cloud\MachineUsdo1LaunchScope $usdo1 = null, bool $managedFirstInstall = false): string
+                string $secret, ?\App\Services\ServerMachine\Cloud\MachineUsdo1LaunchScope $usdo1 = null, bool $managedFirstInstall = false, ?array $release = null): string
             {
                 throw new \App\Services\ServerMachine\Cloud\CloudException('bootstrap_templates_missing');
             }
@@ -1632,6 +1633,110 @@ trait TestsHandoverDispatch
         self::assertCount(1, $this->posts);
         self::assertNull($prior->fresh()->task_id);
         self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_planned_shared_release_is_selected_at_start_and_not_from_dns_or_later_panel_changes(): void
+    {
+        [$service, $source, $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $this->enrollManualRecord($service, $operator, $member);
+        // A pre-upgrade binding still carries the original signed release. Do not rewrite it.
+        $binding = ManagedRecord::query()->sole();
+        $legacy = ['release' => $this->release->only(['id', 'component', 'platform', 'version', 'sha256', 'binary_sha256']),
+            'authority_sha256' => \App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence::hash(
+                config('machine_failover.manual_record_enrollment_scopes')[$service['id']])] + $binding->payload;
+        $binding->fill(['payload' => $legacy])->save();
+        $admin = $this->admin->id;
+        $preview = fn () => $operator->preview($service['id'], $service['revision'], $admin, $member);
+        config(['machine_provision.new_machine_version' => 'v0.1.1000']);
+        self::assertContains('release_unavailable', $preview()['blockers']);
+        self::assertCount(0, $this->posts);
+        $new = $this->release->replicate();
+        $new->fill(['version' => 'v0.1.1000', 'sha256' => str_repeat('c', 64), 'binary_sha256' => str_repeat('d', 64)])->save();
+        $id = $operator->start($service['id'], $preview()['confirmation'], $admin)['execution_id'];
+        $run = Execution::findOrFail($id);
+        $pin = $run->payload['release'];
+        self::assertSame($new->id, $pin['id']);
+        self::assertEquals($pin, Grant::query()->sole()->release);
+        self::assertEquals($legacy, $binding->fresh()->payload);
+        config(['machine_provision.new_machine_version' => $this->release->version]);
+        Bus::dispatched(MachineFailoverOperatorRunJob::class)->first()->handle($this->runner());
+        $task = $this->task();
+        self::assertEquals($pin, $task->payload['agent_release']);
+        $file = \Symfony\Component\Yaml\Yaml::parse(base64_decode($task->payload['request']['metadata']['user_data']))['write_files'][0];
+        $script = gzdecode(base64_decode($file['content']));
+        self::assertStringContainsString('--version v0.1.1000 --panel-first-install', $script);
+        self::assertStringContainsString('KELI_TASK_ARCHIVE_SHA256='.$new->sha256, $script);
+        self::assertStringContainsString('KELI_TASK_BINARY_SHA256='.$new->binary_sha256, $script);
+        $next = $task->installation_id;
+        self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $next, $this->callbackSecret($task), 'succeeded'));
+        $pair = MachineFailoverReportPair::current($source['machine']->fresh());
+        self::assertNotNull($pair);
+        $row = fn ($v, $h) => [$next => ['installation_id' => $next, 'at' => $task->dispatched_at + 1,
+            'ips' => [['ip' => $task->public_ips[0], 'observed' => false]],
+            'runtime' => ['version' => $v, 'binary_sha256' => $h, 'configured_nodes' => []]]];
+        $good = $row($new->version, $new->binary_sha256);
+        self::assertSame($good, $pair->reports($good));
+        self::assertSame([], $pair->reports($row($new->version, $this->release->binary_sha256)));
+        self::assertSame([], $pair->reports($row($this->release->version, $new->binary_sha256)));
+        $pending = fn ($rows) => \App\Services\ServerMachine\Cloud\MachineFailoverPendingReportPair::candidateReport($task, $task->public_ips[0], $rows);
+        self::assertSame($good, $pending($good));
+        self::assertSame([], $pending($row($this->release->version, $this->release->binary_sha256)));
+        $new->fill(['sha256' => str_repeat('f', 64)])->save();
+        self::assertSame([], $pending($good));
+        $this->code('release_changed', fn () => \App\Services\ServerMachine\Cloud\MachineFailoverAgentRelease::checked($pin));
+        self::assertCount(1, $this->posts);
+    }
+
+    public function test_planned_shared_expired_candidate_is_identity_only_during_and_after_stop(): void
+    {
+        [$source, $machine, $task, $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id' => $run->service_id, 'enabled' => true,
+            'generation' => 1, 'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id, 'changed_at' => time()-60]);
+        $redis = $this->overlapRedis();
+        $primary = MachineOwnedInstance::where('task_id', $source['source']->id)->sole();
+        $ids = [$primary->installation_id, $peer->installation_id, $task->installation_id];
+        // An already dispatched task predates the new per-task snapshot.
+        $payload = $task->payload;
+        unset($payload['agent_release']);
+        $task->fill(['payload' => $payload])->save();
+        $run->fill(['deadline_at' => time()])->save();
+        Grant::query()->where('execution_id', $run->id)->update(['expires_at' => time()]);
+        $check = function () use ($machine, $redis, $ids, $primary, $peer, $task) {
+            MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
+            self::assertSame($ids, MachineFailoverReportConflict::pair($redis, $machine->id));
+            self::assertNull(MachineFailoverReportPair::current($machine));
+            $rows = [];
+            foreach ([$primary, $peer, $task] as $i) {
+                $id = $i->installation_id;
+                $row = ['installation_id' => $id, 'at' => time()+1, 'ips' => [['ip' => $i->ip ?? $task->public_ips[0], 'observed' => false]],
+                    'runtime' => ['version' => $peer->version, 'binary_sha256' => $peer->binary_sha256, 'configured_nodes' => []]];
+                $rows = MachineFailoverReportConflict::mergeReports($redis, $machine, $rows, fn () => [$id => $row], $id);
+            }
+            self::assertSame(array_slice($ids, 0, 2), array_keys($rows));
+            $read = fn () => MachineFailoverReportConflict::workerReports($redis, $machine, fn () => $rows);
+            foreach ([$primary, $peer] as $i) {
+                self::assertSame([$i->installation_id], array_keys(MachineFailoverAcceptedReports::forMonitoring($i->policy_id, $read)));
+            }
+            self::assertSame([], $read());
+        };
+        $check();
+        $lock = \Illuminate\Support\Facades\Cache::lock('machine-native:run:' . $run->id, 120);
+        self::assertTrue($lock->get());
+        try {
+            self::assertSame(0, $this->runner()->advanceOperator()['stopped']);
+            $check();
+        } finally {
+            $lock->release();
+        }
+        self::assertSame(1, $this->runner()->advanceOperator()['stopped']);
+        self::assertSame('native_stop_requested', $task->fresh()->reason);
+        $check();
+        self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, [...$ids, str_repeat('8', 32)]));
+        $task->fill(['public_ips' => [$peer->ip]])->save();
+        self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, $ids));
+        self::assertCount(1, $this->posts);
     }
 
     protected function plannedOverlapFixture(): array

@@ -41,7 +41,7 @@ class MachineProvisionBootstrapTest extends TestCase
     {
         app()->instance(MachineInstallScript::class, new class($exit, $large, $script) extends MachineInstallScript {
             public function __construct(private int $exit, private bool $large, private ?string $script) {}
-            public function render(string $url, ServerMachine $machine, string $agent, ?string $firstInstallation = null): string
+            public function render(string $url, ServerMachine $machine, string $agent, ?string $firstInstallation = null, ?array $release = null): string
             {
                 if ($this->script !== null) return $this->script;
                 return "#!/usr/bin/env bash\n" . ($this->large ? str_repeat("# Preserved synthetic installer comment\n", 800) : '')
@@ -80,6 +80,49 @@ class MachineProvisionBootstrapTest extends TestCase
             }
         }
         self::assertStringNotContainsString('--panel-first-install', (new MachineInstallScript())->render($origin, $machine, 'kelinode-rs'));
+    }
+
+    public function test_first_install_checks_both_task_hashes_before_running_package_installer(): void
+    {
+        $script = str_replace("\r\n", "\n", file_get_contents(resource_path('server-machine/kelinode-rs-install.sh')));
+        $entry = "\nmain \"\$@\"\n";
+        self::assertStringEndsWith($entry, $script);
+        file_put_contents($this->directory . '/functions.sh', substr($script, 0, -strlen($entry)));
+        $shell = <<<'SH'
+source ./functions.sh
+WORK_DIR=./private
+INSTALL_DIR=./synthetic
+PANEL_FIRST_INSTALL=fixture
+release_manifest_url() { echo manifest; }
+release_archive_url() { echo archive; }
+is_native_node_installed_version() { return 1; }
+curl() {
+    if [[ "$2" == manifest ]]; then
+        printf '{"sha256":"%s","binary":"kelinode"}' "$ARCHIVE" > "$4"
+    else
+        printf archive > "$4"
+    fi
+}
+tar() {
+    mkdir -p ./private/bin
+    printf agent > ./private/bin/kelinode
+    printf 'echo installed\n' > ./private/install.sh
+}
+stop_existing_service() { echo stopping; }
+install_native_node v0.1.400 linux-x86_64
+SH;
+        $archive = hash('sha256', 'archive');
+        $binary = hash('sha256', 'agent');
+        foreach ([[hash('sha256', 'wrong'), $binary], [$archive, hash('sha256', 'wrong')], [$archive, $binary]] as [$a, $b]) {
+            $proc = new Process([$this->bash, '-c', $shell], $this->directory, [
+                'ARCHIVE' => $archive, 'KELI_TASK_ARCHIVE_SHA256' => $a, 'KELI_TASK_BINARY_SHA256' => $b, 'BASH_ENV' => false,
+            ]);
+            $proc->run();
+            $valid = $a === $archive && $b === $binary;
+            self::assertSame($valid, $proc->isSuccessful(), $proc->getErrorOutput());
+            self::assertSame($valid, str_contains($proc->getOutput(), 'stopping'));
+            self::assertSame($valid, str_contains($proc->getOutput(), 'installed'));
+        }
     }
 
     public function test_managed_config_is_single_profile_create_only_and_manual_merge_does_not_inherit_grant(): void

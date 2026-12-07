@@ -11,7 +11,6 @@ use App\Models\MachineFailoverRuntime as Runtime;
 use App\Models\MachineOwnedDns;
 use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask as Task;
-use App\Models\ServerMachineRelease;
 use App\Services\ServerMachine\Dns\DnsException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -56,7 +55,7 @@ class MachineFailoverNativeBridge
             if ($existing = Execution::query()->useWritePdo()->where('request_key', $key)->where('service_id', $service)->first())
                 return $this->report($existing->id, $admin);
             $binding = app(MachineFailoverManagedDns::class)->find($service);
-            if (!$binding || $binding->id !== $bindingId || ($binding->payload['release']['id'] ?? null) !== $release
+            if (!$binding || $binding->id !== $bindingId || MachineFailoverAgentRelease::current()['id'] !== $release
                 || !is_int($planned['member_id'] ?? null)) throw new CloudException('managed_dns_scope_changed');
             $snapshot = $this->registry->snapshot($service, $revision);
             if (!hash_equals($confirmedContext, $this->registry->fingerprint($snapshot))) throw new CloudException('operator_scope_changed');
@@ -781,11 +780,7 @@ class MachineFailoverNativeBridge
 
     private function release(int $id): array
     {
-        $row = ServerMachineRelease::query()->find($id);
-        if (!$row || $row->component !== 'kelinode-rs' || $row->status !== 'active' || $row->platform !== 'linux-x86_64'
-            || !preg_match('/^[a-f0-9]{64}$/D', $row->binary_sha256 ?? '')
-            || !preg_match('/^[a-f0-9]{64}$/D', $row->sha256 ?? '')) throw new CloudException('release_unavailable');
-        return $row->only(['id', 'component', 'platform', 'version', 'sha256', 'binary_sha256']);
+        return MachineFailoverAgentRelease::byId($id);
     }
 
     private function candidateIp(Task $task): string

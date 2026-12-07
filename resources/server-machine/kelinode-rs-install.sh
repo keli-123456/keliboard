@@ -1040,9 +1040,15 @@ install_native_node() {
     echo "Download: ${archive_url}"
     curl -fL "$archive_url" -o "$archive"
     keli_install_stage archive_verify
+    if [[ -n "$PANEL_FIRST_INSTALL" && -n "${KELI_TASK_ARCHIVE_SHA256:-}" ]]; then
+        [[ "$manifest_sha" == "$KELI_TASK_ARCHIVE_SHA256" ]] || keli_install_exit 1 "$LINENO"
+    fi
     (cd "$WORK_DIR" && printf '%s  %s\n' "$manifest_sha" "${asset}.tar.gz" | sha256sum -c -)
     keli_install_stage unpack
     tar -xzf "$archive" -C "$WORK_DIR" --strip-components=1
+    if [[ -n "$PANEL_FIRST_INSTALL" && -n "${KELI_TASK_BINARY_SHA256:-}" ]]; then
+        (cd "$WORK_DIR" && printf '%s  bin/%s\n' "$KELI_TASK_BINARY_SHA256" "$BINARY_NAME" | sha256sum -c -)
+    fi
     keli_install_stage binary_install
     stop_existing_service
     (cd "$WORK_DIR" && sh ./install.sh "$INSTALL_DIR")

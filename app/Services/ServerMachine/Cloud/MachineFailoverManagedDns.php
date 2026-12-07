@@ -12,7 +12,6 @@ use App\Models\MachineFailoverPolicy as Policy;
 use App\Models\MachineFailoverMember;
 use App\Models\MachineFailoverService;
 use App\Models\MachineOwnedInstance;
-use App\Models\ServerMachineRelease;
 use App\Services\ServerMachine\Dns\DnsException;
 use App\Services\ServerMachine\Dns\DnsProviderClient;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -85,8 +84,7 @@ final class MachineFailoverManagedDns
             if ($current = $this->find($scope['service_id'])) {
                 if (hash_equals($current->proof_hash, $receipt['proof_sha256'])) return $current;
                 if ($current->admin_id === $admin && hash_equals($current->context_hash, $scope['context_hash'])
-                    && MachineIntentJson::same($current->payload['pin'], $review['pin'])
-                    && MachineIntentJson::same($current->payload['release'], $scope['release'])) throw new CloudException('managed_dns_already_enrolled');
+                    && MachineIntentJson::same($current->payload['pin'], $review['pin'])) throw new CloudException('managed_dns_already_enrolled');
                 $current->fill(['active_service_id' => null, 'superseded_at' => time()])->save();
             }
             return Binding::query()->create(['id' => (string) Str::uuid(), 'service_id' => $scope['service_id'],
@@ -107,16 +105,10 @@ final class MachineFailoverManagedDns
 
         MachineFailoverOperatorPermit::requireLegacyClosed();
         $this->assertIdle($service['id']);
-        $releaseId = $policy['release_id'] ?? null;
-        if (!is_int($releaseId) || $releaseId < 1) throw new CloudException('release_unavailable');
-        $release = ServerMachineRelease::query()->useWritePdo()->find($releaseId);
-        if (!$release || $release->status !== ServerMachineRelease::STATUS_ACTIVE || $release->component !== 'kelinode-rs'
-            || $release->platform !== 'linux-x86_64' || !is_string($release->version) || trim($release->version) === ''
-            || strlen($release->version) > 120 || !preg_match('/^[a-f0-9]{64}$/D', (string) $release->sha256)
-            || !preg_match('/^[a-f0-9]{64}$/D', (string) $release->binary_sha256)) throw new CloudException('release_unavailable');
+        // Machine software is selected at execution, not when the administrator confirms DNS ownership.
+        unset($policy['release_id']);
         $scope = ['service_id' => $service['id'], 'service_revision' => $service['revision'],
-            'context_hash' => $this->registry->fingerprint($snapshot),
-            'release' => $release->only(['id', 'component', 'platform', 'version', 'sha256', 'binary_sha256'])];
+            'context_hash' => $this->registry->fingerprint($snapshot)];
         $review = $this->review($scope + ['record_id'=>$policy['record_id'] ?? null], $member);
         if (($policy['record_id'] ?? null) !== $review['pin']['id']
             || ($policy['hostname'] ?? null) !== $review['pin']['hostname'])
@@ -150,7 +142,7 @@ final class MachineFailoverManagedDns
                 Binding::query()->create(['id' => (string) Str::uuid(), 'service_id' => $service, 'active_service_id' => $service,
                     'service_revision' => $revision, 'admin_id' => $admin, 'context_hash' => $review['context_hash'],
                     'proof_hash' => $requestHash, 'enrolled_at' => time(),
-                    'payload' => ['pin' => $review['pin'], 'release' => $review['release'], 'authority_sha256' => $review['authority_sha256'],
+                    'payload' => ['pin' => $review['pin'], 'authority_sha256' => $review['authority_sha256'],
                         'settings_scope' => $this->settingsScope($snapshot, $review['pin']['member_id']),
                         'stop_receipt' => ['manual_attestation_sha256' => $requestHash, 'baseline_sha256' => $review['baseline_sha256'],
                             'observed_at' => time()]]]);
@@ -194,14 +186,12 @@ final class MachineFailoverManagedDns
             $this->assertAutomationOwnsBinding($binding, $admin, $automaticGeneration);
         } elseif ($initiating && isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) {
             $policy = $this->manualPolicy($binding->service_id);
+            // Preserve the exact signed scope of legacy receipts, including their historical release ID.
+            if (!array_key_exists('release', $binding->payload)) unset($policy['release_id']);
             if ($policy === null
                 || !hash_equals($binding->payload['authority_sha256'], MachineFailoverHandoverEvidence::hash($policy)))
                 throw new CloudException('managed_dns_scope_changed');
         }
-        $release = $binding->payload['release'];
-        $current = ServerMachineRelease::query()->useWritePdo()->find($release['id'] ?? null);
-        if (!$current || $current->status !== ServerMachineRelease::STATUS_ACTIVE
-            || !MachineIntentJson::same($current->only(array_keys($release)), $release)) throw new CloudException('release_changed');
     }
 
     private function assertAutomationOwnsBinding(Binding $binding, int $admin, int $generation): void
@@ -225,9 +215,10 @@ final class MachineFailoverManagedDns
         $origin = $origins->count() === 1 ? $origins->first() : null;
         if (!$origin || ($origin->payload['stop_receipt']['manual_attestation_sha256'] ?? null) !== $receipt
             || !MachineIntentJson::same($origin->payload['pin'], $pin)
-            || !MachineIntentJson::same($origin->payload['release'], $binding->payload['release'])) throw new CloudException('managed_dns_scope_changed');
+            || !MachineIntentJson::same($origin->payload['release'] ?? null, $binding->payload['release'] ?? null)) throw new CloudException('managed_dns_scope_changed');
         $authority = ['admin_id' => $admin, 'member_id' => $pin['member_id'], 'service_revision' => $origin->service_revision,
-            'release_id' => $binding->payload['release']['id'], 'hostname' => $pin['hostname'], 'record_id' => $pin['id']];
+            'hostname' => $pin['hostname'], 'record_id' => $pin['id']];
+        if (isset($origin->payload['release'])) $authority['release_id'] = $origin->payload['release']['id'];
         $digest = MachineFailoverHandoverEvidence::hash($authority);
         if (($origin->payload['authority_sha256'] ?? null) !== $digest || ($binding->payload['authority_sha256'] ?? null) !== $digest)
             throw new CloudException('managed_dns_scope_changed');
@@ -356,7 +347,9 @@ final class MachineFailoverManagedDns
             || ($binding->payload['authority_sha256'] ?? null) !== ($grant->stop_receipt['authority_sha256'] ?? null)
             || !MachineIntentJson::same($binding->payload['stop_receipt'],
                 array_intersect_key($grant->stop_receipt, $binding->payload['stop_receipt']))
-            || !MachineIntentJson::same($binding->payload['release'], $grant->release))
+            || (array_key_exists('task_release_sha256', $grant->stop_receipt)
+                ? $grant->stop_receipt['task_release_sha256'] !== MachineFailoverHandoverEvidence::hash($grant->release)
+                : !MachineIntentJson::same($binding->payload['release'] ?? null, $grant->release)))
             throw new CloudException('managed_dns_scope_changed');
         return $binding;
     }

@@ -260,11 +260,7 @@ class MachineCandidateRetry
         $probe = $probeService->normalizeReport($row['entry_probe'] ?? null);
         $snapshot = $inventory->probes([$task->installation_id => $row], $this->clock())[$task->installation_id] ?? [];
         $runtime = $row['runtime'] ?? [];
-        $release = $run ? $run->payload['release'] : \App\Models\ServerMachineRelease::query()
-            ->where('component', 'kelinode-rs')->where('platform', 'linux-x86_64')
-            ->where('status', \App\Models\ServerMachineRelease::STATUS_ACTIVE)
-            ->where('version', $runtime['version'] ?? '')->where('binary_sha256', $runtime['binary_sha256'] ?? '')
-            ->first(['version','binary_sha256']);
+        $release = $run ? $run->payload['release'] : MachineFailoverAgentRelease::reported($task->payload, $runtime);
         $health = app(MachineCloudHealth::class)->snapshot(new MachineCloudResource(['machine_id' => $task->machine_id,
             'installation_id' => $task->installation_id, 'machine_authority' => $task->machine_authority, 'public_ips' => $task->public_ips]), $task->dispatched_at);
         $ips = array_values(array_filter($task->public_ips ?? [], fn ($ip) => !str_contains($ip, ':')));

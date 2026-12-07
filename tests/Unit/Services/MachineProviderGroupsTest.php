@@ -330,6 +330,7 @@ class MachineProviderGroupsTest extends TestCase
             '2026_07_14_000001_add_binary_sha256_to_server_machine_release'] as $name)
             (require base_path("database/migrations/$name.php"))->up();
         $binary = str_repeat('b', 64);
+        config(['machine_provision.new_machine_version' => 'v1']);
         $release = \App\Models\ServerMachineRelease::query()->create(['version' => 'v1', 'binary_sha256' => $binary, 'sha256' => $binary,
             'component' => 'kelinode-rs', 'platform' => 'linux-x86_64', 'manifest_path' => 'synthetic', 'archive_path' => 'synthetic']);
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $sid);
@@ -372,6 +373,7 @@ class MachineProviderGroupsTest extends TestCase
         $provider->method('reconcile')->willReturn($remote); $provider->method('instance')->willReturn($remote);
         $tick();
         self::assertSame(1, Task::query()->count(), (string) (clone $auto)->value('blocker'));
+        self::assertSame($release->id, Task::query()->sole()->payload['agent_release']['id']);
         $task = Task::query()->sole();
         self::assertSame($child['id'], $task->payload['pending_source']['id']);
         if ($scenario === 'disabled_during_preflight') {

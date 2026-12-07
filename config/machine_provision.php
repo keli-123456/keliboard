@@ -1,6 +1,8 @@
 <?php
 
 return [
+    // Independent of the manual installer default and of any DNS enrollment receipt.
+    'new_machine_version' => env('MACHINE_PROVISION_NEW_MACHINE_VERSION', \App\Services\ServerMachine\MachineInstallScript::DEFAULT_NEW_MACHINE_VERSION),
     // This gate is deliberately not exposed as an environment or browser toggle yet.
     'allow_live' => false,
     'allowed_test_machine_ids' => [],

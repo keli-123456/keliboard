@@ -5,9 +5,24 @@ use App\Models\ServerMachine;
 
 class MachineInstallScript
 {
-    public function render(string $baseURL, ServerMachine $machine, string $agent, ?string $firstInstallation = null): string
+    public const DEFAULT_NEW_MACHINE_VERSION = 'v0.1.391';
+
+    public static function newMachineVersion(): string
     {
-        return $this->build($baseURL, $machine, $agent, $firstInstallation, false);
+        return self::checkedVersion(config('machine_provision.new_machine_version', self::DEFAULT_NEW_MACHINE_VERSION));
+    }
+
+    private static function checkedVersion(mixed $version): string
+    {
+        if (!is_string($version) || !preg_match('/^v[0-9]/', $version)
+            || app(MachineReleaseDistributionService::class)->normalizeVersion($version) !== $version)
+            throw new Cloud\CloudException('release_unavailable');
+        return $version;
+    }
+
+    public function render(string $baseURL, ServerMachine $machine, string $agent, ?string $firstInstallation = null, ?array $release = null): string
+    {
+        return $this->build($baseURL, $machine, $agent, $firstInstallation, false, $release);
     }
 
     public function renderPanelCopy(string $baseURL, ServerMachine $machine, string $agent): string
@@ -17,11 +32,18 @@ class MachineInstallScript
         return $this->build($nativeCopy ? $origin : $baseURL, $machine, $agent, null, (bool) $nativeCopy);
     }
 
-    private function build(string $baseURL, ServerMachine $machine, string $agent, ?string $firstInstallation, bool $panelCopy): string
+    private function build(string $baseURL, ServerMachine $machine, string $agent, ?string $firstInstallation, bool $panelCopy, ?array $release = null): string
     {
         if (!in_array($agent, ['kelinode', 'kelinode-rs'], true)) throw new \InvalidArgumentException('invalid_agent');
         if ($firstInstallation !== null && ($agent !== 'kelinode-rs' || !preg_match('/^[a-f0-9]{32}$/D', $firstInstallation)))
             throw new \InvalidArgumentException('invalid_first_installation');
+        $pin = '';
+        if ($release !== null) {
+            if ($firstInstallation === null || !preg_match('/^[a-f0-9]{64}$/D', $release['sha256'] ?? '')
+                || !preg_match('/^[a-f0-9]{64}$/D', $release['binary_sha256'] ?? ''))
+                throw new Cloud\CloudException('release_unavailable');
+            $pin = 'export KELI_TASK_ARCHIVE_SHA256=' . $release['sha256'] . ' KELI_TASK_BINARY_SHA256=' . $release['binary_sha256'] . "\n";
+        }
         $root = base_path('resources/server-machine');
         $distribution = app(MachineReleaseDistributionService::class);
         return strtr((string) file_get_contents($root . '/install-script.sh'), [
@@ -33,7 +55,8 @@ class MachineInstallScript
             '{{KELINODE_RS_INSTALL_SCRIPT_URL}}' => $this->bash($firstInstallation === null && !$panelCopy
                 ? $distribution->installScriptUrl($baseURL) : $distribution->panelInstallScriptUrl($baseURL)),
             '{{FIRST_INSTALL_ARGUMENT}}' => $firstInstallation !== null
-                ? 'args+=(--version v0.1.391 --panel-first-install ' . $this->bash($firstInstallation) . ')'
+                ? $pin . 'args+=(--version ' . ($release === null ? self::newMachineVersion() : self::checkedVersion($release['version'] ?? null))
+                    . ' --panel-first-install ' . $this->bash($firstInstallation) . ')'
                 : ($panelCopy ? 'args+=(--panel-copy-install)' : ''),
             '{{KELINODE_RS_RELEASE_BASE_URL}}' => $this->bash($distribution->releaseBaseUrl($baseURL)),
         ]);
