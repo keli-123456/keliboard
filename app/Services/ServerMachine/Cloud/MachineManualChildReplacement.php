@@ -98,7 +98,7 @@ final class MachineManualChildReplacement
         $snapshot = $this->registry->snapshot($pin['service'],$pin['service_revision']);
         $binding = isset($scope['managed_record']) ? $managed->find($pin['service']) : null;
         $review = $binding ? $managed->reviewSettingsChange($binding,$snapshot,$admin,$binding->payload['pin']['member_id']) : null;
-        $run = $this->registry->locked(fn () => DB::transaction(function () use ($scope,$pin,$admin,$key,$expiry,$binding,$review,$request) {
+        $run = $this->registry->lockedStart($expiry, fn () => DB::transaction(function () use ($scope,$pin,$admin,$key,$expiry,$binding,$review,$request) {
             if ($old = Run::query()->where('service_id',$pin['service'])->where('admin_id',$admin)->where('request_key',$key)->first()) return $old;
             $snapshot = $this->registry->snapshot($pin['service'],$pin['service_revision']);
             if ($expiry <= time() || $this->inspect($snapshot,$pin['member'],$admin) !== $scope) throw new CloudException('operator_scope_changed');

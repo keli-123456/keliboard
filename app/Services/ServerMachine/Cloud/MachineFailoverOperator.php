@@ -7,6 +7,7 @@ namespace App\Services\ServerMachine\Cloud;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverExecutionMember as Member;
 use App\Models\MachineFailoverHandoverGrant as Grant;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Schema;
@@ -49,25 +50,32 @@ final class MachineFailoverOperator
         if ($existing['execution_id'] !== null) return $existing;
         if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
 
+        $checking = true;
         try {
             $plannedMember = $token['scope']['planned']['member_id'] ?? null;
             [$view, $scope] = $this->inspect($service, $token['revision'], $admin, $plannedMember);
             if ($scope === null) throw new CloudException($view['blocker']);
             if ($scope !== $token['scope']) throw new CloudException('operator_scope_changed');
             if ($token['expires_at'] <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
+            $checking = false;
             if (isset($scope['child'])) {
                 $result = app(MachineManualChildReplacement::class)->start($scope, $admin, $request, $token['expires_at']);
             } else {
                 $result = isset($scope['managed_record'])
-                    ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'])
+                    ? $this->native->startManaged($scope['managed_record'], $service, $token['revision'], $scope['release_id'], $request, $admin, $scope['planned'], $scope['context'], $token['expires_at'])
                     : MachineFailoverOperatorPermit::start($scope['grant_id'], $service, $token['revision'], $scope['release_id'], $admin,
                         $scope['plan_ids'], fn () => $this->native->start($service, $token['revision'], $scope['plan_ids'], $scope['release_id'],
-                            $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null), $plannedMember);
+                            $request, $admin, handoverGrantId: $scope['grant_id'], planned: $scope['planned'] ?? null,
+                            confirmationExpiry: $token['expires_at']), $plannedMember);
             }
-        } catch (CloudException $error) {
+        } catch (CloudException|LockTimeoutException $error) {
             // A concurrent submission can bind this grant before the second check finishes.
             $existing = $this->receipt($service, $request, $admin);
             if ($existing['execution_id'] !== null) return $existing;
+            if (($checking && $error instanceof LockTimeoutException)
+                || ($error instanceof CloudException && $error->getMessage() === 'operator_start_busy')) {
+                return ['execution_id' => null, 'status' => 'not_dispatched', 'request_id' => $request];
+            }
             throw $error;
         }
         return ['execution_id' => $result['id'], 'status' => $result['status']];

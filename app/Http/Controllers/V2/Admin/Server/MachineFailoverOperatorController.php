@@ -57,7 +57,12 @@ final class MachineFailoverOperatorController extends Controller
         abort_unless($request->user()?->is_admin && !$request->user()->banned, 403);
         try {
             if (array_diff(array_keys($request->all()), array_keys($rules))) throw new CloudException('invalid_operator_request');
-            return $this->success($work($request->validate($rules), (int) $request->user()->id))->header('Cache-Control', 'no-store');
+            $result = $work($request->validate($rules), (int) $request->user()->id);
+            if (($result['status'] ?? null) === 'not_dispatched' && isset($result['request_id'])) {
+                return response()->json(['message' => 'operator_start_busy', 'dispatched' => false,
+                    'request_id' => $result['request_id']], 409)->header('Cache-Control', 'no-store');
+            }
+            return $this->success($result)->header('Cache-Control', 'no-store');
         } catch (LockTimeoutException) {
             return response()->json(['message' => 'busy'], 409);
         } catch (CloudException $error) {

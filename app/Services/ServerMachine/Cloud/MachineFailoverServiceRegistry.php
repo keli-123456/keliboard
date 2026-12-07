@@ -28,7 +28,35 @@ class MachineFailoverServiceRegistry
         $row = User::query()->find($admin, ['id', 'is_admin', 'banned']);
         if (!$row || !$row->is_admin || $row->banned) throw new CloudException('permission_revoked');
     }
-    public function locked(callable $work): mixed { return Cache::lock('machine-failover:write', 120)->block(2, $work); }
+    private function writeLock(): \Illuminate\Contracts\Cache\Lock
+    {
+        return class_exists(MachineFailoverDomainState::class)
+            ? MachineFailoverDomainState::lock('machine-failover:write', 120)
+            : Cache::lock('machine-failover:write', 120);
+    }
+
+    public function locked(callable $work): mixed { return $this->writeLock()->block(2, $work); }
+
+    public function lockedStart(?int $expiresAt, callable $work): mixed
+    {
+        if ($expiresAt === null) return $this->locked($work);
+        $remaining = $expiresAt - now()->getTimestamp();
+        if ($remaining <= 0) throw new CloudException('operator_confirmation_expired');
+        $lock = $this->writeLock();
+        // Only acquisition can be retried. A timeout from the callback is not a rejection.
+        try {
+            $lock->block(min(6, $remaining));
+        } catch (LockTimeoutException) {
+            throw new CloudException('operator_start_busy');
+        }
+        try {
+            if ($expiresAt <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
+            return $work();
+        } finally {
+            $lock->release();
+        }
+    }
+
     public function overview(?int $monitorService = null): array
     {
         $result = ['available' => $this->available(), 'simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,

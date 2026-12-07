@@ -41,6 +41,7 @@ use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -1237,6 +1238,100 @@ trait TestsHandoverDispatch
             self::assertSame(0, $this->candidateDeletes);
         } finally {
             \Illuminate\Support\Sleep::fake(false);
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_planned_operator_busy_before_entry_can_recheck_and_submit_once(): void
+    {
+        [$service, , $op, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $this->enrollManualRecord($service, $op, $member);
+        $id = $service['id']; $admin = $this->admin->id;
+        $preview = fn () => $op->preview($id, $service['revision'], $admin, $member);
+        $first = $preview();
+        $request = \Illuminate\Http\Request::create('/synthetic', 'POST', [
+            'service_id' => $id, 'confirmation' => $first['confirmation'], 'confirmed' => true,
+        ]);
+        $request->setUserResolver(fn () => $this->admin);
+        $lock = Cache::lock('machine-failover:write', 120);
+        self::assertTrue($lock->get());
+        Sleep::fake(true, true);
+        try {
+            $response = app(\App\Http\Controllers\V2\Admin\Server\MachineFailoverOperatorController::class)->start($request, $op);
+            self::assertSame(409, $response->getStatusCode());
+            self::assertSame(['message'=>'operator_start_busy','dispatched'=>false,'request_id'=>$first['request_id']], $response->getData(true));
+            self::assertSame(0, Execution::count());
+            self::assertSame(0, Grant::count());
+            self::assertNull($op->receipt($id, $first['request_id'], $admin)['execution_id']);
+            self::assertTrue($lock->isOwnedByCurrentProcess());
+            $next = $preview();
+            self::assertNotSame($first['request_id'], $next['request_id']);
+            $releaseAt = now()->addSeconds(3);
+            Sleep::whenFakingSleep(function () use ($releaseAt, $lock) {
+                if (now()->gte($releaseAt)) $lock->release();
+            });
+            $accepted = $op->start($id, $next['confirmation'], $admin);
+            self::assertNotEmpty($accepted['execution_id']);
+            self::assertSame($accepted, $op->start($id, $next['confirmation'], $admin));
+            self::assertSame(1, Execution::count());
+            self::assertSame(1, Grant::count());
+            self::assertCount(0, $this->posts);
+            self::assertSame(0, $this->dnsWrites);
+        } finally {
+            $lock->release();
+            Sleep::fake(false);
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_planned_operator_recovers_committed_receipt_after_enrollment_timeout(): void
+    {
+        [$service, , $op, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $this->enrollManualRecord($service, $op, $member);
+        $id = $service['id']; $admin = $this->admin->id;
+        $view = $op->preview($id, $service['revision'], $admin, $member);
+        $runner = \App\Services\ServerMachine\Cloud\MachineFailoverRunner::class;
+        $mock = $this->createPartialMock($runner, ['enroll']);
+        $mock->expects(self::once())->method('enroll')->willThrowException(new \Illuminate\Contracts\Cache\LockTimeoutException());
+        app()->instance($runner, $mock);
+        $accepted = $op->start($id, $view['confirmation'], $admin);
+        self::assertSame(Execution::sole()->id, $accepted['execution_id']);
+        self::assertSame($accepted, $op->receipt($id, $view['request_id'], $admin));
+        self::assertSame($accepted, $op->start($id, $view['confirmation'], $admin));
+        self::assertSame(1, Grant::count());
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_manual_start_rechecks_expiry_and_never_retries_the_critical_section(): void
+    {
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $lock = Cache::lock('machine-failover:write', 120);
+        self::assertTrue($lock->get());
+        Sleep::fake(true, true);
+        try {
+            $expires = now()->timestamp + 3;
+            Sleep::whenFakingSleep(function () use ($expires, $lock) {
+                Carbon::setTestNow(Carbon::createFromTimestampUTC($expires));
+                $lock->release();
+            });
+            $this->code('operator_confirmation_expired', fn () => $registry->lockedStart($expires, fn () => self::fail('expired start')));
+            $calls = 0;
+            try {
+                $registry->lockedStart($expires + 10, function () use (&$calls) {
+                    ++$calls;
+                    throw new \Illuminate\Contracts\Cache\LockTimeoutException();
+                });
+                self::fail('nested timeout was swallowed');
+            } catch (\Illuminate\Contracts\Cache\LockTimeoutException) {
+                self::assertSame(1, $calls);
+            }
+            self::assertTrue($registry->locked(fn () => true));
+        } finally {
+            $lock->release();
+            Sleep::fake(false);
             Carbon::setTestNow();
         }
     }

@@ -34,16 +34,16 @@ class MachineFailoverNativeBridge
     }
 
     public function start(int $service, int $revision, array $planIds, int $releaseId, string $request, int $admin, ?array $admission = null,
-        ?string $handoverGrantId = null, ?array $planned = null): array
+        ?string $handoverGrantId = null, ?array $planned = null, ?int $confirmationExpiry = null): array
     {
         $this->gate->assertAllowed('start');
         $operator = MachineFailoverOperatorPermit::current() !== null;
-        $result = $this->registry->locked(fn () => $this->persistStart(
+        $result = $this->registry->lockedStart($confirmationExpiry, fn () => $this->persistStart(
             $service, $revision, $planIds, $releaseId, $request, $admin, $admission, $handoverGrantId, $planned));
         return $this->enroll($result, $operator);
     }
 
-    public function startManaged(string $bindingId, int $service, int $revision, int $release, string $request, int $admin, array $planned, string $confirmedContext): array
+    public function startManaged(string $bindingId, int $service, int $revision, int $release, string $request, int $admin, array $planned, string $confirmedContext, int $confirmationExpiry): array
     {
         MachineFailoverOperatorPermit::requireEnabled();
         $this->registry->actor($admin);
@@ -51,7 +51,7 @@ class MachineFailoverNativeBridge
         $prior = $managed->find($service);
         if (!$prior || $prior->id !== $bindingId || !is_int($planned['member_id'] ?? null)) throw new CloudException('managed_dns_scope_changed');
         $review = $managed->reviewSettingsChange($prior, $this->registry->snapshot($service, $revision), $admin, $planned['member_id']);
-        $result = $this->registry->locked(fn () => DB::transaction(function () use ($bindingId, $service, $revision, $release, $request, $admin, $planned, $review, $confirmedContext) {
+        $result = $this->registry->lockedStart($confirmationExpiry, fn () => DB::transaction(function () use ($bindingId, $service, $revision, $release, $request, $admin, $planned, $review, $confirmedContext) {
             $key = $this->hash([$admin, $request]);
             if ($existing = Execution::query()->useWritePdo()->where('request_key', $key)->where('service_id', $service)->first())
                 return $this->report($existing->id, $admin);
