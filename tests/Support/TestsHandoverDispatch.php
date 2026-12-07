@@ -1915,6 +1915,7 @@ trait TestsHandoverDispatch
         $preview = fn () => $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
         $blocked = $preview();
         self::assertSame(['handover_not_authorized', 'dns_foreign_record'], $blocked['blockers']);
+        self::assertArrayNotHasKey('scope_hash', $blocked);
         self::assertNull($blocked['confirmation']);
         $this->issueHandover($service['id'], $service['revision'], createSchema: false, operator: true);
         $blocked = $preview();
@@ -1934,11 +1935,20 @@ trait TestsHandoverDispatch
         $preview = fn () => $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
         $reviewed = $preview();
         self::assertNull($reviewed['blocker'], json_encode($reviewed));
+        $fresh = $preview();
+        self::assertMatchesRegularExpression('/^[a-f0-9]{64}$/D', $reviewed['scope_hash']);
+        self::assertSame($reviewed['scope_hash'], $fresh['scope_hash']);
+        self::assertNotSame($reviewed['request_id'], $fresh['request_id']);
+        self::assertNotSame($reviewed['confirmation'], $fresh['confirmation']);
+        $this->code('operator_confirmation_invalid', fn () =>
+            $operator->start($service['id'], $fresh['scope_hash'], $this->admin->id));
         $this->replacePlannedDnsRecord('6321');
         $start = fn (array $scope) => $operator->start($service['id'], $scope['confirmation'], $this->admin->id);
         $this->code('operator_scope_changed', fn () => $start($reviewed));
         self::assertSame(0, Execution::query()->count());
-        $start($preview());
+        $changed = $preview();
+        self::assertNotSame($reviewed['scope_hash'], $changed['scope_hash']);
+        $start($changed);
         $this->replacePlannedDnsRecord('6322');
         Bus::dispatched(MachineFailoverOperatorRunJob::class)->last()->handle($this->runner());
         self::assertSame('planned_dns_baseline_changed', $this->task()->reason);

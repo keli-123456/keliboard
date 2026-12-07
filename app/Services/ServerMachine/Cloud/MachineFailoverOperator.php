@@ -26,6 +26,12 @@ final class MachineFailoverOperator
         [$view, $scope] = $this->inspect($service, $revision, $admin, $plannedMember);
         if ($scope === null) return $view + ['request_id' => null, 'confirmation' => null];
 
+        if ($plannedMember !== null) {
+            // Compare complete previews without exposing the pins. Only the encrypted token authorizes a start.
+            $view['scope_hash'] = MachineFailoverHandoverEvidence::hash([
+                self::PURPOSE, $admin, $service, $revision, $plannedMember, $view['members'], $scope,
+            ]);
+        }
         $request = bin2hex(random_bytes(16));
         $token = ['purpose' => self::PURPOSE, 'admin' => $admin, 'service' => $service, 'revision' => $revision,
             'request' => $request, 'expires_at' => $view['valid_until'], 'scope' => $scope];
