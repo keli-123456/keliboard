@@ -170,10 +170,11 @@ class MachineFailoverObserver
             + ['policy_id' => $id, 'policy_revision' => $policy->revision, 'sample_key' => $key, 'observed_at' => $now,
                 'baseline_at' => $baseline, 'first_failure_at' => $firstFailure, 'consecutive_failures' => $count, 'threshold_reached' => $reached]);
         // A plan is an immutable decision snapshot, never a provisioning request or budget reservation.
-        $obsolete = Plan::query()->where('policy_id', $id)->where('status', 'blocked');
-        if (!$reached || !$same) $obsolete->update(['status' => 'superseded', 'closed_at' => $now,
-            'closed_reason' => $sample['state'] === 'healthy' ? 'recovered' : 'evidence_changed']);
-        else $obsolete->where('policy_revision', '!=', $policy->revision)->update(['status' => 'superseded', 'closed_at' => $now, 'closed_reason' => 'policy_changed']);
+        if (!$reached || !$same) {
+            $this->supersedeBlocked($id, $now, $sample['state'] === 'healthy' ? 'recovered' : 'evidence_changed');
+        } else {
+            $this->supersedeBlocked($id, $now, 'policy_changed', $policy->revision);
+        }
         if ($reached) $this->plan($policy, $row, $now);
         $this->prune($id, $now);
         return $this->present($row);
@@ -320,6 +321,17 @@ class MachineFailoverObserver
         return array_replace($result, ['state' => 'failed', 'reason' => 'ipv4_all_failed']);
     }
 
+    private function supersedeBlocked(int $policyId, int $now, string $reason, ?int $keepRevision = null): void
+    {
+        // The policy row serializes observers. A range UPDATE can also wait on an uncommitted
+        // operator_planned insert in MySQL, so discover IDs without locks and recheck each by PK.
+        $blocked = Plan::query()->where('policy_id', $policyId)->where('status', 'blocked');
+        if ($keepRevision !== null) $blocked->where('policy_revision', '!=', $keepRevision);
+        foreach ((clone $blocked)->orderBy('id')->pluck('id') as $id) {
+            (clone $blocked)->whereKey($id)->update(['status' => 'superseded', 'closed_at' => $now, 'closed_reason' => $reason]);
+        }
+    }
+
     private function plan(Policy $policy, Observation $row, int $now): void
     {
         $episode = $this->hash([$policy->id, $policy->revision, $row->context_key, $row->baseline_at, $row->first_failure_at]);
@@ -356,8 +368,7 @@ class MachineFailoverObserver
         $previous = Plan::query()->where('policy_id', $policy->id)->where('status', '!=', MachineFailoverPlannedReplacement::MODE)->latest('id')->first();
         if ($previous && $previous->status === 'blocked' && ($previous->evidence['episode_key'] ?? null) === $episode
             && ($previous->evidence['guard_key'] ?? null) === $guard) return;
-        Plan::query()->where('policy_id', $policy->id)->where('status', 'blocked')
-            ->update(['status' => 'superseded', 'closed_at' => $now, 'closed_reason' => 'guards_changed']);
+        $this->supersedeBlocked($policy->id, $now, 'guards_changed');
         $key = $this->hash([$episode, $guard, $previous?->id]);
         Plan::query()->create(['policy_id' => $policy->id, 'policy_revision' => $policy->revision, 'observation_id' => $row->id,
             'decision_key' => $key, 'status' => 'blocked', 'created_at' => $now, 'blockers' => $blockers,

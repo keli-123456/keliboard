@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Services\ServerMachine\Cloud\CloudException;
 use App\Services\ServerMachine\Cloud\MachineFailoverAttention;
 use App\Services\ServerMachine\Cloud\MachineFailoverObserver;
+use App\Services\ServerMachine\Cloud\MachineFailoverPlannedReplacement;
 use App\Services\ServerMachine\Cloud\MachineFailoverPolicyService;
 use App\Services\ServerMachine\MachineAddressInventory;
 use App\Services\ServerMachine\MachineEntryProbe;
@@ -270,6 +271,39 @@ class MachineFailoverObserverTest extends TestCase
         $this->assertSame('superseded', $plan->fresh()->status); $this->assertSame('recovered', $plan->fresh()->closed_reason);
         $this->assertSame(0, DB::table('v2_machine_provision_task')->count());
         $this->assertSame(0, DB::table('v2_machine_cloud_task')->count()); $this->assertSame(0, DB::table('v2_machine_dns_log')->count());
+        Http::assertNothingSent(); Bus::assertNothingDispatched();
+    }
+
+    public function test_collection_never_range_updates_the_plan_table_during_a_manual_replacement(): void
+    {
+        $manual = Plan::query()->create(['policy_id' => $this->policy->id, 'policy_revision' => $this->policy->revision,
+            'observation_id' => 0, 'decision_key' => hash('sha256', 'manual'), 'created_at' => $this->clock,
+            'status' => MachineFailoverPlannedReplacement::MODE, 'blockers' => [], 'evidence' => []]);
+        $before = $manual->fresh()->getRawOriginal();
+        DB::enableQueryLog();
+        try {
+            $this->trigger();
+            $first = Plan::where('status', 'blocked')->sole();
+            $this->attempt('needs_review');
+            $this->tick(); $this->report(); $this->observe();
+            $second = Plan::where('status', 'blocked')->sole();
+            $this->tick(); $this->report(true); $this->observe();
+            $updates = array_values(array_filter(DB::getQueryLog(), static fn ($entry) =>
+                str_starts_with($entry['query'], 'update "v2_machine_failover_plan"')));
+        } finally {
+            DB::disableQueryLog();
+        }
+        // SQLite cannot reproduce InnoDB next-key locking. Guard the SQL that caused the lock wait.
+        self::assertCount(2, $updates);
+        foreach ([$first, $second] as $index => $plan) {
+            self::assertStringContainsString('"id" = ?', $updates[$index]['query']);
+            self::assertContains($plan->id, $updates[$index]['bindings']);
+            self::assertContains('blocked', $updates[$index]['bindings']);
+        }
+        self::assertSame('guards_changed', $first->fresh()->closed_reason);
+        self::assertSame('recovered', $second->fresh()->closed_reason);
+        self::assertSame($before, $manual->fresh()->getRawOriginal());
+        self::assertSame(5, Observation::count());
         Http::assertNothingSent(); Bus::assertNothingDispatched();
     }
 
