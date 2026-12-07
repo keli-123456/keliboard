@@ -71,7 +71,8 @@ final class MachineFailoverSourceCollector
     private function sample(Member $member, object $service, ?Execution $run, int $interval): int
     {
         return DB::transaction(function () use ($member, $service, $run, $interval) {
-            $lock = in_array(DB::getDriverName(), ['mysql', 'mariadb', 'pgsql'], true) ? 'for update nowait' : true;
+            // MySQL 5.7 lacks NOWAIT. The collector CLI bounds its own session's row waits.
+            $lock = DB::getDriverName() === 'pgsql' ? 'for update nowait' : true;
             $policy = Policy::query()->whereKey($member->policy_id)->lock($lock)->firstOrFail();
             $current = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $member->service_id)
                 ->where('generation', $service->generation)->where('enabled', $service->enabled)->first();
@@ -89,8 +90,10 @@ final class MachineFailoverSourceCollector
             $now = now()->timestamp;
             if ($last !== null && $last + $interval > $now) return $last + $interval;
             $read = fn () => $this->observer->collectLocked($policy);
-            if ($member->auto_joined_at !== null) MachineFailoverAcceptedReports::forObservation($policy->id, $read);
-            else $read();
+            $observe = fn () => $member->auto_joined_at !== null
+                ? MachineFailoverAcceptedReports::forObservation($policy->id, $read) : $read();
+            if (class_exists(MachineFailoverDomainState::class)) MachineFailoverDomainState::withEvidence($observe);
+            else $observe();
             return $now + $interval;
         });
     }

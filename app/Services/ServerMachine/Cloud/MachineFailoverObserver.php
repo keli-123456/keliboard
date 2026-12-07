@@ -70,7 +70,7 @@ class MachineFailoverObserver
         MachineFailoverOperatorPermit::requireLegacyClosed();
         if (!$this->available()) throw new CloudException('migration_required');
         $result = ['policies_checked' => 0, 'errors' => 0, 'executed' => false];
-        $ids = $this->legacyPolicies()
+        $ids = Policy::query()
             ->whereIn('id', Member::query()->where('enabled', true)
                 ->when(Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at'), fn ($q) => $q->whereNull('auto_joined_at'))
                 ->select('policy_id'))
@@ -79,7 +79,11 @@ class MachineFailoverObserver
         foreach ($ids as $id) {
             try {
                 if (!$this->operatorSource(Policy::query()->findOrFail($id))) continue;
-                $this->recordObservation($id, operator: true); $result['policies_checked']++;
+                // Legacy scoped timers still verify admission, but must not advance the sampling clock.
+                if ($this->legacyPolicies()->whereKey($id)->exists()) {
+                    $this->recordObservation($id, operator: true);
+                }
+                $result['policies_checked']++;
             }
             catch (\Throwable) { $result['errors']++; }
         }

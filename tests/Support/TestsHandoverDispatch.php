@@ -1866,7 +1866,9 @@ trait TestsHandoverDispatch
             self::assertTrue($lock->get());
         }
         try {
-            self::assertSame(0, app(MachineFailoverObserver::class)->collectOperator()['policies_checked']);
+            self::assertSame(['policies_checked' => 1, 'errors' => 0, 'executed' => false],
+                app(MachineFailoverObserver::class)->collectOperator());
+            self::assertSame(0, $samples()->count());
             // No heartbeat, no queue consumption, execution locks held throughout all three stages.
             foreach (['creating', 'waiting_reports', 'checking_ipv4', 'confirming_candidate_cleanup'] as $i => $phase) {
                 Member::where('execution_id', $run->id)->update(['phase' => $phase]);
