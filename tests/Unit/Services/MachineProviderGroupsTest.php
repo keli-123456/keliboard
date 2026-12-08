@@ -46,6 +46,7 @@ class MachineProviderGroupsTest extends TestCase
     private ?string $fault = null;
     private bool $childCredentialRetry = false;
     private bool $unreachableChild = false;
+    private bool $stopDuringCleanup = false;
 
     protected function setUp(): void
     {
@@ -365,6 +366,7 @@ class MachineProviderGroupsTest extends TestCase
 
     public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set'],
         'pool_planned_inherited_cleanup'=>['member_a_set',false,false,true,true,'aliyun',false,true],
+        'admin stops child during cleanup'=>['member_a_set',false,false,true,true,'aliyun',false,true,true],
         'automatic child cleanup before yielding to sibling'=>['member_a_set',true,false,false,false,'aliyun',false,true],
         'planned child from healthy source with service automation disabled'=>['member_a_set',false,false,false,true],
         'planned child retries a proven absent droplet'=>['member_a_set',false,false,false,true,'aliyun',true],
@@ -376,9 +378,10 @@ class MachineProviderGroupsTest extends TestCase
         'first publication with only the enrolled anchor'=>['member_a_set',false,true,true]]; }
 
     #[DataProvider('firstScans')]
-    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun',bool $retryCredential=false,bool $cleanup=false): void
+    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun',bool $retryCredential=false,bool $cleanup=false,bool $stopDuringCleanup=false): void
     {
         $this->unreachableChild = $cleanup;
+        $this->stopDuringCleanup = $stopDuringCleanup;
         if (!$manual && ($cleanup || $retryCredential)) {
             (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
             (require base_path('database/migrations/2026_12_07_000002_create_machine_failover_pool.php'))->up();
@@ -1258,18 +1261,31 @@ class MachineProviderGroupsTest extends TestCase
             if ($manual) {
                 $step();
                 self::assertCount(1,$journal()['absent_at']);
+                if ($this->stopDuringCleanup) {
+                    $runner = app(\App\Services\ServerMachine\Cloud\MachineFailoverRunner::class);
+                    $runner->stop($runId,$runner->view($run->fresh())['revision'],bin2hex(random_bytes(16)),$this->admin->id);
+                    $step = fn () => $runner->advanceOperator();
+                }
                 foreach ([0,1,2] as $n) {
                     self::assertSame($task->id,$member->fresh()->auto_task_id);
+                    self::assertNotNull($grant->fresh()->writer_slot);
                     $clock->at+=10;
                     $step();
                     self::assertCount($n,$journal()['absent_at']);
                 }
-                self::assertSame('cancelled',$run->fresh()->status);
+                self::assertSame($this->stopDuringCleanup ? 'stopped' : 'cancelled',$run->fresh()->status);
                 self::assertNull($member->fresh()->auto_task_id);
                 self::assertNull($grant->fresh()->writer_slot);
                 self::assertSame('candidate_cleaned',$grant->fresh()->closure_receipt['result']);
                 self::assertSame('active',$source->fresh()->status);
                 self::assertSame([],$writes);
+                if ($this->stopDuringCleanup) {
+                    $clock->at+=61;
+                    $op->continuePlanned($auto->first(),[['id'=>$member->id]]);
+                    self::assertSame(1,\App\Models\MachineFailoverExecution::count());
+                    self::assertSame(1,$creates);
+                    return;
+                }
                 $clock->at+=59;
                 $op->continuePlanned($auto->first(),[['id'=>$member->id]]);
                 self::assertSame(1,\App\Models\MachineFailoverExecution::count());

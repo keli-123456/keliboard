@@ -182,6 +182,131 @@ class MachineCandidateRetry
     }
 
     // Child candidates carry their journal on the task, not a coordinated native attempt.
+    // A stopped run never re-enters cleanup(): its sole cloud operation is the original instance GET.
+    public function finishStoppedDelete(string $id): void
+    {
+        $scope = $this->stoppedDelete($id);
+        if (!$scope) return;
+        [$task, $attempt, , $journal, $child] = $scope;
+        if (($journal['next_check_at'] ?? 0) > $this->clock()
+            || ($journal['absent_at'] && $journal['absent_at'][0] + self::READBACK_GAP > $this->clock())) return;
+        MachineFailoverOperatorPermit::requireEnabled();
+        MachineFailoverOperatorPermit::requireConsumer();
+        $key = 'machine-cloud:account:' . $task->account_id;
+        $lock = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::lock($key, 120) : Cache::lock($key, 120);
+        if (!$lock->get()) return;
+        try {
+            $fresh = $this->stoppedDelete($id);
+            if (!$fresh || $fresh[0]->id !== $task->id || !MachineIntentJson::same($fresh[3], $journal)) return;
+            $next = $this->readAbsence($task, $journal);
+            DB::transaction(function () use ($id, $task, $attempt, $journal, $next, $child) {
+                $current = $this->stoppedDelete($id, true);
+                if (!$current || $current[0]->id !== $task->id || $current[1]->id !== $attempt->id
+                    || !MachineIntentJson::same($current[3], $journal) || $current[4] !== $child) return;
+                [$task, $attempt, $member] = $current;
+                $owner = $child ? $task : $attempt;
+                $done = count($next['absent_at']) === 2;
+                if ($done) $next = $this->sealAbsence($next, 'planned_policy', $member->policy_id);
+                $owner->fill(['payload' => array_replace($owner->payload, [$child ? 'auto_candidate_cleanup' : self::KEY => $next])])->save();
+                if (!$done) return;
+                if ($child && ServiceMember::query()->whereKey($member->member_id)->where('auto_task_id', $task->id)
+                    ->update(['auto_task_id' => null]) !== 1) throw new CloudException('candidate_cleanup_scope_changed');
+                $this->markAbsent($task);
+                $attempt->fill(['status' => 'cleaned'])->save();
+                // Preserve the admin stop on both the run and the member. Never arm a successor.
+                $member->fill(['phase' => 'cancelled', 'reason' => 'cancelled_by_admin'])->save();
+                if (!app(MachineFailoverHandover::class)->settleManaged($id))
+                    throw new CloudException('candidate_cleanup_unconfirmed');
+            });
+        } finally { $lock->release(); }
+    }
+
+    private function stoppedDelete(string $id, bool $lock = false): ?array
+    {
+        $query = fn (string $model) => $model::query()->useWritePdo()->when($lock, fn ($q) => $q->lockForUpdate());
+        $runtime = $query(\App\Models\MachineFailoverRuntime::class)->find($id);
+        if (!$runtime || $runtime->state !== 'stopped' || !$runtime->stop_requested_at || $runtime->lease_until !== null
+            || $runtime->ticket_hash !== null || $runtime->reason !== 'cancelled_by_admin') return null;
+        $grant = $query(\App\Models\MachineFailoverHandoverGrant::class)->where('execution_id', $id)->whereNotNull('writer_slot')->first();
+        $run = $query(Execution::class)->find($id);
+        if (!$run || $run->status !== 'stopped' || !MachineFailoverOperatorPermit::matches($run)
+            || !MachineFailoverOperatorPermit::issuedForOperator($grant) || $grant->released_at || $grant->revoked_at
+            || !MachineFailoverPool::valid($grant) || !app(MachineFailoverManagedDns::class)->forGrant($grant)) return null;
+        $members = $query(Member::class)->where('execution_id', $id)->limit(2)->get();
+        $member = $members->first();
+        if ($members->count() !== 1 || $member->phase !== 'needs_review'
+            || self::closeoutKey($run, $member) !== 'planned_policy') return null;
+        $attempt = $query(Attempt::class)->where('execution_member_id', $member->id)->find($member->attempt_id);
+        $task = $attempt?->task_id ? $query(Task::class)->find($attempt->task_id) : null;
+        if (!$task || !$task->external_id || !$task->dispatched_at || $task->admin_id !== $run->admin_id
+            || $task->bootstrap_state !== 'succeeded' || $task->dispatched_at > $run->deadline_at
+            || isset($attempt->payload['instance_id']) || isset($attempt->payload['transition_id']) || !empty($attempt->payload['dns_set_runs'])) return null;
+        $child = isset($run->payload['manual_child']);
+        if ($child) {
+            $pin = $run->payload['manual_child'];
+            if (!MachineManualChildReplacement::is($pin) || $task->status !== 'waiting_ipv4_probe'
+                || !MachineIntentJson::same($task->payload['pending_source'] ?? [], $pin)
+                || $pin['execution'] !== $id || $pin['member'] !== $member->member_id || $pin['policy'] !== $member->policy_id
+                || !$query(ServiceMember::class)->where('service_id',$run->service_id)->where('machine_id',$task->machine_id)
+                    ->where('auto_task_id',$task->id)->find($member->member_id)) return null;
+            $journal = $task->payload['auto_candidate_cleanup'] ?? [];
+        } else {
+            if ($attempt->status !== 'needs_review' || $task->status !== 'needs_review' || $task->reason !== 'native_stop_requested'
+                || !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task)) return null;
+            $journal = $attempt->payload[self::KEY] ?? [];
+        }
+        if (!$this->confirming($task, $journal)) return null;
+        app(MachineFailoverHandover::class)->assertOriginal($grant, $run);
+        return [$task, $attempt, $member, $journal, $child];
+    }
+
+    public function confirming(Task $task, array $journal): bool
+    {
+        $at = $journal['delete_dispatched_at'] ?? null;
+        $reads = $journal['absent_at'] ?? null;
+        return ($journal['state'] ?? null) === 'confirming' && is_int($at) && $at >= $task->dispatched_at && $at <= $this->clock()
+            && is_array($reads) && array_is_list($reads) && count($reads) <= 1
+            && (!$reads || (is_int($reads[0]) && $reads[0] >= $at && $reads[0] <= $this->clock()))
+            && is_int($journal['retry_after_seconds'] ?? null) && is_int($journal['threshold'] ?? null)
+            && ($journal['failures'] ?? null) === $journal['threshold'] && $journal['threshold'] >= 1
+            && in_array($journal['source_ip'] ?? null, $task->public_ips ?? [], true)
+            && MachineIntentJson::same($journal['identity'] ?? null, $this->identity($task));
+    }
+
+    private function readAbsence(Task $task, array $journal): array
+    {
+        try {
+            $snapshot = app(MachineCandidateCleanupClient::class)->inspect($task);
+        } catch (CloudException $error) {
+            $journal['first_error'] ??= $this->reason($error);
+            $journal['absent_at'] = [];
+            $journal['next_check_at'] = $this->clock() + max(self::READBACK_GAP,
+                $error instanceof CloudRequestFailure ? (int) ($error->decision['cooldown_seconds'] ?? 0) : 0);
+            return $journal;
+        }
+        if ($snapshot !== null) $journal['absent_at'] = [];
+        else $journal['absent_at'][] = $this->clock();
+        $journal['next_check_at'] = $this->clock() + self::READBACK_GAP;
+        return $journal;
+    }
+
+    private function sealAbsence(array $journal, ?string $scope, int $policy): array
+    {
+        $journal['state'] = 'confirmed';
+        $journal['confirmed_at'] = $this->clock();
+        $journal['retry_at'] = $journal['confirmed_at'] + $journal['retry_after_seconds'];
+        if ($scope !== null) $journal[$scope] = $policy;
+        $journal['seal'] = $this->seal($journal);
+        return $journal;
+    }
+
+    private function markAbsent(Task $task): void
+    {
+        $task->fill(['status' => 'failed', 'reason' => 'candidate_ipv4_unreachable', 'finished_at' => $this->clock()])->save();
+        DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $task->id, 'state' => 'candidate_cleanup_confirmed',
+            'reason' => 'candidate_ipv4_unreachable', 'created_at' => $this->clock()]);
+    }
+
     private function cleanup(?Attempt $attempt, Task $task, Policy $policy, ?Member $member, ?Execution $run): ?string
     {
         $key = 'machine-cloud:account:' . $task->account_id;
@@ -271,26 +396,14 @@ class MachineCandidateRetry
             }
             if (($journal['next_check_at'] ?? 0) > $this->clock()) return 'confirming_candidate_cleanup';
             if (!MachineIntentJson::same($journal['identity'] ?? null, $this->identity($task))) throw new CloudException('candidate_cleanup_identity_changed');
-            try { $snapshot = app(MachineCandidateCleanupClient::class)->inspect($task); }
-            catch (CloudException $error) {
-                $journal['first_error'] ??= $this->reason($error);
-                $journal['absent_at'] = []; $journal['next_check_at'] = $this->clock() + max(self::READBACK_GAP,
-                    $error instanceof CloudRequestFailure ? (int) ($error->decision['cooldown_seconds'] ?? 0) : 0);
-                $this->save($attempt, $task, $journal); return 'confirming_candidate_cleanup';
-            }
+            $journal = $this->readAbsence($task, $journal);
             $this->guard($attempt?->fresh(), $task->fresh(), $member, $run, $policy);
-            if ($snapshot !== null) $journal['absent_at'] = [];
-            else $journal['absent_at'][] = $this->clock();
-            $journal['next_check_at'] = $this->clock() + self::READBACK_GAP;
             if (count($journal['absent_at']) >= 2) {
-                $journal['state'] = 'confirmed'; $journal['confirmed_at'] = $this->clock();
-                $journal['retry_at'] = $this->clock() + $journal['retry_after_seconds'];
                 $scope = $member ? self::closeoutKey($run, $member) : 'auto_policy';
-                if ($scope !== null) $journal[$scope] = $policy->id;
-                $journal['seal'] = $this->seal($journal);
+                $journal = $this->sealAbsence($journal, $scope, $policy->id);
                 DB::transaction(function () use ($attempt, $task, $journal, $member, $run) {
                     $this->save($attempt, $task, $journal);
-                    $task->fill(['status' => 'failed', 'reason' => 'candidate_ipv4_unreachable', 'finished_at' => $this->clock()])->save();
+                    $this->markAbsent($task);
                     if ($attempt) {
                         $attempt->status = 'cleaned'; $attempt->save();
                     } else {
@@ -309,8 +422,6 @@ class MachineCandidateRetry
                             $run->fill(['status'=>'cancelled'])->save();
                         }
                     }
-                    DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $task->id, 'state' => 'candidate_cleanup_confirmed',
-                        'reason' => 'candidate_ipv4_unreachable', 'created_at' => $this->clock()]);
                 });
                 return 'candidate_retry_cooldown';
             }

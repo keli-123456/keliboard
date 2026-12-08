@@ -53,7 +53,7 @@ class MachineFailoverCredentials
             $ids = $health->sameAccountIds($full);
             $history = Task::query()->creationAttempts()->whereIn('account_id', $ids);
             $attempts = (clone $history)->where('created_at', '>=', time() - 86400)->count();
-            $last = (clone $history)->whereNotIn('id', array_keys(MachinePlannedRetry::cooled($policy)))->max('created_at');
+            $last = (clone $history)->whereNotIn('id', array_keys(MachinePlannedRetry::cooled($policy, $manualPreview)))->max('created_at');
             if ($last !== null && $last + $policy->cooldown_seconds > time()) continue;
             try { $limits->assertAvailable($full); } catch (CloudException $error) {
                 if (!in_array($error->getMessage(), ['daily_budget', 'task_active', 'credential_capacity_full'], true)) throw $error;
@@ -115,7 +115,7 @@ class MachineFailoverCredentials
         foreach ($pool['accounts'] as $row) {
             $account = Account::query()->findOrFail($row->id); $ids = $health->sameAccountIds($account);
             $history = Task::query()->whereIn('account_id', $ids);
-            $last = (clone $history)->whereNotIn('id', array_merge($absent, array_keys(MachinePlannedRetry::cooled($policy))))->max('created_at');
+            $last = (clone $history)->whereNotIn('id', array_merge($absent, array_keys(MachinePlannedRetry::cooled($policy, $manual))))->max('created_at');
             $available = true;
             try { $limits->assertAvailable($account); } catch (CloudException $error) {
                 if (!in_array($error->getMessage(), ['daily_budget', 'task_active', 'credential_capacity_full'], true)) throw $error;

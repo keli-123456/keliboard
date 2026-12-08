@@ -69,6 +69,9 @@ final class MachinePlannedRetry
         if (!$binding || $binding->id !== $row->binding_id) throw new CloudException('managed_dns_scope_changed');
         if ($intent['parent'] === null) {
             $intent['binding_digest'] = MachineFailoverManagedDns::bindingDigest($binding);
+            // A new request owns its own retry chain, not the stopped request's ticket.
+            $history = self::stoppedHistory(Policy::query()->findOrFail($step->policy_id));
+            if ($history) $intent['cleaned'] = $history;
         } else {
             if (!hash_equals($intent['binding_digest'], MachineFailoverManagedDns::bindingDigest($binding)))
                 throw new CloudException('managed_dns_scope_changed');
@@ -138,9 +141,41 @@ final class MachinePlannedRetry
         finally { $app->forgetInstance(self::ACTIVE); }
     }
 
-    public static function cooled(Policy $policy): array
+    // A fresh manual request can disregard only this policy's already settled stop.
+    // This is not a continuation: next() must never schedule work for a stopped run.
+    private static function stoppedHistory(Policy $policy): array
     {
-        if (!app()->bound(self::ACTIVE)) return [];
+        if (!MachineFailoverOperatorPermit::enabled() || !Schema::hasTable('v2_machine_failover_execution_member')) return [];
+        $step = Step::query()->useWritePdo()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)
+            ->where('phase', 'cancelled')->where('reason', 'cancelled_by_admin')->latest('id')->first();
+        if (!$step?->attempt_id || !\App\Models\MachineOwnedInstance::query()->useWritePdo()
+            ->where('active_policy_id', $policy->id)->where('status', 'active')
+            ->whereKey($step->payload['source_instance_id'] ?? null)->exists()) return [];
+        $run = Execution::query()->useWritePdo()->find($step->execution_id);
+        if (!$run || $run->status !== 'stopped' || !MachineFailoverOperatorPermit::matches($run)
+            || MachineCandidateRetry::closeoutKey($run, $step) !== 'planned_policy') return [];
+        $grant = Grant::query()->useWritePdo()->where('execution_id', $run->id)->find($run->payload['handover_grant_id'] ?? null);
+        if (!$grant || $grant->writer_slot !== null || !$grant->released_at || $grant->revoked_at
+            || ($grant->closure_receipt['result'] ?? null) !== 'candidate_cleaned') return [];
+        $attempt = Attempt::query()->useWritePdo()->where('execution_member_id', $step->id)->find($step->attempt_id);
+        $task = $attempt?->task_id ? Task::query()->useWritePdo()->find($attempt->task_id) : null;
+        if (!$task || $task->machine_id !== $policy->machine_id || $task->slot !== $policy->slot) return [];
+        try { $proof = app(MachineCandidateRetry::class)->confirmed($attempt, $task); }
+        catch (CloudException) { return []; }
+        $since = time() - max(300, $policy->cooldown_seconds);
+        if (($proof['planned_policy'] ?? null) !== $policy->id || $proof['confirmed_at'] < $since) return [];
+        $history = array_filter($step->payload['planned_retry']['cleaned'] ?? [], fn ($row) => $row['at'] >= $since);
+        $history[$task->id] = ['at' => $proof['confirmed_at'], 'installation' => $task->installation_id];
+        return $history;
+    }
+
+    public static function cooled(Policy $policy, bool $manual = false): array
+    {
+        if (!app()->bound(self::ACTIVE)) {
+            $permit = MachineFailoverOperatorPermit::current();
+            return $manual || ($permit?->automaticGeneration === null && $permit?->allowsPolicy($policy->id))
+                ? self::stoppedHistory($policy) : [];
+        }
         $intent = app(self::ACTIVE);
         $pin = $intent['scope']['planned'];
         return $pin['policy_id'] === $policy->id && $pin['policy_revision'] === $policy->revision
@@ -149,7 +184,7 @@ final class MachinePlannedRetry
 
     public static function staleReport(Policy $policy, string $installation, int $at): bool
     {
-        foreach (self::cooled($policy) as $item) {
+        foreach (self::cooled($policy, true) as $item) {
             if ($item['installation'] === $installation && $at > 0 && $at < $item['at']) return true;
         }
         return false;

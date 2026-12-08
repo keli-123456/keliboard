@@ -2718,7 +2718,11 @@ trait TestsHandoverDispatch
     #[\PHPUnit\Framework\Attributes\TestWith([true], 'disable and re-enable cancels further rounds')]
     #[\PHPUnit\Framework\Attributes\TestWith([false, true], 'shared source with both previous and current candidate reporters')]
     #[\PHPUnit\Framework\Attributes\TestWith([false, false, true], 'two unreachable pooled rounds get exactly one successor each')]
-    public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel, bool $shared = false, bool $twice = false): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false, true, false, 'shared'], 'admin stops between two absence reads on a shared machine')]
+    #[\PHPUnit\Framework\Attributes\TestWith([false, false, false, 'restart'], 'admin stops then explicitly replaces again')]
+    #[\PHPUnit\Framework\Attributes\TestWith([false, false, false, 'uncertain'], 'admin stops with uncertain readback')]
+    #[\PHPUnit\Framework\Attributes\TestWith([false, false, false, 'early'], 'admin stops before first absence read')]
+    public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel, bool $shared = false, bool $twice = false, string $stop = ''): void
     {
         [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
         $modern = $shared || $twice;
@@ -2774,11 +2778,107 @@ trait TestsHandoverDispatch
         self::assertSame(3, $list['reports']);
         self::assertArrayNotHasKey('attempt', $list);
         self::assertStringNotContainsString($task->installation_id, json_encode($list));
-        $report(-2); $tick(); $tick();
-        self::assertSame(1, $progress()['absences']);
+        $report(-2); $tick();
+        if ($stop !== 'early') $tick();
+        self::assertSame($stop === 'early' ? 0 : 1, $progress()['absences']);
         self::assertNull($progress()['retry_at']);
         self::assertNull($next($row));
         self::assertNotNull(Grant::query()->sole()->writer_slot);
+        if ($stop !== '') {
+            $source = $this->fixtures[0];
+            $machine = $source['machine']->fresh();
+            $peer = $shared ? $this->addOverlapPeer($source, $run) : null;
+            $this->runner()->stop($run->id, $this->runner()->view($run->fresh())['revision'], str_repeat('6', 32), $admin);
+            self::assertSame('stopped', $run->fresh()->status);
+            self::assertSame('needs_review', $task->fresh()->status);
+            if ($peer) {
+                $ids = [$source['source']->installation_id, $peer->installation_id, $task->installation_id];
+                $redis = $this->overlapRedis();
+                MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
+                self::assertSame($ids, MachineFailoverReportConflict::pair($redis, $machine->id));
+                self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, [...$ids, str_repeat('8', 32)]));
+                self::assertSame([], MachineFailoverAcceptedReports::verified($machine, $ids, $task->installation_id,
+                    fn () => throw new \LogicException('stopped reporter must not publish')));
+            }
+            $advance = fn () => $this->runner()->advanceOperator();
+            if ($stop === 'early') {
+                $this->runner()->advanceOperator(true);
+                self::assertSame(0, $progress()['absences']);
+                $advance();
+                self::assertSame(1, $progress()['absences']);
+            }
+            $this->retryClock->at += 9;
+            $advance();
+            self::assertSame(1, $progress()['absences']);
+            self::assertNotNull(Grant::query()->sole()->writer_slot);
+            ++$this->retryClock->at;
+            if ($stop === 'uncertain') {
+                $original = $task->external_id;
+                $reads = 0;
+                $client = $this->createMock(\App\Services\ServerMachine\Cloud\MachineCandidateCleanupClient::class);
+                $client->expects(self::never())->method('delete');
+                $client->expects(self::exactly(3))->method('inspect')->willReturnCallback(
+                    function ($checked) use ($original, &$reads, $advance) {
+                        self::assertSame($original, $checked->external_id);
+                        if (++$reads === 1) throw new \App\Services\ServerMachine\Cloud\CloudException('provider_unavailable');
+                        if ($reads === 2) $advance(); // competing worker, same pending read
+                        return null;
+                    });
+                app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateCleanupClient::class, $client);
+                $task->refresh()->fill(['external_id' => '999999999'])->save();
+                $advance();
+                self::assertSame(0, $reads);
+                $task->refresh()->fill(['external_id' => $original])->save();
+                $advance();
+                $advance();
+                self::assertSame(1, $reads);
+                self::assertSame(0, $progress()['absences']);
+                $this->retryClock->at += 10;
+                $advance();
+                self::assertSame(2, $reads);
+                self::assertSame(1, $progress()['absences']);
+                self::assertNotNull(Grant::query()->sole()->writer_slot);
+                $this->retryClock->at += 10;
+            }
+            $advance();
+            self::assertSame(2, $progress()['absences']);
+            self::assertSame('cleaned', Attempt::where('task_id', $task->id)->sole()->status);
+            self::assertSame('candidate_cleaned', Grant::query()->sole()->closure_receipt['result']);
+            self::assertNull(Grant::query()->sole()->writer_slot);
+            self::assertSame('stopped', $run->fresh()->status);
+            self::assertSame('cancelled_by_admin', Member::where('execution_id', $run->id)->sole()->reason);
+            self::assertNull($progress()['retry_at']);
+            $this->retryClock->at += 61;
+            $advance();
+            self::assertNull($next($row));
+            self::assertCount(1, $this->posts);
+            self::assertSame(1, $this->candidateDeletes);
+            self::assertSame(0, $this->dnsWrites);
+            if ($peer) {
+                MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
+                self::assertSame($ids, MachineFailoverReportConflict::pair($redis, $machine->id));
+            } elseif ($stop === 'restart') {
+                $this->sourceReport($source, true);
+                config(['machine_failover.manual_record_enrollment_scopes' => $manualScopes]);
+                $again = $preview(true);
+                self::assertNotEmpty($again['data']['confirmation'], json_encode($again['data']['blockers'] ?? $again['data']['reason'] ?? array_keys($again['data'])));
+                self::assertSame([], \App\Services\ServerMachine\Cloud\MachinePlannedRetry::cooled($source['policy']));
+                self::assertFalse(\App\Services\ServerMachine\Cloud\MachinePlannedRetry::staleReport(
+                    $source['policy'], $task->installation_id, $base + 11));
+                $operator->start($id, $again['data']['confirmation'], $admin);
+                $this->deliverStart(Bus::dispatched(MachineFailoverOperatorStartJob::class)->last(), $operator);
+                self::assertSame(2, Execution::query()->count());
+                $freshIntent = Member::where('execution_id', '!=', $run->id)->sole()->payload['planned_retry'];
+                self::assertNull($freshIntent['parent']);
+                self::assertSame($task->installation_id, $freshIntent['cleaned'][$task->id]['installation']);
+                $newJob = Bus::dispatched(MachineFailoverOperatorRunJob::class)->last();
+                $newJob->handle($this->runner());
+                $newJob->handle($this->runner());
+                self::assertCount(2, $this->posts, json_encode(Member::query()->pluck('reason')));
+                self::assertSame(1, $this->candidateDeletes);
+            }
+            return;
+        }
         $this->retryClock->at += 10;
         self::assertSame('cancelled', $tick()['status']);
         self::assertSame(2, $progress()['absences']);

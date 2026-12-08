@@ -98,7 +98,7 @@ final class MachineFailoverReportPair
             || !MachineFailoverOperatorPermit::issuedForOperator($grant)) return null;
         $run = Execution::query()->useWritePdo()->find($grant->execution_id);
         $review = $inactive && $run?->status === 'needs_review';
-        if (!$run || !MachineFailoverOperatorPermit::matches($run) || (!$review && ($run->deadline_at <= $now) !== $inactive)
+        if (!$run || !MachineFailoverOperatorPermit::matches($run)
             || $run->admin_id !== $grant->admin_id || $run->service_id !== $grant->service_id
             || $run->service_revision !== $grant->service_revision || !hash_equals($grant->context_hash, $run->context_hash)
             || ($run->payload['handover_grant_id'] ?? null) !== $grant->id
@@ -107,15 +107,18 @@ final class MachineFailoverReportPair
         $runtime = Runtime::query()->useWritePdo()->find($run->id);
         if (!$runtime) return null;
         $stopped = $inactive && $run->status === 'stopped';
+        $adminStop = $inactive && in_array($run->status, ['running', 'stopped'], true)
+            && $runtime->reason === 'cancelled_by_admin' && $runtime->stop_requested_at !== null;
+        if (!$review && !$adminStop && ($run->deadline_at <= $now) !== $inactive) return null;
         if ($review) {
             if ($runtime->state !== 'finished' || $runtime->stop_requested_at !== null
                 || $runtime->lease_until !== null || $runtime->ticket_hash !== null) return null;
         } elseif ($stopped) {
             if ($runtime->state !== 'stopped' || !$runtime->stop_requested_at || $runtime->lease_until !== null
-                || $runtime->reason !== 'deadline') return null;
+                || (!$adminStop && $runtime->reason !== 'deadline')) return null;
         } elseif ($run->status !== 'running') return null;
         elseif ($runtime->stop_requested_at !== null) {
-            if (!$inactive || $runtime->state !== 'stopping' || $runtime->reason !== 'deadline') return null;
+            if (!$inactive || $runtime->state !== 'stopping' || (!$adminStop && $runtime->reason !== 'deadline')) return null;
         } elseif (!in_array($runtime->state, ['queued','processing','idle'], true)) return null;
         $members = Member::query()->useWritePdo()->where('execution_id', $run->id)->limit(2)->get();
         $member = $members->first();
@@ -124,6 +127,8 @@ final class MachineFailoverReportPair
         if ($review) {
             if ($member->phase !== 'needs_review'
                 || !in_array($member->reason, ['provider_unavailable', 'provider_rate_limited', 'rate_limited'], true)) return null;
+        } elseif ($stopped && $adminStop) {
+            if ($member->phase !== 'needs_review' || $member->reason !== 'cancelled_by_admin') return null;
         } elseif ($stopped ? $member->phase !== 'retained' || $member->reason !== 'deadline'
             : in_array($member->phase, ['cancelled', 'retained', 'needs_review', 'completed'], true)) return null;
         if (!ConfiguredMember::query()->useWritePdo()->whereKey($member->member_id)->where([
@@ -147,7 +152,7 @@ final class MachineFailoverReportPair
         $task = $attempt?->task_id ? Task::query()->useWritePdo()->find($attempt->task_id) : null;
         if (!$task || $attempt->execution_member_id !== $member->id || $attempt->ordinal !== 1
             || $task->machine_id !== $machine->id || $task->admin_id !== $run->admin_id
-            || ($stopped ? $attempt->status !== 'retained' || $task->status !== 'needs_review' || $task->reason !== 'native_stop_requested'
+            || ($stopped ? $attempt->status !== ($adminStop ? 'needs_review' : 'retained') || $task->status !== 'needs_review' || $task->reason !== 'native_stop_requested'
                 : in_array($task->status, ['cancelled', 'failed', 'needs_review'], true))
             || $task->installation_id === $source || !NodeReportSource::installation($task->installation_id)
             || !$task->external_id || !$task->provider_created_at || !$task->dispatched_at
@@ -161,7 +166,11 @@ final class MachineFailoverReportPair
             || $task->external_id === ($sourceEvidence['task']['external_id'] ?? null)
             || array_intersect(['instance_id', 'transition_id', 'native_completion'], array_keys($attempt->payload))
             || !empty($attempt->payload['dns_set_runs']))) return null;
-        if ($inactive && ($review || array_key_exists('candidate_retry', $attempt->payload))) {
+        if ($adminStop) {
+            $journal = $attempt->payload['candidate_retry'] ?? null;
+            if (!is_array($journal) || !app(MachineCandidateRetry::class)->confirming($task, $journal)
+                || $task->bootstrap_state !== 'succeeded' || $task->bootstrap_at < $task->dispatched_at) return null;
+        } elseif ($inactive && ($review || array_key_exists('candidate_retry', $attempt->payload))) {
             // A failed read before DELETE cannot turn this reporter into a third source.
             $journal = $attempt->payload['candidate_retry'] ?? [];
             if (!is_array($journal) || ($journal['state'] ?? null) !== 'observing'

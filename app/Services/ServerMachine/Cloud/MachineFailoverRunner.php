@@ -349,6 +349,9 @@ class MachineFailoverRunner
         }
         if ($run->status !== 'running') {
             $this->settleTerminal($id);
+            if (!$stopsOnly && $row->state === 'stopped' && $row->reason === 'cancelled_by_admin') {
+                app(MachineCandidateRetry::class)->finishStoppedDelete($id);
+            }
             app(MachineFailoverHandover::class)->settleManaged($id);
             return $result;
         }
