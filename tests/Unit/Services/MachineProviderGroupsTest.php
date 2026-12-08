@@ -516,6 +516,7 @@ class MachineProviderGroupsTest extends TestCase
         DB::table('v2_server')->delete();
         $now = time(); $secret = bin2hex(random_bytes(32)); $ip = '8.8.8.8';
         $task->refresh()->fill(['callback_hash' => hash('sha256', $secret), 'dispatched_at' => $now - 20])->save();
+        self::assertArrayNotHasKey('candidate_probe', $task->payload);
         self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $secret, 'succeeded'));
         $report = ['installation_id' => $task->installation_id, 'at' => $now, 'ips' => [['ip' => $ip, 'observed' => false]],
             'runtime' => ['binary_sha256' => $binary, 'version' => 'v1', 'observation_session' => str_repeat('1',32),
@@ -975,9 +976,13 @@ class MachineProviderGroupsTest extends TestCase
         $source = \App\Models\MachineOwnedInstance::query()->where('active_policy_id',$policy->id)->sole();
         $probe = app(\App\Services\ServerMachine\MachineEntryProbe::class);
         $config = $probe->configuration();
-        $packet = function ($id,$ip,$at,$reachable,$count=3) use ($config,$report,$manual) {
+        $packet = function ($id,$ip,$at,$reachable,$count=3) use ($config,$report,$manual,$source) {
             $raw = ['schema'=>1,'revision'=>$config['revision'],'checked_at'=>$at,'state'=>'ready',
                 'targets'=>array_map(fn ($t)=>['id'=>$t['id'],'status'=>$reachable?'reachable':'unreachable','source_ip'=>$ip],$config['targets'])];
+            if ($id !== $source->installation_id) {
+                $raw += ['candidate_session'=>$report['runtime']['observation_session'],'candidate_elapsed_seconds'=>90];
+                if (!$reachable) $raw += ['failed_target_attempts'=>3,'source_failures'=>[$ip=>2],'consecutive_failures'=>2];
+            }
             $ips=[['ip'=>$ip,'observed'=>false]];
             if ($manual && $ip==='8.8.8.9') $ips[]=['ip'=>'2606:4700::1115','observed'=>false];
             return ['at'=>$at,'installation_id'=>$id,'ips'=>$ips,
@@ -1227,6 +1232,7 @@ class MachineProviderGroupsTest extends TestCase
             $clock->at = $at;
             app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class,$clock);
         }
+        self::assertTrue($task->fresh()->payload['candidate_probe']);
         $publish($packet($new,$ip,$at-1,true,2)); $step();
         self::assertSame('waiting_agent',$task->fresh()->status); self::assertSame('active',$source->fresh()->status);
         $publish($packet($new,$ip,$at,false)); $step();

@@ -2219,10 +2219,10 @@ trait TestsHandoverDispatch
         $task->fill(['dispatched_at' => $base-15])->save();
         $tick = fn () => $this->operatorTick(['id' => $run->id]);
         $this->report($source, Task::findOrFail($peer->task_id), $peer->ip, true, $base-1, true, uptime: 200);
-        foreach ([-10,-9] as $i) $this->report($source, $task, $task->public_ips[0], $reachable, $base+$i, true, uptime: 110+$i);
+        foreach ([-14,-13] as $i) $this->report($source, $task, $task->public_ips[0], $reachable, $base+$i, true, uptime: 110+$i);
         $result = $tick();
         self::assertSame('waiting_reports', $result['members'][0]['phase'], json_encode($result));
-        $this->report($source, $task, $task->public_ips[0], $reachable, $base-8, true, uptime: 102);
+        $this->report($source, $task, $task->public_ips[0], $reachable, $base-12, true, uptime: 98);
         $result = $tick();
         if ($reachable) {
             self::assertSame('awaiting_dns', $result['members'][0]['phase'], json_encode($result));
@@ -2234,6 +2234,10 @@ trait TestsHandoverDispatch
         }
         self::assertSame('checking_ipv4', $result['members'][0]['phase'], json_encode($result));
         $tick();
+        self::assertSame(0, $this->candidateDeletes);
+        // The Agent saw an intervening error that the worker did not poll. Start again at one.
+        $this->report($source, $task, $task->public_ips[0], false, $base-7, true, uptime: 103, failures: 1);
+        $tick(); $tick();
         self::assertSame(0, $this->candidateDeletes);
         $this->report($source, $task, $task->public_ips[0], false, $base-2, true, uptime: 108);
         $result = $tick();

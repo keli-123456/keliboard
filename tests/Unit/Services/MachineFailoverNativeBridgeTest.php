@@ -31,6 +31,7 @@ use App\Services\ServerMachine\Cloud\MachineReplacementService;
 use App\Services\ServerMachine\Cloud\ProvisionPlan;
 use App\Services\ServerMachine\MachineAddressInventory;
 use App\Services\ServerMachine\MachineEntryProbe;
+use App\Services\ServerMachine\Cloud\MachineCandidateProbe;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Encryption\Encrypter;
 use Illuminate\Http\Client\ConnectionException;
@@ -176,7 +177,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
         Carbon::setTestNow(Carbon::createFromTimestampUTC($at)); app(MachineFailoverObserver::class)->observe($f['policy']->id); Carbon::setTestNow();
     }
 
-    private function report(array $f, Task $task, string $ip, bool $healthy, int $at, bool $agentOnly = false, ?string $session = null, ?int $uptime = null): void
+    private function report(array $f, Task $task, string $ip, bool $healthy, int $at, bool $agentOnly = false, ?string $session = null, ?int $uptime = null, int $failures = 2): void
     {
         $config = app(MachineEntryProbe::class)->configuration();
         $probe = ['schema' => 1, 'revision' => $config['revision'], 'state' => 'ready', 'checked_at' => $at,
@@ -189,6 +190,10 @@ class MachineFailoverNativeBridgeTest extends TestCase
             'observation' => ['schema' => 1, 'session' => $session, 'pid' => 1, 'started_at' => 1, 'uptime_seconds' => $uptime ?? $at]]])
             : ['binary_sha256' => $this->release->binary_sha256, 'observation_session' => $session, 'observation_uptime' => $uptime,
                 'configured_nodes' => [['id' => $f['machine']->id, 'protocol' => 'hysteria2', 'port' => 8443]]];
+        if (!empty($task->payload['candidate_probe']) && $task->status !== 'accepted') {
+            $probe += ['candidate_session' => $session, 'candidate_elapsed_seconds' => 65];
+            if (!$healthy) $probe += ['failed_target_attempts' => 3, 'consecutive_failures' => $failures, 'source_failures' => [$ip => $failures]];
+        }
         app(MachineAddressInventory::class)->record($f['machine'], $task->installation_id, $addresses, $at,
             ['version' => $this->release->version] + $runtime, $probe);
         if ($agentOnly) return;
@@ -226,6 +231,45 @@ class MachineFailoverNativeBridgeTest extends TestCase
 
     private function advance(array $run): array { return app(MachineFailoverNativeBridge::class)->advance($run['id'], $this->admin->id); }
     private function task(int $member = 0): Task { return Task::query()->findOrFail(Attempt::query()->where('execution_member_id', Member::query()->orderBy('id')->skip($member)->value('id'))->latest('ordinal')->value('task_id')); }
+    public function test_candidate_grace_and_retry_proof_are_scoped_to_the_current_installation_and_session(): void
+    {
+        [$source, $machine, $task] = $this->plannedOverlapFixture();
+        $service = app(MachineEntryProbe::class);
+        $config = $service->configuration();
+        $profile = fn ($id) => MachineCandidateProbe::configuration($config, $machine, $id);
+        self::assertSame($config + ['candidate' => true], $profile($task->installation_id));
+        self::assertSame($config, $profile($source['source']->installation_id));
+        self::assertSame($config, $profile(null));
+        $now = time();
+        $task->dispatched_at = $now - 100;
+        $ip = $task->public_ips[0];
+        $session = str_repeat('c', 32);
+        $report = ['schema' => 1, 'state' => 'ready', 'revision' => $config['revision'], 'checked_at' => $now,
+            'candidate_session' => $session, 'candidate_elapsed_seconds' => 60, 'failed_target_attempts' => 3,
+            'consecutive_failures' => 1, 'source_failures' => [$ip => 1],
+            'targets' => array_map(fn ($t) => ['id' => $t['id'], 'source_ip' => $ip, 'status' => 'unreachable'], $config['targets'])];
+        $state = function (array $raw, ?int $uptime = 60) use ($task, $session, $service, $now) {
+            $row = ['entry_probe' => $service->normalizeReport($raw), 'entry_probe_updated_at' => $now,
+                'entry_probe_installation_id' => $task->installation_id, 'runtime' => $uptime === null ? [] :
+                    ['observation_session' => $session, 'observation_uptime' => $uptime]];
+            return MachineCandidateProbe::state($task, $row, $service->snapshot($row, $now), $now);
+        };
+        self::assertSame('waiting_agent', $state([], null));
+        self::assertSame('stabilizing', $state($report, 59));
+        self::assertSame('waiting_probe', $state(['state' => 'pending', 'targets' => [], 'source_failures' => []] + $report));
+        self::assertSame('round_failed', $state($report));
+        foreach (['candidate_elapsed_seconds' => 59, 'candidate_session' => str_repeat('a', 32),
+            'failed_target_attempts' => 2, 'revision' => str_repeat('d', 64), 'state' => 'expired'] as $key => $value) {
+            self::assertSame('probe_error', $state([$key => $value] + $report), $key);
+        }
+        $report['targets'][0]['status'] = 'error';
+        self::assertSame('probe_error', $state($report));
+        $report['targets'][0]['status'] = 'reachable';
+        self::assertSame('reachable', $state($report));
+        $task->fill(['status' => 'accepted'])->save();
+        self::assertSame($config, $profile($task->installation_id));
+    }
+
     public function test_readiness_workflow_completes_without_a_protocol_verifier_and_never_claims_forwarding(): void
     {
         $this->nodeReadiness = true; $run = $this->start();

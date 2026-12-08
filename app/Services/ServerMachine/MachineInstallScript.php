@@ -5,7 +5,7 @@ use App\Models\ServerMachine;
 
 class MachineInstallScript
 {
-    public const DEFAULT_NEW_MACHINE_VERSION = 'v0.1.391';
+    public const DEFAULT_NEW_MACHINE_VERSION = 'v0.1.392';
 
     public static function newMachineVersion(): string
     {

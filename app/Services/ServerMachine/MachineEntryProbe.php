@@ -69,7 +69,14 @@ class MachineEntryProbe
             if ($ip === null || !isset($sources[$ip]) || isset($sourceFailures[$ip]) || !is_int($count) || $count < 1 || $count > 2) return null;
             $sourceFailures[$ip] = $count;
         }
-        return ($sourceFailures ? ['source_failures' => $sourceFailures] : [])
+        $candidate = [];
+        if (is_string($report['candidate_session'] ?? null) && preg_match('/^[a-f0-9]{32}$/D', $report['candidate_session'])
+            && is_int($report['candidate_elapsed_seconds'] ?? null) && $report['candidate_elapsed_seconds'] >= 0) {
+            $candidate['candidate_session'] = $report['candidate_session'];
+            $candidate['candidate_elapsed_seconds'] = $report['candidate_elapsed_seconds'];
+            if (($report['failed_target_attempts'] ?? null) === 3) $candidate['failed_target_attempts'] = 3;
+        }
+        return $candidate + ($sourceFailures ? ['source_failures' => $sourceFailures] : [])
             + (array_key_exists('consecutive_failures', $report) ? ['consecutive_failures' => $report['consecutive_failures']] : [])
             + ['schema' => 1, 'revision' => $report['revision'], 'checked_at' => $report['checked_at'],
             'state' => $report['state'], 'targets' => $rows];

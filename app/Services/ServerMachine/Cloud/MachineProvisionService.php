@@ -207,6 +207,8 @@ class MachineProvisionService
                         + ($initial === null ? [] : ['initial_source' => $initial])
                         + ($pending === null ? [] : ['pending_source' => $pending])
                         + ($release === null ? [] : ['agent_release' => $release])
+                        + ($release !== null && ($attempt !== null || MachineFailoverChildReplacement::is($pending ?? []))
+                            ? ['candidate_probe' => true] : [])
                         + ($retryOf === null ? [] : [(MachineManualChildReplacement::is($pending) ? 'manual_child_previous' : 'auto_child_previous') => $retryOf])
                         + ($usdo1 === null ? [] : ['usdo1_callback_origin' => $usdo1->origin,
                             'usdo1_callback_transport_sha256' => $usdo1->privateCallback->fingerprint()])
@@ -375,7 +377,11 @@ class MachineProvisionService
                 $passed = ($probe['status'] ?? null) === 'reachable' && ($probe['checked_at'] ?? 0) > $task->dispatched_at
                     && ($probe['address_installation_id'] ?? null) === $task->installation_id;
                 $ips = array_filter($task->public_ips ?? [], fn ($ip) => !str_contains($ip, ':') && ($probe['addresses'][$ip]['status'] ?? null) === 'reachable');
-                if (!$passed || !$ips) { $this->move($task, 'waiting_ipv4_probe', null, ['reports' => $health]); $this->wait($task); return; }
+                $state = MachineCandidateProbe::state($task, $rows[$task->installation_id] ?? [], $probe, time());
+                if (!$passed || !$ips || ($state !== null && $state !== 'reachable')) {
+                    $this->move($task, 'waiting_ipv4_probe', null, ['reports' => $health, 'ipv4_probe' => $state ?? 'pending']);
+                    $this->wait($task); return;
+                }
                 $this->move($task, 'awaiting_acceptance', null, ['reports' => $health, 'ipv4_probe' => 'reachable',
                     'forwarding_verified' => false, 'dns_changed' => false, 'old_resources_changed' => false]);
             } catch (CloudException $error) {

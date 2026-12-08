@@ -172,7 +172,7 @@ class MachineCandidateRetry
                 if ($task->status !== 'waiting_ipv4_probe' || $task->bootstrap_state !== 'succeeded') return null;
                 $journal = $this->observe($journal, $task, $run, $policy);
                 $this->save($attempt, $task, $journal);
-                if (($journal['failures'] ?? 0) < $policy->failure_threshold) return null;
+                if (($journal['failures'] ?? 0) < ($journal['threshold'] ?? PHP_INT_MAX)) return null;
                 if ($attempt) app(MachineFailoverNativeBridge::class)->assertDns($task, false);
                 $client = app(MachineCandidateCleanupClient::class);
                 $snapshot = $client->inspect($task);
@@ -182,7 +182,7 @@ class MachineCandidateRetry
                 $this->guard($attempt?->fresh(), $task->fresh(), $member, $run, $policy);
                 $journal = $this->observe($journal, $task, $run, $policy);
                 $this->save($attempt, $task, $journal);
-                if (($journal['failures'] ?? 0) < $policy->failure_threshold) return 'checking_ipv4';
+                if (($journal['failures'] ?? 0) < ($journal['threshold'] ?? PHP_INT_MAX)) return 'checking_ipv4';
                 $observed = $journal;
                 // A crash after this write must never dispatch a second delete or a new create.
                 $journal += ['identity' => $this->identity($task), 'delete_dispatched_at' => $this->clock(),
@@ -280,13 +280,16 @@ class MachineCandidateRetry
         $probeService = app(MachineEntryProbe::class); $config = $probeService->configuration();
         $probe = $probeService->normalizeReport($row['entry_probe'] ?? null);
         $snapshot = $inventory->probes([$task->installation_id => $row], $this->clock())[$task->installation_id] ?? [];
+        $state = MachineCandidateProbe::state($task, $row, $snapshot, $this->clock());
+        $threshold = $state === null ? $policy->failure_threshold : max(2, $policy->failure_threshold);
         $runtime = $row['runtime'] ?? [];
         $release = $run ? $run->payload['release'] : MachineFailoverAgentRelease::reported($task->payload, $runtime);
         $health = app(MachineCloudHealth::class)->snapshot(new MachineCloudResource(['machine_id' => $task->machine_id,
             'installation_id' => $task->installation_id, 'machine_authority' => $task->machine_authority, 'public_ips' => $task->public_ips]), $task->dispatched_at);
         $ips = array_values(array_filter($task->public_ips ?? [], fn ($ip) => !str_contains($ip, ':')));
         $agentOnly = MachineFailoverAgentOnly::forTask($task);
-        $valid = $health['ready'] && $health['nodes'] === ($agentOnly ? 'not_bound' : 'fresh')
+        $valid = ($state === null || $state === 'round_failed')
+            && $health['ready'] && $health['nodes'] === ($agentOnly ? 'not_bound' : 'fresh')
             && $release !== null
             && (($run && !$agentOnly) || MachineFailoverAgentOnly::consecutive($row, $task->dispatched_at, $this->clock(), $ips, $agentOnly))
             && $config['enabled'] && $probe !== null
@@ -304,13 +307,18 @@ class MachineCandidateRetry
         $context = hash('sha256', MachineIntentJson::encode([$this->identity($task), $config, $runtime['observation_session']]));
         $at = $probe['checked_at']; $last = $journal['last_checked_at'] ?? 0;
         if (($journal['context'] ?? null) !== $context) $journal['failures'] = 0;
+        $journal['threshold'] = $threshold;
         if ($at <= $last) return ($journal['context'] ?? null) === $context ? $journal
             : ['state' => 'observing', 'failures' => 0, 'last_checked_at' => $last];
         $continuous = ($journal['context'] ?? null) === $context && $at - $last >= $config['interval_seconds']
             && $at - $last <= min($policy->stale_after_seconds, $config['interval_seconds'] * 2 + 30);
+        // A successful or invalid intermediate round may have fallen between worker polls.
+        if ($state !== null && ($probe['consecutive_failures'] < 2 || $probe['source_failures'][$ips[0]] < 2)) {
+            $continuous = false;
+        }
         return ['state' => 'observing', 'context' => $context, 'last_checked_at' => $at,
-            'failures' => $continuous ? min($policy->failure_threshold, ($journal['failures'] ?? 0) + 1) : 1,
-            'threshold' => $policy->failure_threshold, 'source_ip' => $ips[0], 'probe_revision' => $config['revision']];
+            'failures' => $continuous ? min($threshold, ($journal['failures'] ?? 0) + 1) : 1,
+            'threshold' => $threshold, 'source_ip' => $ips[0], 'probe_revision' => $config['revision']];
     }
 
     private function guard(?Attempt $attempt, Task $task, ?Member $member, ?Execution $run, Policy $policy): void
@@ -354,7 +362,7 @@ class MachineCandidateRetry
     private function failureCurrent(array $journal, Task $task, ?Execution $run, Policy $policy): void
     {
         $current = $this->observe($journal, $task, $run, $policy);
-        if (($current['failures'] ?? 0) < $policy->failure_threshold || ($current['context'] ?? null) !== ($journal['context'] ?? null))
+        if (($current['failures'] ?? 0) < ($current['threshold'] ?? PHP_INT_MAX) || ($current['context'] ?? null) !== ($journal['context'] ?? null))
             throw new CloudException('candidate_failure_no_longer_current');
     }
 

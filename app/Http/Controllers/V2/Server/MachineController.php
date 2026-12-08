@@ -171,6 +171,8 @@ class MachineController extends Controller
         $ip = $this->buildIPStatus($request, $payload);
         $probe = app(\App\Services\ServerMachine\MachineEntryProbe::class);
         $probeReport = $probe->normalizeReport(data_get($payload, 'entry_probe'));
+        $probeConfig = \App\Services\ServerMachine\Cloud\MachineCandidateProbe::configuration(
+            $probe->configuration((bool) $machine->is_active), $machine, $installation);
         if ($installation !== null && $machine->is_active) {
             $now = now()->timestamp;
             $runtime = ['cpu' => isset($payload['cpu']) ? (float) $payload['cpu'] : null,
@@ -199,7 +201,7 @@ class MachineController extends Controller
                 }
             }
             return response()->json(['data' => true, 'reload' => false, 'upgrade' => $upgrade, 'identity_conflict' => true,
-                'entry_probe' => $probe->configuration($machine->is_active && $installation !== null)]);
+                'entry_probe' => $installation === null ? $probe->configuration(false) : $probeConfig]);
         }
 
         $status = [
@@ -332,7 +334,7 @@ class MachineController extends Controller
             'data' => true,
             'reload' => $reload,
             'upgrade' => $upgradeCommand,
-            'entry_probe' => app(\App\Services\ServerMachine\MachineEntryProbe::class)->configuration(),
+            'entry_probe' => $probeConfig,
         ]);
     }
 

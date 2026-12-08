@@ -124,6 +124,7 @@ class MachineFailoverBudget
                             'installation_prefix' => $task ? substr($task->installation_id, 0, 8) : null,
                             'replacement_diagnostic' => CloudException::safeReplacementDiagnostic($task?->evidence['replacement_diagnostic'] ?? null),
                             'external_id' => $task?->external_id, 'initialization' => $task?->bootstrap_state,
+                            'candidate_probe_state' => MachineCandidateProbe::display($task),
                             'readiness_verified' => isset($attempt->payload['readiness_receipt']),
                             'forwarding_verified' => isset($attempt->payload['forwarding_receipt']),
                             'dns_verified' => isset($attempt->payload['dns_receipt']) || $proofs['dns_proof']['state'] === 'historical',
