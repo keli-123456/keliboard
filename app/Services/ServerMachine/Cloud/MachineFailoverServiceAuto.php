@@ -155,6 +155,17 @@ final class MachineFailoverServiceAuto
             MachineFailoverOperatorPermit::requireEnabled();
             $this->registry->actor((int) $row->admin_id);
             if ($this->running($service)) return 'run_active';
+            // Dedicated workers receive service ticks even after a stop has cancelled the run ticket.
+            // Spend this tick on readback only, including the tick that releases the slot.
+            if (Schema::hasTable(MachineFailoverHandoverGrant::TABLE) && Schema::hasTable('v2_machine_failover_runtime')) {
+                $held = MachineFailoverHandoverGrant::query()->useWritePdo()->where('service_id', $service)
+                    ->whereNotNull('writer_slot')->whereIn('execution_id', DB::table('v2_machine_failover_runtime')
+                        ->where('state', 'stopped')->where('reason', 'cancelled_by_admin')->select('execution_id'))->first();
+                if ($held) {
+                    app(MachineCandidateRetry::class)->finishStoppedDelete($held->execution_id);
+                    return $held->fresh()?->writer_slot !== null ? 'handover_execution_pending' : null;
+                }
+            }
             $snapshot = $this->registry->latestSnapshot($service);
             $scopeVerified = $snapshot['service']['revision'] === (int) $row->service_revision
                 && hash_equals((string) $row->context_hash, $this->registry->fingerprint($snapshot));

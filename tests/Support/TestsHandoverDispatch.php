@@ -2722,6 +2722,7 @@ trait TestsHandoverDispatch
     #[\PHPUnit\Framework\Attributes\TestWith([false, false, false, 'restart'], 'admin stops then explicitly replaces again')]
     #[\PHPUnit\Framework\Attributes\TestWith([false, false, false, 'uncertain'], 'admin stops with uncertain readback')]
     #[\PHPUnit\Framework\Attributes\TestWith([false, false, false, 'early'], 'admin stops before first absence read')]
+    #[\PHPUnit\Framework\Attributes\TestWith([false, true, false, 'scheduled'], 'admin stops and the dedicated service scan confirms deletion')]
     public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel, bool $shared = false, bool $twice = false, string $stop = ''): void
     {
         [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
@@ -2840,7 +2841,14 @@ trait TestsHandoverDispatch
                 self::assertNotNull(Grant::query()->sole()->writer_slot);
                 $this->retryClock->at += 10;
             }
-            $advance();
+            if ($stop === 'scheduled') {
+                $auto->schedule();
+                $scan = Bus::dispatched(MachineFailoverServiceAutoCheckJob::class)->sole();
+                $scan->handle($auto);
+                $scan->handle($auto);
+            } else {
+                $advance();
+            }
             self::assertSame(2, $progress()['absences']);
             self::assertSame('cleaned', Attempt::where('task_id', $task->id)->sole()->status);
             self::assertSame('candidate_cleaned', Grant::query()->sole()->closure_receipt['result']);
