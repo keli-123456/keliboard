@@ -949,6 +949,8 @@ trait TestsHandoverDispatch
             self::assertSame('cancelled',$result['status'],json_encode($result));
             self::assertNull(Grant::query()->sole()->writer_slot);
             self::assertSame('candidate_cleaned',Grant::query()->sole()->closure_receipt['result']);
+            self::assertTrue($this->retryClock->recentlyCleaned($source['machine'], $run->service_id, $task->installation_id));
+            self::assertFalse($this->retryClock->recentlyCleaned($source['machine'], $run->service_id + 1, $task->installation_id));
             $tick();
             self::assertSame(1,Execution::query()->count());
             self::assertSame(1,$this->candidateDeletes);
@@ -1815,6 +1817,99 @@ trait TestsHandoverDispatch
         $task->fill(['public_ips' => [$peer->ip]])->save();
         self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, $ids));
         self::assertCount(1, $this->posts);
+    }
+
+    public function test_shared_monitoring_keeps_both_sources_after_confirmed_candidate_release(): void
+    {
+        [$source, $machine, $task, $run] = $this->plannedOverlapFixture();
+        $admin = $this->admin->id;
+        $this->runner()->stop($run->id, $this->runner()->view($run->fresh())['revision'], str_repeat('6', 32), $admin);
+        $grant = Grant::where('execution_id', $run->id)->sole();
+        app(MachineFailoverHandover::class)->revoke($grant->id, $admin);
+        $cleanup = app(MachineFailoverStoppedCandidateCleanup::class);
+        $advance = fn () => $cleanup->advance($run->id, $task->external_id, $admin);
+        $this->mode = 'success';
+        Carbon::setTestNow(now());
+        try {
+            self::assertSame(0, $advance()['absence_reads']);
+            Carbon::setTestNow(now()->addSeconds(10));
+            self::assertSame(1, $advance()['absence_reads']);
+            Carbon::setTestNow(now()->addSeconds(10));
+            self::assertSame('closed', $advance()['state']);
+        } finally {
+            Carbon::setTestNow();
+        }
+        $task->refresh();
+        $grant->refresh();
+        $run->refresh();
+        $peer = $this->addOverlapPeer($source, $run);
+        DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id' => $run->service_id, 'enabled' => true,
+            'generation' => 1, 'service_revision' => $run->service_revision, 'admin_id' => $admin, 'changed_at' => time()-60]);
+        $primary = MachineOwnedInstance::where('task_id', $source['source']->id)->sole();
+        $ids = [$primary->installation_id, $peer->installation_id, $task->installation_id];
+        $redis = $this->overlapRedis();
+        $this->retryClock = new class extends \App\Services\ServerMachine\Cloud\MachineCandidateRetry {
+            public int $at;
+            protected function clock(): int { return $this->at; }
+        };
+        $this->retryClock->at = $task->finished_at;
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
+        $step = Member::where('execution_id', $run->id)->sole();
+        $attempt = Attempt::findOrFail($step->attempt_id);
+        foreach (['stopped', 'needs_review'] as $state) {
+            if ($state === 'needs_review') {
+                // Recovery preserves the original review outcome and releases the same writer slot.
+                $run->fill(['status' => $state])->save();
+                $step->fill(['phase' => $state, 'reason' => 'provider_unavailable'])->save();
+                Runtime::whereKey($run->id)->update(['state' => 'finished', 'stop_requested_at' => null]);
+            }
+            MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
+            self::assertSame($ids, MachineFailoverReportConflict::pair($redis, $machine->id));
+            $rows = [];
+            foreach ([$primary,$peer,$task] as $i) {
+                $id = $i->installation_id;
+                $row = ['installation_id' => $id, 'at' => time()+1, 'ips' => [['ip' => $i->ip ?? $task->public_ips[0], 'observed' => false]],
+                    'runtime' => ['version' => $peer->version, 'binary_sha256' => $peer->binary_sha256, 'configured_nodes' => []]];
+                $rows = MachineFailoverReportConflict::mergeReports($redis, $machine, $rows, fn () => [$id => $row], $id);
+            }
+            self::assertSame(array_slice($ids, 0, 2), array_keys($rows));
+            $read = fn () => MachineFailoverReportConflict::workerReports($redis, $machine, fn () => $rows);
+            foreach ([$primary,$peer] as $i) {
+                self::assertSame([$i->installation_id], array_keys(MachineFailoverAcceptedReports::forMonitoring($i->policy_id, $read)));
+            }
+            self::assertSame([], $read());
+        }
+        $recognized = fn () => MachineFailoverAcceptedReports::recognized($machine, $ids);
+        $unknown = [...$ids, str_repeat('8', 32)];
+        self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, $unknown));
+        $conflicted = $this->overlapRedis();
+        MachineFailoverReportConflict::observe($conflicted, $machine->id, 180, $unknown);
+        MachineFailoverReportConflict::observe($conflicted, $machine->id, 180, $ids);
+        self::assertNull(MachineFailoverReportConflict::pair($conflicted, $machine->id));
+        $receipt = $grant->closure_receipt;
+        $grant->fill(['closure_receipt' => ['instance_id' => $source['source']->external_id] + $receipt])->save();
+        self::assertFalse($recognized());
+        $grant->fill(['closure_receipt' => $receipt])->save();
+        $payload = $attempt->payload;
+        $key = MachineFailoverStoppedCandidateCleanup::KEY;
+        $first = $payload[$key]['absent_at'][0];
+        foreach ([[$first], [$first,$first+9]] as $times) {
+            $bad = $payload;
+            $bad[$key]['absent_at'] = $times;
+            $attempt->fill(['payload' => $bad])->save();
+            $grant->fill(['closure_receipt' => ['journal_sha256' => MachineFailoverHandoverEvidence::hash($bad[$key])] + $receipt])->save();
+            self::assertFalse($recognized());
+        }
+        $attempt->fill(['payload' => $payload])->save();
+        self::assertFalse($recognized());
+        $grant->fill(['closure_receipt' => $receipt])->save();
+        self::assertTrue($recognized());
+        $this->retryClock->at += max(180, (int) admin_setting('server_push_interval', 60) * 3) + 1;
+        self::assertFalse($recognized());
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, array_slice($ids, 0, 2));
+        self::assertTrue(MachineFailoverReportConflict::unambiguous($redis, $machine->id));
+        self::assertSame(1, $this->candidateDeletes);
+        self::assertSame(0, $this->dnsWrites);
     }
 
     protected function plannedOverlapFixture(bool $pooled = false): array

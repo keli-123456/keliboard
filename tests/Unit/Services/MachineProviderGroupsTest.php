@@ -1342,7 +1342,11 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame(2,$reserve()['slot']);
             self::assertSame($clock->at+$policy->cooldown_seconds,$clock->lastAutomatic($policy)['retry_at']);
             self::assertNotContains('790',app(MachineProvisionLimits::class)->usage(Account::findOrFail($task->account_id))['external_ids']);
-            $conflict::observe($redis,$machine->id,180,[$sibling->installation_id,$source->installation_id]);
+            // The deleted child is still present in the last three-Agent roster.
+            $conflict::observe($redis,$machine->id,180,$ids);
+            self::assertSame($ids,$conflict::pair($redis,$machine->id));
+            self::assertTrue($clock->recentlyCleaned($machine,$service,$new));
+            self::assertFalse($clock->recentlyCleaned($machine,$service+1,$new));
             foreach ([1,6] as $delta) {
                 $publish($packet($source->installation_id,$source->ip,$clock->at+$delta,false));
                 $scan();
@@ -1352,6 +1356,8 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame('active',$source->fresh()->status);
             self::assertSame('active',$sibling->fresh()->status);
             self::assertEquals($dns,DB::table('v2_machine_failover_dns_slot')->get()->toArray());
+            // The fake Redis does not expire its 180s roster during the cooldown.
+            $conflict::observe($redis,$machine->id,180,[$sibling->installation_id,$source->installation_id]);
             $clock->at=$journal()['retry_at']-1;
             $scan();
             self::assertSame(1,$creates);
@@ -1365,6 +1371,7 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame(2,$creates);
             $proof=$journal(); $proof['absent_at']=[];
             $task->refresh()->update(['payload'=>array_replace($task->payload,['auto_candidate_cleanup'=>$proof])]);
+            self::assertFalse($clock->recentlyCleaned($machine,$service,$new));
             $this->code('candidate_cleanup_unconfirmed',fn ()=>$clock->lastAutomatic($policy));
             return;
         }

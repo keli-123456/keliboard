@@ -29,6 +29,7 @@ final class MachineFailoverStoppedCandidateCleanup
     public const KEY = 'stopped_candidate_cleanup';
     private const ORIGIN = 'stopped_candidate_cleanup_v1';
     private const GAP = 10;
+    private const MAX_READ_GAP = 60;
 
     public function __construct(private MachineFailoverServiceRegistry $registry, private MachineFailoverHandover $handover,
         private MachineFailoverManagedDns $dns, private MachineCandidateCleanupClient $client) {}
@@ -83,7 +84,7 @@ final class MachineFailoverStoppedCandidateCleanup
             if ($proof !== null) $journal['destruction'] = $proof;
             $journal['seen_absent'] = true;
             $now = $this->clock();
-            if (($journal['absent_at'][0] ?? $now) < $now - 60) $journal['absent_at'] = [];
+            if (($journal['absent_at'][0] ?? $now) < $now - self::MAX_READ_GAP) $journal['absent_at'] = [];
             $journal['absent_at'][] = $now;
         }
         $journal['next_check_at'] = $this->clock() + self::GAP;
@@ -237,6 +238,40 @@ final class MachineFailoverStoppedCandidateCleanup
             }
             $attempt->save();
         });
+    }
+
+    // The conflict cache can still contain the installation after the writer slot is released.
+    // This proof identifies a retired reporter only; it cannot authorize a report or another DELETE.
+    public static function confirmedRelease(Execution $run, Member $member, Attempt $attempt, Task $task, int $now): bool
+    {
+        if ($attempt->status !== 'released' || $task->status !== 'cancelled' || $task->reason !== 'stopped_candidate_absent'
+            || $attempt->task_id !== $task->id || $attempt->execution_member_id !== $member->id || $member->execution_id !== $run->id
+            || $task->request_key !== hash('sha256', $run->admin_id . ':' . $attempt->request_id)
+            || !$task->external_id || !$task->dispatched_at || $task->admin_id !== $run->admin_id
+            || !in_array($run->status, ['stopped', 'needs_review'], true)
+            || !MachineFailoverOperatorPermit::matches($run)
+            || ($member->payload['agent_only'] ?? false) !== true || ($member->payload['planned'] ?? false) !== true
+            || !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task)) return false;
+
+        $grant = Grant::query()->useWritePdo()->find($run->payload['handover_grant_id'] ?? null);
+        if (!$grant || $grant->execution_id !== $run->id || $grant->service_id !== $run->service_id
+            || $grant->service_revision !== $run->service_revision || $grant->context_hash !== $run->context_hash
+            || $grant->writer_slot !== null || !$grant->released_at || $grant->released_at > $now || $grant->released_by !== $run->admin_id
+            || $grant->admin_id !== $run->admin_id || !MachineFailoverOperatorPermit::issuedForOperator($grant)) return false;
+
+        $receipt = $grant->closure_receipt;
+        $journal = $attempt->payload[self::KEY] ?? [];
+        $reads = $journal['absent_at'] ?? null;
+        $delete = $journal['delete_at'] ?? null;
+        return ($receipt['origin'] ?? null) === self::ORIGIN && ($receipt['result'] ?? null) === 'candidate_confirmed_absent'
+            && ($receipt['instance_id'] ?? null) === $task->external_id && ($receipt['absence_reads'] ?? null) === 2
+            && ($journal['schema'] ?? null) === 1 && ($journal['blocked'] ?? null) === false && ($journal['seen_absent'] ?? null) === true
+            && is_array($reads) && array_is_list($reads) && count($reads) === 2 && is_int($reads[0]) && is_int($reads[1])
+            && $reads[0] >= $task->dispatched_at && $reads[1] - $reads[0] >= self::GAP && $reads[1] - $reads[0] <= self::MAX_READ_GAP
+            && array_key_exists('delete_at', $journal)
+            && ($delete === null || (is_int($delete) && $delete >= $task->dispatched_at && $delete <= $reads[0]))
+            && $reads[1] <= $task->finished_at && $grant->released_at >= $task->finished_at
+            && ($receipt['journal_sha256'] ?? null) === MachineFailoverHandoverEvidence::hash($journal);
     }
 
     private function closed(string $execution, string $instance, int $admin): ?array

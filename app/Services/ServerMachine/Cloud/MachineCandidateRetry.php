@@ -5,6 +5,7 @@ use App\Models\MachineCloudResource;
 use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverExecutionMember as Member;
+use App\Models\MachineFailoverMember as ServiceMember;
 use App\Models\MachineFailoverPolicy as Policy;
 use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask as Task;
@@ -441,18 +442,35 @@ class MachineCandidateRetry
         $now = $this->clock();
         $since = $now - max(180, (int) admin_setting('server_push_interval', 60) * 3);
         $tasks = Task::query()->useWritePdo()->where('machine_id', $machine->id)->where('installation_id', $installation)
-            ->where('status', 'failed')->where('reason', 'candidate_ipv4_unreachable')->whereBetween('finished_at', [$since, $now])->limit(2)->get();
+            ->whereBetween('finished_at', [$since, $now])->limit(2)->get();
         if ($tasks->count() !== 1) return false;
         $task = $tasks->first();
         if ($task->installation_id !== $installation || !hash_equals((string) $task->machine_authority, hash('sha256', (string) $machine->token))) return false;
-        $attempt = Attempt::query()->useWritePdo()->where('task_id', $task->id)->where('status', 'cleaned')->first();
-        if (!$attempt) return false;
+        $released = $task->status === 'cancelled' && $task->reason === 'stopped_candidate_absent';
+        if (!$released && ($task->status !== 'failed' || $task->reason !== 'candidate_ipv4_unreachable')) return false;
+        // Automatic children store the sealed proof on the task, without an execution attempt.
+        $pin = $task->payload['pending_source'] ?? [];
+        if (!$released && ($pin['operation'] ?? null) === MachineFailoverChildReplacement::MODE) {
+            if (($pin['service'] ?? null) !== $service || !is_string($pin['id'] ?? null)
+                || !is_int($pin['policy'] ?? null) || !is_int($pin['member'] ?? null)
+                || $task->slot !== MachineFailoverPendingSource::slot($pin)
+                || !ServiceMember::query()->useWritePdo()->whereKey($pin['member'])
+                    ->where('service_id', $service)->where('machine_id', $machine->id)->where('policy_id', $pin['policy'])->exists()) return false;
+            try { $proof = $this->confirmedChild($task); } catch (CloudException) { return false; }
+            return $proof['confirmed_at'] >= $since && $proof['confirmed_at'] <= $task->finished_at;
+        }
+        $attempts = Attempt::query()->useWritePdo()->where('task_id', $task->id)->limit(2)->get();
+        if ($attempts->count() !== 1) return false;
+        $attempt = $attempts->first();
         $member = Member::query()->useWritePdo()->find($attempt->execution_member_id);
         if (!$member || $member->attempt_id !== $attempt->id) return false;
         $run = Execution::query()->useWritePdo()->find($member->execution_id);
-        if (!$run || $run->service_id !== $service || self::closeoutKey($run, $member) !== 'planned_policy') return false;
+        if (!$run || $run->service_id !== $service) return false;
+        if ($released) return MachineFailoverStoppedCandidateCleanup::confirmedRelease($run, $member, $attempt, $task, $now);
+        $scope = self::closeoutKey($run, $member);
+        if ($scope === null) return false;
         try { $proof = $this->confirmed($attempt, $task); } catch (CloudException) { return false; }
-        return ($proof['planned_policy'] ?? null) === $member->policy_id
+        return ($proof[$scope] ?? null) === $member->policy_id
             && $proof['confirmed_at'] >= $since && $proof['confirmed_at'] <= $task->finished_at;
     }
 
