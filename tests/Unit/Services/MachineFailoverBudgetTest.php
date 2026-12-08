@@ -516,6 +516,40 @@ class MachineFailoverBudgetTest extends TestCase
         $cost = $this->capture()['cost']; $this->assertSame('verified', $cost['state']); $this->assertSame(9600, $cost['allocated_cents']);
         $this->assertSame(1, Release::count());
     }
+    public function test_history_prioritizes_active_work_and_prunes_only_settled_anonymous_dispatches(): void
+    {
+        (require base_path('database/migrations/2026_11_07_220000_create_machine_failover_runtime.php'))->up();
+        (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
+        $this->attempt();
+        $open = Execution::query()->sole();
+        $at = time() - 9 * 86400;
+        $make = function (string $status) use ($open, $at) {
+            $run = $open->replicate();
+            $run->id = (string) Str::uuid();
+            $run->request_key = bin2hex(random_bytes(32));
+            $run->fill(['status' => $status, 'created_at' => $at, 'updated_at' => $at])->save();
+            DB::table('v2_machine_failover_runtime')->insert(['execution_id' => $run->id, 'state' => 'finished', 'created_at' => $at, 'updated_at' => $at]);
+            $event = ['execution_id' => $run->id, 'kind' => 'queued', 'created_at' => $at, 'generation' => 1];
+            DB::table('v2_machine_failover_runtime_event')->insert($event);
+            DB::table('v2_machine_failover_runtime_event')->insert($event + ['request_key' => bin2hex(random_bytes(32))]);
+            return $run;
+        };
+        $active = $make('running');
+        $done = $make('completed');
+        $held = $make('completed');
+        DB::table('v2_machine_failover_runtime')->where('execution_id', $held->id)->update(['lease_until' => time() + 120]);
+        $history = app(MachineFailoverHistory::class);
+        $items = fn () => array_column($history->page($this->service->id, 1, $this->admin->id, 'all')['items'], 'id');
+        self::assertSame(0, $history->prune());
+        self::assertContains($done->id, $items());
+        (require base_path('database/migrations/2026_11_18_010000_add_machine_failover_handover_receipts.php'))->up();
+        self::assertSame([$active->id, $open->id, $held->id], $items());
+        self::assertNotContains($done->id, array_column($this->read()['runs'], 'id'));
+        self::assertSame(1, $history->prune());
+        self::assertSame(3, DB::table('v2_machine_failover_runtime_event')->whereNotNull('request_key')->count());
+        self::assertSame(0, $history->prune());
+    }
+
     public function test_history_keeps_old_unresolved_runs_visible_and_paginates_without_resetting_audit(): void
     {
         $attempt = $this->attempt(); $old = Execution::query()->first(); $old->fill(['created_at' => time() - 86400])->save();

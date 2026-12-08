@@ -44,32 +44,57 @@ class MachineFailoverBudget
     {
         $service = $this->scope($id, $revision, $admin); $graph = $this->graph($service);
         $cost = $this->balance($service, $graph);
-        $runs = Execution::query()->where('service_id', $id)->latest('created_at')->orderByDesc('id')->limit(50)->get();
+        $runs = app(MachineFailoverHistory::class)->visible($id)->latest('created_at')->orderByDesc('id')->limit(50)->get();
         $reviewReady = app(MachineFailoverReview::class)->available();
         return ['service_id' => $id, 'service_revision' => $revision, 'execution_enabled' => false, 'automatic_rotation' => false, 'dns_cutover' => false,
             'cloud_writes' => 0, 'budget_only' => true, 'review_available' => $reviewReady,
-            'cost' => $cost, 'runs' => $runs->map(fn ($run) => $this->runSummary($run, $reviewReady))->all()];
+            'cost' => $cost, 'runs' => $this->runSummaries($runs, $reviewReady)];
     }
 
-    public function runSummary(Execution $run, ?bool $reviewReady = null): array
+    public function runSummaries(\Illuminate\Support\Collection $runs, bool $reviewReady, bool $timeline = false): array
     {
-        $members = ExecutionMember::query()->where('execution_id', $run->id)->get();
+        if ($runs->isEmpty()) return [];
+        $members = ExecutionMember::query()->whereIn('execution_id', $runs->pluck('id'))->get();
         $attempts = Attempt::query()->whereIn('execution_member_id', $members->pluck('id'))->get();
-        $reviewReady ??= app(MachineFailoverReview::class)->available(); $closed = [];
+        $released = Release::query()->whereIn('attempt_id', $attempts->pluck('id'))->pluck('amount_cents', 'attempt_id');
+        $closed = [];
+        $history = app(MachineFailoverHistory::class);
+        $cleaned = $history->cleanedAttempts($attempts->where('status', 'cleaned')->pluck('id')->all());
+        foreach ($cleaned as $id => $at) $closed['a:' . $id] = true;
         if ($reviewReady) foreach (\App\Models\MachineFailoverReviewAction::query()->whereIn('member_id', $members->pluck('id'))->where('operation', 'close')->get(['member_id', 'attempt_id']) as $action)
             $closed[$action->attempt_id ? 'a:' . $action->attempt_id : 'm:' . $action->member_id] = true;
-        $open = $members->filter(function ($member) use ($attempts, $closed) {
-            if (!in_array($member->phase, ['needs_review', 'retained', 'cancelled'], true)) return false;
-            $rows = $attempts->where('execution_member_id', $member->id);
-            return $rows->isEmpty() ? $member->phase !== 'cancelled' && !isset($closed['m:' . $member->id])
-                : $rows->contains(fn ($a) => !isset($closed['a:' . $a->id]));
-        })->count();
-        $required = $members->contains(fn ($m) => in_array($m->phase, ['needs_review', 'retained'], true)
-            || $m->phase === 'cancelled' && $attempts->contains('execution_member_id', $m->id));
-        return $run->only(['id', 'status', 'service_revision', 'created_at', 'deadline_at']) + ['members' => $members->count(),
-            'needs_review' => $open, 'review_state' => $open ? 'open' : ($required ? 'closed' : 'not_required'),
-            'attempts' => $attempts->count(), 'reserved_cents' => $attempts->sum('reserved_cents'),
-            'released_cents' => (int) Release::query()->whereIn('attempt_id', $attempts->pluck('id'))->sum('amount_cents')];
+        $names = $timeline ? MachineFailoverMember::query()->whereIn('id', $members->pluck('member_id'))->pluck('name', 'id') : [];
+        $tasks = $timeline ? Task::query()->whereIn('id', $attempts->pluck('task_id')->filter())
+            ->get(['id', 'external_id', 'payload'])->keyBy('id') : [];
+        $byRun = $members->groupBy('execution_id');
+        $byStep = $attempts->groupBy('execution_member_id');
+        $items = [];
+        foreach ($runs as $run) {
+            $steps = $byRun->get($run->id, collect());
+            $open = $count = $reserved = $returned = 0;
+            $required = false;
+            $extra = [];
+            foreach ($steps as $step) {
+                $rows = $byStep->get($step->id, collect());
+                $count += $rows->count();
+                $reserved += $rows->sum('reserved_cents');
+                $returned += $rows->sum(fn ($row) => (int) ($released[$row->id] ?? 0));
+                if ($timeline && $steps->count() === 1) {
+                    $attempt = $rows->firstWhere('id', $step->attempt_id) ?? $rows->sortByDesc('ordinal')->first();
+                    $extra['timeline'] = $history->timeline($step, $attempt, $cleaned[$step->attempt_id] ?? null,
+                        $names[$step->member_id] ?? null, $tasks[$attempt?->task_id] ?? null);
+                }
+                if (!in_array($step->phase, ['needs_review', 'retained'], true)
+                    && !($step->phase === 'cancelled' && $rows->isNotEmpty())) continue;
+                $required = true;
+                if ($rows->isEmpty() ? !isset($closed['m:' . $step->id])
+                    : $rows->contains(fn ($a) => !isset($closed['a:' . $a->id]))) ++$open;
+            }
+            $items[] = $extra + $run->only(['id', 'status', 'service_revision', 'created_at', 'deadline_at']) + [
+                'members' => $steps->count(), 'needs_review' => $open, 'review_state' => $open ? 'open' : ($required ? 'closed' : 'not_required'),
+                'attempts' => $count, 'reserved_cents' => $reserved, 'released_cents' => $returned];
+        }
+        return $items;
     }
 
     public function report(string $id, int $admin): array

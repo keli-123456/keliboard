@@ -76,6 +76,7 @@ class Kernel extends ConsoleKernel
         $schedule->command('marketing:scan')->everyTenMinutes()->onOneServer()->withoutOverlapping(8);
         $schedule->command('spam-registration:scan')->hourly()->onOneServer()->withoutOverlapping(50);
         $schedule->command('machines:reconcile-inventory')->hourly()->onOneServer()->withoutOverlapping(180)->runInBackground();
+        $schedule->command('machines:prune-failover-history')->hourlyAt(17)->onOneServer()->withoutOverlapping(30)->runInBackground();
         $schedule->command('subscription-proxy:probe')->everyMinute()->onOneServer()->withoutOverlapping(2);
         $schedule->command('website-proxy:probe')->everyMinute()->onOneServer()->withoutOverlapping(2);
         $schedule->command('domain-health:scan')->everyFiveMinutes()->onOneServer()->withoutOverlapping(10);

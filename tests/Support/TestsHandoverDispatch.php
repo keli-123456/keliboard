@@ -56,6 +56,46 @@ use PHPUnit\Framework\Attributes\DataProvider;
 trait TestsHandoverDispatch
 {
     use TestsWorkerHeartbeat;
+    private function assertRetryHistory(Execution $first, Execution $tail, int $service, int $revision, int $admin): void
+    {
+        foreach (['finance' => '190000', 'review' => '200000'] as $name => $time) {
+            $table = $name === 'finance' ? 'budget_release' : 'review_action';
+            if (!\Illuminate\Support\Facades\Schema::hasTable('v2_machine_failover_' . $table))
+                (require base_path("database/migrations/2026_11_07_{$time}_create_machine_failover_{$name}.php"))->up();
+        }
+        app(\App\Services\ServerMachine\Cloud\MachineFailoverBudget::class)->shouldReceive('runSummaries')->passthru();
+        $history = app(\App\Services\ServerMachine\Cloud\MachineFailoverHistory::class);
+        $page = fn ($filter) => $history->page($service, $revision, $admin, $filter);
+        self::assertSame(0, $page('open')['total']);
+        $rounds = collect($page('closed')['items'])->keyBy('id');
+        self::assertCount(2, $rounds);
+        self::assertSame($first->id, $rounds[$tail->id]['timeline']['parent']);
+        self::assertNotEmpty($rounds[$tail->id]['timeline']['cleaned_at']);
+        self::assertSame($this->retryClock->at, $rounds[$tail->id]['timeline']['cooldown_until']);
+        self::assertSame(0, $rounds[$first->id]['needs_review']);
+        self::assertStringNotContainsString('binding_digest', json_encode($rounds));
+        self::assertSame(0, $history->prune());
+        $events = fn ($run) => DB::table('v2_machine_failover_runtime_event')->where('execution_id', $run->id);
+        $kept = $events($tail)->count();
+        \Illuminate\Support\Carbon::setTestNow(now()->addDays(8));
+        try {
+            $grant = Grant::where('execution_id', $first->id)->sole();
+            $receipt = $grant->closure_receipt;
+            $grant->fill(['closure_receipt' => null])->save();
+            self::assertSame(1, $page('open')['total']);
+            self::assertSame(0, $history->prune());
+            $grant->fill(['closure_receipt' => $receipt])->save();
+            self::assertGreaterThan(0, $history->prune());
+            self::assertSame(0, $history->prune());
+            self::assertSame([$tail->id], array_column($page('all')['items'], 'id'));
+            self::assertSame($kept, $events($tail)->count());
+            self::assertTrue($events($first)->where('kind', 'finished')->exists());
+            self::assertSame(2, Execution::count());
+        } finally {
+            \Illuminate\Support\Carbon::setTestNow();
+        }
+    }
+
     private function handoverSchema(): void
     {
         (require base_path('database/migrations/2026_11_18_000000_create_machine_failover_handover_grants.php'))->up();
@@ -2660,6 +2700,8 @@ trait TestsHandoverDispatch
             $this->retryClock->at += 59;
             self::assertNull($next($row));
             ++$this->retryClock->at;
+            self::assertSame($second->id, $next($row)['parent']);
+            $this->assertRetryHistory($run, $second, $id, $revision, $admin);
             self::assertSame($second->id, $next($row)['parent']);
             $this->sourceReport($this->fixtures[0], true);
             for ($i = 0; $i < 2; ++$i) $operator->continuePlanned($row, $run->payload['snapshot']['members']);
