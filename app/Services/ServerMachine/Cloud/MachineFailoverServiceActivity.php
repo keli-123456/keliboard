@@ -32,6 +32,8 @@ final class MachineFailoverServiceActivity
             $runs = array_filter($chosen, fn ($row) => $row->mode === $mode);
             if (!$runs) continue;
             $runIds = array_column($runs, 'id');
+            $progress = $mode === 'native' ? app(MachineCandidateProgress::class)->read(array_column(
+                array_filter($runs, fn ($run) => in_array($run->status, ['running', 'cancelled'], true)), 'id')) : [];
             $phases = DB::table('v2_machine_failover_' . $memberTable)->whereIn($key, $runIds)->select($key, 'phase')
                 ->selectRaw('count(*) as amount, max(updated_at) as last_change')->groupBy($key, 'phase')->get()->groupBy($key);
             $stopping = $mode === 'native' && Schema::hasTable('v2_machine_failover_runtime')
@@ -44,9 +46,12 @@ final class MachineFailoverServiceActivity
                 $stopAt = (int) ($stopping[$run->id] ?? 0);
                 $summaries[$service] = ['mode' => $mode, 'status' => $run->status === 'running' && $stopAt > 0 ? 'stopping' : $run->status,
                     'service_revision' => (int) $run->service_revision,
-                    'phase' => $run->status === 'running' && !$stopAt && is_string($phase) && preg_match('/^[a-z_]{1,32}$/D', $phase) ? $phase : null,
+                    'phase' => $run->status === 'running' && !$stopAt && is_string($phase) && preg_match('/^[a-z][a-z0-9_]{0,31}$/D', $phase) ? $phase : null,
                     'done' => (int) $closed->sum('amount'), 'total' => (int) $rows->sum('amount'),
                     'updated_at' => max((int) $run->created_at, (int) $run->updated_at, (int) $rows->max('last_change'), $stopAt)];
+                if (!$stopAt && $summaries[$service]['total'] === 1 && isset($progress[$run->id])) {
+                    $summaries[$service]['candidate'] = reset($progress[$run->id]);
+                }
             }
         }
         return $summaries;

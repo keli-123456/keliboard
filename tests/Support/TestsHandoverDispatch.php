@@ -2634,13 +2634,33 @@ trait TestsHandoverDispatch
         $tick = fn () => $this->operatorTick(['id' => $run->id]);
         $row = DB::table(MachineFailoverServiceAuto::TABLE)->sole();
         $next = fn ($row) => \App\Services\ServerMachine\Cloud\MachinePlannedRetry::next($row, $run->payload['snapshot']['members']);
+        $progress = function () use ($run) {
+            $steps = app(\App\Services\ServerMachine\Cloud\MachineCandidateProgress::class)->read([$run->id], true);
+            return array_values($steps[$run->id])[0];
+        };
         $report(-10); $report(-9); $tick();
+        self::assertSame(2, $progress()['reports']);
         $report(-8); $tick();
+        self::assertSame(3, $progress()['reports']);
+        self::assertSame('round_failed', $progress()['probe']);
+        self::assertSame(0, $progress()['reachable']);
+        self::assertSame(1, $progress()['failed_rounds']);
+        $activity = app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceActivity::class)->overview([$id])[$id];
+        self::assertSame('checking_ipv4', $activity['phase']);
+        $list = $activity['candidate'];
+        self::assertSame(3, $list['reports']);
+        self::assertArrayNotHasKey('attempt', $list);
+        self::assertStringNotContainsString($task->installation_id, json_encode($list));
         $report(-2); $tick(); $tick();
+        self::assertSame(1, $progress()['absences']);
+        self::assertNull($progress()['retry_at']);
         self::assertNull($next($row));
         self::assertNotNull(Grant::query()->sole()->writer_slot);
         $this->retryClock->at += 10;
         self::assertSame('cancelled', $tick()['status']);
+        self::assertSame(2, $progress()['absences']);
+        self::assertSame($base + 70, $progress()['retry_at']);
+        self::assertNull($progress()['next']);
         self::assertNull($next($row));
         $this->retryClock->at += 59;
         self::assertNull($next($row));
@@ -2648,6 +2668,7 @@ trait TestsHandoverDispatch
         self::assertSame($run->id, $next($row)['parent']);
         if ($cancel) {
             $auto->configure($id, $revision, 1, false, $admin);
+            self::assertNull($progress()['retry_at']);
             self::assertNull($next(DB::table(MachineFailoverServiceAuto::TABLE)->sole()));
             config(['machine_failover.manual_record_enrollment_scopes' => $manualScopes]);
             $auto->configure($id, $revision, 2, true, $admin);
@@ -2669,6 +2690,8 @@ trait TestsHandoverDispatch
         $operator->continuePlanned($row, $run->payload['snapshot']['members']);
         self::assertSame(1, Grant::query()->whereNotNull('writer_slot')->count());
         $second = Execution::query()->where('status', 'running')->sole();
+        self::assertSame($second->id, $progress()['next']);
+        self::assertNull($progress()['retry_at']);
         self::assertSame($new->id, $second->payload['release']['id']);
         self::assertNotSame($new->id, $run->payload['release']['id']);
         $this->release = $new;

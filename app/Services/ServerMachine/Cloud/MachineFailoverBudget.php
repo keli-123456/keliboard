@@ -102,15 +102,17 @@ class MachineFailoverBudget
         $this->registry->actor($admin); if (!$this->available()) throw new CloudException('migration_required');
         $run = Execution::query()->findOrFail($id);
         $members = ExecutionMember::query()->where('execution_id', $id)->get();
+        $progress = app(MachineCandidateProgress::class)->read([$id], true)[$id] ?? [];
         $review = app(MachineFailoverReview::class);
         return ['id' => $id, 'service_id' => $run->service_id, 'service_revision' => $run->service_revision, 'status' => $run->status,
-            'workflow' => MachineFailoverWorkflow::forRun($run),
+            'server_time' => time(), 'workflow' => MachineFailoverWorkflow::forRun($run),
             'protocol_verification_required' => MachineFailoverWorkflow::forRun($run) === MachineFailoverWorkflow::PROTOCOL,
             'execution_enabled' => false, 'automatic_rotation' => false, 'dns_cutover' => false, 'cloud_writes' => 0,
             'runtime' => app(MachineFailoverRunner::class)->view($run),
-            'members' => $members->map(function ($member) use ($review) {
+            'members' => $members->map(function ($member) use ($review, $progress) {
                 $name = MachineFailoverMember::query()->whereKey($member->member_id)->value('name');
                 return $member->only(['id', 'member_id', 'policy_id', 'policy_revision', 'phase']) + ['name' => $name,
+                    'progress' => $progress[$member->id] ?? null,
                     'reason' => $this->replacementReason($member->reason, $member->payload['replacement_diagnostic'] ?? null),
                     'replacement_diagnostic' => CloudException::safeReplacementDiagnostic($member->payload['replacement_diagnostic'] ?? null),
                     'review' => $review->summary($member->id, null),
