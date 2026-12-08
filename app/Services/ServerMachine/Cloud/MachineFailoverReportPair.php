@@ -45,15 +45,15 @@ final class MachineFailoverReportPair
     }
 
     // This path can explain an extra identity, never grant access to its reports.
-    public static function expiredReporter(ServerMachine $machine, int $service, Collection $known, string $installation): bool
+    public static function inactiveReporter(ServerMachine $machine, int $service, Collection $known, string $installation): bool
     {
         return self::sharedIdentity($machine, $service, $known, true)?->reporter() === $installation;
     }
 
-    private static function sharedIdentity(ServerMachine $machine, int $service, Collection $known, bool $expired): ?self
+    private static function sharedIdentity(ServerMachine $machine, int $service, Collection $known, bool $inactive): ?self
     {
         if (!Schema::hasTable((new Grant())->getTable())) return null;
-        $pair = self::bound($machine, $expired);
+        $pair = self::bound($machine, $inactive);
         if (!$pair || $pair->service !== $service) return null;
         $source = $known->firstWhere('id', $pair->sourceId);
         if (!$source?->resource_id || $source->status !== 'active' || $source->active_policy_id !== $pair->policy
@@ -63,7 +63,7 @@ final class MachineFailoverReportPair
         if (count($ips) !== 1) return null;
         foreach ($known as $instance) {
             if ($instance->ip !== $ips[0] && $instance->installation_id !== $pair->reporter()) continue;
-            if ($expired) return null;
+            if ($inactive) return null;
             // Acceptance may already have materialized this exact candidate.
             if (!in_array($instance->status, ['candidate', 'ready'], true) || $instance->active_policy_id !== null
                 || $instance->task_id !== $pair->candidate->id || $instance->policy_id !== $pair->policy
@@ -84,20 +84,21 @@ final class MachineFailoverReportPair
         return $this->reports(array_intersect_key($read(), [$this->reporter() => true]));
     }
 
-    private static function bound(ServerMachine $machine, bool $expired = false): ?self
+    private static function bound(ServerMachine $machine, bool $inactive = false): ?self
     {
         if (!MachineFailoverOperatorPermit::enabled() || !$machine->is_active) return null;
         $now = time();
         $grants = Grant::query()->useWritePdo()->whereNotNull('writer_slot')->whereNull('released_at')
             ->whereNotNull('execution_id')->whereIn('service_id', ConfiguredMember::query()
                 ->select('service_id')->where('machine_id',$machine->id)->where('enabled',true))
-            ->when(!$expired, fn ($q) => $q->whereNull('revoked_at')->where('expires_at', '>', $now))
+            ->when(!$inactive, fn ($q) => $q->whereNull('revoked_at')->where('expires_at', '>', $now))
             ->where('issued_at', '<=', $now)->limit(2)->get();
         $grant = $grants->first();
         if ($grants->count() !== 1 || !MachineFailoverPool::valid($grant)
             || !MachineFailoverOperatorPermit::issuedForOperator($grant)) return null;
         $run = Execution::query()->useWritePdo()->find($grant->execution_id);
-        if (!$run || !MachineFailoverOperatorPermit::matches($run) || ($run->deadline_at <= $now) !== $expired
+        $review = $inactive && $run?->status === 'needs_review';
+        if (!$run || !MachineFailoverOperatorPermit::matches($run) || (!$review && ($run->deadline_at <= $now) !== $inactive)
             || $run->admin_id !== $grant->admin_id || $run->service_id !== $grant->service_id
             || $run->service_revision !== $grant->service_revision || !hash_equals($grant->context_hash, $run->context_hash)
             || ($run->payload['handover_grant_id'] ?? null) !== $grant->id
@@ -105,20 +106,26 @@ final class MachineFailoverReportPair
             || !MachineIntentJson::same($run->payload['release'] ?? [], $grant->release)) return null;
         $runtime = Runtime::query()->useWritePdo()->find($run->id);
         if (!$runtime) return null;
-        $stopped = $expired && $run->status === 'stopped';
-        if ($stopped) {
+        $stopped = $inactive && $run->status === 'stopped';
+        if ($review) {
+            if ($runtime->state !== 'finished' || $runtime->stop_requested_at !== null
+                || $runtime->lease_until !== null || $runtime->ticket_hash !== null) return null;
+        } elseif ($stopped) {
             if ($runtime->state !== 'stopped' || !$runtime->stop_requested_at || $runtime->lease_until !== null
                 || $runtime->reason !== 'deadline') return null;
         } elseif ($run->status !== 'running') return null;
         elseif ($runtime->stop_requested_at !== null) {
-            if (!$expired || $runtime->state !== 'stopping' || $runtime->reason !== 'deadline') return null;
+            if (!$inactive || $runtime->state !== 'stopping' || $runtime->reason !== 'deadline') return null;
         } elseif (!in_array($runtime->state, ['queued','processing','idle'], true)) return null;
         $members = Member::query()->useWritePdo()->where('execution_id', $run->id)->limit(2)->get();
         $member = $members->first();
         if ($members->count() !== 1 || !$member?->attempt_id || ($member->payload['agent_only'] ?? false) !== true
-            || ($member->payload['planned'] ?? false) !== true
-            || ($stopped ? $member->phase !== 'retained' || $member->reason !== 'deadline'
-                : in_array($member->phase, ['cancelled', 'retained', 'needs_review', 'completed'], true))) return null;
+            || ($member->payload['planned'] ?? false) !== true) return null;
+        if ($review) {
+            if ($member->phase !== 'needs_review'
+                || !in_array($member->reason, ['provider_unavailable', 'provider_rate_limited', 'rate_limited'], true)) return null;
+        } elseif ($stopped ? $member->phase !== 'retained' || $member->reason !== 'deadline'
+            : in_array($member->phase, ['cancelled', 'retained', 'needs_review', 'completed'], true)) return null;
         if (!ConfiguredMember::query()->useWritePdo()->whereKey($member->member_id)->where([
             'service_id' => $run->service_id, 'machine_id' => $machine->id, 'enabled' => true,
             'policy_id' => $member->policy_id, 'policy_revision' => $member->policy_revision,
@@ -148,12 +155,23 @@ final class MachineFailoverReportPair
             || !is_string($grant->release['version'] ?? null)
             || !preg_match('/^[a-f0-9]{64}$/D', $grant->release['binary_sha256'] ?? '')
             || !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task)) return null;
-        if ($expired && ($run->deadline_at > $grant->expires_at || $task->dispatched_at > $run->deadline_at
+        if ($inactive && ($run->deadline_at > $grant->expires_at || $task->dispatched_at > $run->deadline_at
             || $task->request_key !== hash('sha256', $run->admin_id . ':' . $attempt->request_id)
             || !MachineProvisionProviders::validInstanceId($task->payload['plan']['provider'] ?? 'linode', $task->external_id)
             || $task->external_id === ($sourceEvidence['task']['external_id'] ?? null)
-            || array_intersect(['instance_id', 'transition_id', 'candidate_retry', 'native_completion'], array_keys($attempt->payload))
+            || array_intersect(['instance_id', 'transition_id', 'native_completion'], array_keys($attempt->payload))
             || !empty($attempt->payload['dns_set_runs']))) return null;
+        if ($inactive && ($review || array_key_exists('candidate_retry', $attempt->payload))) {
+            // A failed read before DELETE cannot turn this reporter into a third source.
+            $journal = $attempt->payload['candidate_retry'] ?? [];
+            if (!is_array($journal) || ($journal['state'] ?? null) !== 'observing'
+                || array_intersect(['delete_dispatched_at', 'absent_at', 'confirmed_at', 'seal'], array_keys($journal))
+                || $task->bootstrap_state !== 'succeeded' || $task->bootstrap_at < $task->dispatched_at) return null;
+            if ($review && ($attempt->status !== 'dispatched' || $task->status !== 'waiting_ipv4_probe'
+                || !in_array($journal['source_ip'] ?? null, $task->public_ips ?? [], true)
+                || !is_int($journal['threshold'] ?? null) || $journal['threshold'] < 2
+                || ($journal['failures'] ?? 0) !== $journal['threshold'])) return null;
+        }
         $ipv4 = MachineEntryProbe::publicIp($sourceEvidence['addresses']['A'] ?? null);
         if ($ipv4 === null || str_contains($ipv4, ':')) return null;
         return new self($source, $task, $ipv4, $grant->release, $run->service_id, $member->policy_id, $sourceId);

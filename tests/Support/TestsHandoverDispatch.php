@@ -1738,21 +1738,34 @@ trait TestsHandoverDispatch
         self::assertCount(1, $this->posts);
     }
 
-    public function test_planned_shared_expired_candidate_is_identity_only_during_and_after_stop(): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    public function test_planned_shared_expired_candidate_is_identity_only_during_and_after_stop(bool $review): void
     {
-        [$source, $machine, $task, $run] = $this->plannedOverlapFixture();
+        [$source, $machine, $task, $run] = $this->plannedOverlapFixture($review);
         $peer = $this->addOverlapPeer($source, $run);
         DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id' => $run->service_id, 'enabled' => true,
             'generation' => 1, 'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id, 'changed_at' => time()-60]);
         $redis = $this->overlapRedis();
         $primary = MachineOwnedInstance::where('task_id', $source['source']->id)->sole();
         $ids = [$primary->installation_id, $peer->installation_id, $task->installation_id];
-        // An already dispatched task predates the new per-task snapshot.
-        $payload = $task->payload;
-        unset($payload['agent_release']);
-        $task->fill(['payload' => $payload])->save();
-        $run->fill(['deadline_at' => time()])->save();
-        Grant::query()->where('execution_id', $run->id)->update(['expires_at' => time()]);
+        if ($review) {
+            $step = Member::where('execution_id', $run->id)->sole();
+            $attempt = Attempt::findOrFail($step->attempt_id);
+            $journal = ['state'=>'observing', 'failures'=>2, 'threshold'=>2, 'source_ip'=>$task->public_ips[0]];
+            $attempt->fill(['status'=>'dispatched', 'payload'=>['candidate_retry'=>$journal]+$attempt->payload])->save();
+            $task->fill(['status'=>'waiting_ipv4_probe'])->save();
+            $step->fill(['phase'=>'needs_review','reason'=>'provider_unavailable'])->save();
+            $run->fill(['status'=>'needs_review'])->save();
+            Runtime::whereKey($run->id)->update(['state'=>'finished','ticket_hash'=>null,'lease_until'=>null]);
+        } else {
+            // An already dispatched task predates the new per-task snapshot.
+            $payload = $task->payload;
+            unset($payload['agent_release']);
+            $task->fill(['payload' => $payload])->save();
+            $run->fill(['deadline_at' => time()])->save();
+            Grant::query()->where('execution_id', $run->id)->update(['expires_at' => time()]);
+        }
         $check = function () use ($machine, $redis, $ids, $primary, $peer, $task) {
             MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
             self::assertSame($ids, MachineFailoverReportConflict::pair($redis, $machine->id));
@@ -1772,6 +1785,21 @@ trait TestsHandoverDispatch
             self::assertSame([], $read());
         };
         $check();
+        if ($review) {
+            $run->fill(['deadline_at'=>time()])->save();
+            Grant::where('execution_id',$run->id)->update(['expires_at'=>time()]);
+            $check();
+            self::assertNotNull(Grant::where('execution_id',$run->id)->sole()->writer_slot);
+            self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, [...$ids, str_repeat('8', 32)]));
+            $step->fill(['reason'=>'ownership_mismatch'])->save();
+            self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, $ids));
+            $step->fill(['reason'=>'provider_unavailable'])->save();
+            $attempt->fill(['payload'=>['candidate_retry'=>$journal+['delete_dispatched_at'=>time()]]+$attempt->payload])->save();
+            self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, $ids));
+            self::assertCount(1, $this->posts);
+            self::assertSame(0, $this->candidateDeletes);
+            return;
+        }
         $lock = \Illuminate\Support\Facades\Cache::lock('machine-native:run:' . $run->id, 120);
         self::assertTrue($lock->get());
         try {

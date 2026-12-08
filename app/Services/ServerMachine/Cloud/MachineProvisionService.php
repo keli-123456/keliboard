@@ -252,7 +252,8 @@ class MachineProvisionService
             $task = Task::query()->find($id);
             if (!$task || in_array($task->status, Task::TERMINAL, true) || $task->next_check_at > time()) return;
             // Once a delete was journalled even a late healthy report must not promote this candidate.
-            if (app(MachineCandidateRetry::class)->pendingChild($task)) return;
+            $retry = app(MachineCandidateRetry::class);
+            if ($retry->pendingChild($task)) return;
             if (!app(MachineFailoverRunner::class)->workerOwns($task)) return;
             $phase = 'admission';
             try {
@@ -263,9 +264,12 @@ class MachineProvisionService
                     $reason = !$task->dispatched_at ? 'deadline' : ($task->external_id ? 'reports_timeout' : 'create_not_resolved');
                     $this->move($task, $task->dispatched_at ? 'needs_review' : 'failed', $reason); return;
                 }
+                if ($retry->preflightDeferred($task->payload['auto_candidate_cleanup'] ?? [])) return;
                 if (isset($task->payload['coordinated_attempt'])) app(MachineFailoverNativeBridge::class)->assertTask($task);
-                if (isset($task->payload['coordinated_attempt']) && app(MachineCandidateRetry::class)->pending(
-                    \App\Models\MachineFailoverAttempt::query()->findOrFail($task->payload['coordinated_attempt']))) return;
+                if (isset($task->payload['coordinated_attempt'])) {
+                    $attempt = \App\Models\MachineFailoverAttempt::query()->findOrFail($task->payload['coordinated_attempt']);
+                    if ($retry->pending($attempt) || $retry->preflightDeferred($attempt->payload['candidate_retry'] ?? [])) return;
+                }
                 if ($task->replacement_id) app(MachineReplacementService::class)->assertDispatch($task);
                 if ($readbackOnly && (!$task->dispatched_at || !$task->external_id || !$task->provider_created_at)) throw new CloudException('readback_identity_required');
                 $account = MachineCloudAccount::query()->find($task->account_id);

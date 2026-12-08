@@ -255,6 +255,98 @@ trait TestsCandidateRetry
         $this->assertSame(1, $this->candidateDeletes); $this->assertCount(1, $this->posts);
     }
 
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    public function test_candidate_retry_preflight_outage_waits_on_the_same_task_before_one_delete(bool $atDelete): void
+    {
+        $run = $this->retryFixture();
+        $task = $this->task();
+        $start = $this->retryClock->at;
+        $calls = 0;
+        $failure = function () use (&$calls) {
+            if (++$calls === 1) throw new CloudException('provider_unavailable');
+        };
+        if ($atDelete) $this->onBeforeCleanupDelete = $failure;
+        else $this->onCleanupRead = $failure;
+        $run = $this->candidateSample($run, $start - 10);
+        $run = $this->candidateSample($run, $start - 5);
+        $journal = Attempt::sole()->payload['candidate_retry'];
+        self::assertSame('running', $run['status']);
+        self::assertSame('provider_unavailable', $journal['first_error']);
+        self::assertSame($start+20, $journal['next_check_at']);
+        self::assertArrayNotHasKey('delete_dispatched_at', $journal);
+        self::assertTrue(\Illuminate\Support\Facades\DB::table('v2_machine_provision_step')->where(['task_id'=>$task->id,
+            'state'=>$atDelete ? 'cleanup_delete_check' : 'cleanup_instance_check', 'reason'=>'provider_unavailable'])->exists());
+        $this->retryClock->at += 19;
+        $this->advance($run);
+        self::assertSame(1, $calls);
+        self::assertSame(0, $this->candidateDeletes);
+        $this->retryClock->at++;
+        $run = $this->candidateSample($run, $start);
+        self::assertSame('confirming_candidate_cleanup', $run['members'][0]['phase'], json_encode($run));
+        $this->cleanupConfirmed($run);
+        self::assertSame($task->id, $this->task()->id);
+        self::assertSame(1, $this->candidateDeletes);
+        self::assertCount(1, $this->posts);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    public function test_candidate_retry_preflight_respects_provider_delay_and_rechecks_health(bool $dns): void
+    {
+        $run = $this->retryFixture();
+        $start = $this->retryClock->at;
+        $reads = 0;
+        $failure = function () use (&$reads, $dns) {
+            $reads++;
+            if ($dns) throw new \App\Services\ServerMachine\Dns\DnsRequestFailure('provider_rate_limited', 200);
+            throw new \App\Services\ServerMachine\Cloud\CloudRequestFailure([
+                'code'=>'provider_rate_limited', 'cooldown_seconds'=>200]);
+        };
+        if ($dns) $this->onBeforeCleanupDelete = $failure;
+        else $this->onCleanupRead = $failure;
+        $run = $this->candidateSample($run, $start-10);
+        $run = $this->candidateSample($run, $start-5);
+        self::assertSame($start+200, Attempt::sole()->payload['candidate_retry']['next_check_at']);
+        $this->retryClock->at += 199;
+        $this->advance($run);
+        $this->retryClock->at++;
+        $this->candidateSample($run, $start, 'healthy');
+        self::assertSame(1, $reads);
+        self::assertSame(0, Attempt::sole()->payload['candidate_retry']['failures']);
+        self::assertSame(0, $this->candidateDeletes);
+        self::assertCount(1, $this->posts);
+    }
+
+    public function test_candidate_retry_preflight_cannot_follow_a_changed_instance_id(): void
+    {
+        $run = $this->retryFixture();
+        $this->cleanupReadError = true;
+        $start = $this->retryClock->at;
+        $run = $this->candidateSample($run, $start-10);
+        $run = $this->candidateSample($run, $start-5);
+        $this->cleanupReadError = false;
+        $this->task()->fill(['external_id'=>'99998765'])->save();
+        $this->retryClock->at += 20;
+        $run = $this->advance($run);
+        self::assertSame('needs_review', $run['status']);
+        self::assertSame('candidate_cleanup_identity_changed', $run['members'][0]['reason']);
+        self::assertSame(0, $this->candidateDeletes);
+        self::assertCount(1, $this->posts);
+    }
+
+    public function test_candidate_retry_preflight_permission_denial_is_not_retried(): void
+    {
+        $run = $this->retryFixture();
+        $this->onCleanupRead = fn () => throw new CloudException('provider_forbidden');
+        $run = $this->candidateSample($run, time()-10);
+        $run = $this->candidateSample($run, time()-5);
+        self::assertSame('needs_review', $run['status']);
+        self::assertArrayNotHasKey('next_check_at', Attempt::sole()->payload['candidate_retry']);
+        self::assertSame(0, $this->candidateDeletes);
+    }
+
     public function test_candidate_retry_rate_limit_defers_readback_without_recreating(): void
     {
         $run = $this->cleanupStarted(); $reads = 0;

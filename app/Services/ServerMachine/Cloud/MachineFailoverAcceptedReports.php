@@ -105,7 +105,7 @@ final class MachineFailoverAcceptedReports
         if (count($extra) > 1) return null;
         if ($extra && $extra[0] !== $pair?->reporter()) {
             if ($pair || !$automatic) return null;
-            if (!MachineFailoverReportPair::expiredReporter($machine, $service, $known, $extra[0])
+            if (!MachineFailoverReportPair::inactiveReporter($machine, $service, $known, $extra[0])
                 && !app(MachineCandidateRetry::class)->recentlyCleaned($machine, $service, $extra[0])) return null;
         }
         if (!$automatic && !$pair) {

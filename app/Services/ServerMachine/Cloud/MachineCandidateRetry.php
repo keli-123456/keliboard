@@ -11,6 +11,8 @@ use App\Models\MachineProvisionTask as Task;
 use App\Models\ServerMachine;
 use App\Services\ServerMachine\MachineAddressInventory;
 use App\Services\ServerMachine\MachineEntryProbe;
+use App\Services\ServerMachine\Dns\DnsException;
+use App\Services\ServerMachine\Dns\DnsRequestFailure;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +23,7 @@ class MachineCandidateRetry
 {
     private const KEY = 'candidate_retry';
     private const READBACK_GAP = 10;
+    private const RETRYABLE_READ_ERRORS = ['provider_unavailable', 'provider_rate_limited', 'rate_limited'];
 
     // These runs end at confirmed cleanup; another creation requires a new intent.
     public static function closeoutKey(Execution $run, Member $member): ?string
@@ -69,6 +72,37 @@ class MachineCandidateRetry
     public function pendingChild(Task $task): bool
     {
         return isset($task->payload['auto_candidate_cleanup']['delete_dispatched_at']);
+    }
+
+    public function preflightDeferred(array $journal): bool
+    {
+        return ($journal['state'] ?? null) === 'observing' && !isset($journal['delete_dispatched_at'])
+            && ($journal['next_check_at'] ?? 0) > $this->clock();
+    }
+
+    // Only before the adapter's dispatch boundary. Never undo an uncertain DELETE.
+    private function deferRead(?Attempt $attempt, Task $task, array $observed, CloudException|DnsException $error, string $stage): string
+    {
+        $reason = $error->getMessage();
+        if (!self::retryableRead($error)) throw $error;
+        $delay = match (true) {
+            $error instanceof CloudRequestFailure => (int) ($error->decision['cooldown_seconds'] ?? 0),
+            $error instanceof DnsRequestFailure => $error->retryAfterSeconds,
+            default => 0,
+        };
+        $observed['first_error'] ??= $reason;
+        $observed['identity'] = $this->identity($task);
+        $observed['next_check_at'] = $this->clock() + max($delay, $reason === 'provider_unavailable' ? 20 : 120);
+        $this->save($attempt, $task, $observed);
+        DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $task->id,
+            'state' => $stage, 'reason' => $reason, 'created_at' => $this->clock()]);
+        return 'checking_ipv4';
+    }
+
+    private static function retryableRead(CloudException|DnsException $error): bool
+    {
+        return in_array($error->getMessage(), self::RETRYABLE_READ_ERRORS, true)
+            && (!$error instanceof DnsRequestFailure || $error->retryable);
     }
 
     // Even services with spare parallel capacity must not create through an uncertain DELETE.
@@ -170,12 +204,21 @@ class MachineCandidateRetry
             }
             if (!isset($journal['delete_dispatched_at'])) {
                 if ($task->status !== 'waiting_ipv4_probe' || $task->bootstrap_state !== 'succeeded') return null;
+                if ($this->preflightDeferred($journal) || ($task->next_check_at > $this->clock()
+                    && in_array($task->reason, self::RETRYABLE_READ_ERRORS, true))) return 'checking_ipv4';
+                unset($journal['next_check_at']);
                 $journal = $this->observe($journal, $task, $run, $policy);
                 $this->save($attempt, $task, $journal);
                 if (($journal['failures'] ?? 0) < ($journal['threshold'] ?? PHP_INT_MAX)) return null;
-                if ($attempt) app(MachineFailoverNativeBridge::class)->assertDns($task, false);
                 $client = app(MachineCandidateCleanupClient::class);
-                $snapshot = $client->inspect($task);
+                $stage = 'cleanup_source_check';
+                try {
+                    if ($attempt) app(MachineFailoverNativeBridge::class)->assertDns($task, false);
+                    $stage = 'cleanup_instance_check';
+                    $snapshot = $client->inspect($task);
+                } catch (CloudException|DnsException $error) {
+                    return $this->deferRead($attempt, $task, $journal, $error, $stage);
+                }
                 if ($snapshot === null) throw new CloudException('candidate_cleanup_identity_missing');
                 if (!MachineIntentJson::same($this->identity($task), $this->identity($task->fresh())))
                     throw new CloudException('candidate_cleanup_identity_changed');
@@ -208,9 +251,11 @@ class MachineCandidateRetry
                     // The adapter could not enter its identity lock: no DELETE was sent.
                     $this->save($attempt, $task, $observed);
                     return 'checking_ipv4';
-                } catch (CloudException $error) {
+                } catch (CloudException|DnsException $error) {
                     $journal['first_error'] ??= $this->reason($error);
                     if (!$dispatchReady) {
+                        if (self::retryableRead($error))
+                            return $this->deferRead($attempt, $task, $observed, $error, 'cleanup_delete_check');
                         DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $task->id,
                             'state' => 'candidate_delete_aborted', 'reason' => $this->reason($error), 'created_at' => $this->clock()]);
                         $journal = ['state' => 'observing', 'failures' => 0, 'last_checked_at' => $journal['last_checked_at'],
@@ -318,7 +363,8 @@ class MachineCandidateRetry
         }
         return ['state' => 'observing', 'context' => $context, 'last_checked_at' => $at,
             'failures' => $continuous ? min($threshold, ($journal['failures'] ?? 0) + 1) : 1,
-            'threshold' => $threshold, 'source_ip' => $ips[0], 'probe_revision' => $config['revision']];
+            'threshold' => $threshold, 'source_ip' => $ips[0], 'probe_revision' => $config['revision']]
+            + array_intersect_key($journal, ['first_error'=>true]);
     }
 
     private function guard(?Attempt $attempt, Task $task, ?Member $member, ?Execution $run, Policy $policy): void
@@ -491,7 +537,7 @@ class MachineCandidateRetry
         return hash_hmac('sha256', 'candidate-cleanup-v1:' . MachineIntentJson::encode($journal), $key);
     }
 
-    private function reason(CloudException $error): string
+    private function reason(CloudException|DnsException $error): string
     {
         return preg_match('/^[a-z_]{1,60}$/D', $error->getMessage()) ? $error->getMessage() : 'candidate_cleanup_uncertain';
     }
