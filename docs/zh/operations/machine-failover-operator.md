@@ -4,7 +4,14 @@
 
 ## 独立持续采集
 
-启用服务自动检查时，另行托管常驻命令 `php artisan machines:collect-failover-sources`，参考 `docs/operations/keliboard-failover-collector.service`。它与工作器使用同版代码、配置和上报读取通道，但进程、资源限额和重启策略独立。不取单、不发工作器心跳、不访问云商或 DNS，不依赖执行租约。`--once` 仅运行一轮到期采集，仍会写入观测，不是只读预检。
+启用服务自动检查时单独托管 `machines:collect-failover-sources`。Docker 用独立项目 `docs/operations/compose.failover-collector.yaml`；非容器宿主可用 `docs/operations/keliboard-failover-collector@.service`（二选一，不同时运行）。仅更新 Web 或执行工作器时不操作该项目、实例、镜像或版本目录，不挂载工作器的 `current`、`app`、`vendor` 或单文件覆盖。采集器不取单、不发工作器心跳、不访问云商或 DNS，不依赖执行租约。`--once` 会写入观测，不是只读预检。
+
+**独立版本的准备与撤回**
+
+1. 在发布暂存区准备采集器**实际可见**的完整代码（包括已批准的单文件覆盖、Composer 依赖、包发现清单及本版 `scripts/start-failover-collector.sh`），与原运行视图逐项核对。不要直接使用工作器底层目录或未经比对的 Git 归档。准备经过审核的完整 SHA-256 清单（UTF-8、LF，每行 `<哈希>  <相对路径>`）。只含运行代码；不要复制环境文件、配置缓存、日志、数据库、私密配置或套接字。需要绑定的私有资源不纳入代码包。
+2. 在受信任的 root 管理目录，以 Python 3.11+ 执行 `python3 scripts/assemble-collector-release.py EFFECTIVE_CODE_DIR MANIFEST /opt/keliboard-failover-collector/releases`。最后一个目录须已存在且不可由运行用户写入。生成的目录名是清单 SHA-256。文件独立复制并逐项校验；缺件、摘要不符或同名版本已存在均不覆盖。保留上一份完整版本。
+3. Compose 固定 `COLLECTOR_RELEASE` 和本地 `COLLECTOR_IMAGE` 摘要，单独只读挂原有受限配置缓存和套接字目录。不沿用含共享代码挂载的 override。不使用 Web/工作器的项目名。systemd 替代方式以清单摘要为实例名，`collector.env` 指定为该物理路径生成的绝对 `APP_CONFIG_CACHE`，不得覆盖版本、代码路径或状态目录。启动前确认挂载源、缓存内路径、上报和数据库权限均匹配采集器，不扩大授权。
+4. 只在单独批准的采集器发布中停旧启新，避免双采集；不要原地交换其子目录。启动器先验清单及文件，再启动 PHP；运行中仍逐轮检查采集代码变更。若不兼容或采集中断，只停止新采集器，用保留的旧版本、镜像、配置和挂载恢复唯一实例，不回放、不清库。后续只发 Web/工作器时，采集器 ID、启动时间、重启计数和挂载应不变，并以成员各自的自然入库间隔复核。若发布依赖不兼容的协议、表结构或授权规则，必须单独评估配套升级，不能靠悄悄切换共享目录生效。
 
 上线前先验证采集进程可按策略区分同一面板机器上的多个安装身份；连续核对各成员的 `observed_at` 和探测时间 `checked_at`，不要用工作器心跳、服务 `last_checked_at` 或执行票据代替。只有新探测才累计失败。旧定时器的 `--observe-admitted` 不再负责已开启自动检查的服务。执行工作器不再兜底采样，切换时必须配套运行独立采集器；回退时恢复旧工作器与定时器后撤下独立进程，不清历史或队列。
 

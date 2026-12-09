@@ -15,8 +15,7 @@ final class CollectMachineFailoverSources extends Command
     protected $signature = 'machines:collect-failover-sources {--once}';
     protected $description = 'Sample registered failover sources independently of the execution queue';
 
-    // The collector and execution worker share a read-only code tree, not a PHP
-    // process. A pool rollout must not leave the collector on old grant rules.
+    // Watch the collector's own mounted release. Worker-only rollouts do not change this view.
     private function samplingRevision(): array
     {
         $hashes = [];

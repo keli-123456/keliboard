@@ -1,0 +1,29 @@
+[Unit]
+Description=Keliboard continuous failover source collection (no queue consumer)
+StartLimitIntervalSec=120
+StartLimitBurst=5
+ConditionPathExists=/etc/keliboard-failover/collector.env
+
+[Service]
+Type=exec
+User=keliboard-failover
+Group=keliboard-failover
+WorkingDirectory=/opt/keliboard-failover-collector/releases/%i
+BindReadOnlyPaths=/opt/keliboard-failover-collector/releases/%i
+EnvironmentFile=/etc/keliboard-failover/collector.env
+Environment=APP_SERVICES_CACHE=/var/lib/keliboard-failover-collector/services.php
+Environment=LARAVEL_STORAGE_PATH=/var/lib/keliboard-failover-collector
+ExecStart=/usr/bin/env COLLECTOR_RELEASE=%i /bin/sh scripts/start-failover-collector.sh
+CPUQuota=25%
+MemoryMax=192M
+MemorySwapMax=0
+OOMPolicy=stop
+TasksMax=8
+TimeoutStopSec=10s
+Restart=always
+RestartSec=1s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+StateDirectory=keliboard-failover-collector
+UMask=0077

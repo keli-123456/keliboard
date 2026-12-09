@@ -2123,6 +2123,92 @@ trait TestsHandoverDispatch
         }
     }
 
+    public function test_pinned_collector_keeps_both_members_sampling_across_worker_and_web_rollout(): void
+    {
+        $compose = \Symfony\Component\Yaml\Yaml::parseFile(base_path('docs/operations/compose.failover-collector.yaml'));
+        self::assertSame(['collector'], array_keys($compose['services']));
+        $service = $compose['services']['collector'];
+        self::assertTrue($service['read_only']);
+        self::assertSame(['/www', '/run/keli-failover-operator-config/config.php', '/run/keli-failover-operator'],
+            array_column($service['volumes'], 'target'));
+        foreach ($service['volumes'] as $mount) {
+            self::assertTrue($mount['read_only']);
+            self::assertFalse($mount['bind']['create_host_path']);
+        }
+        self::assertStringStartsWith('/opt/keliboard-failover-collector/releases/${COLLECTOR_RELEASE:?', $service['volumes'][0]['source']);
+
+        [$source, , , $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        $peerTask = Task::findOrFail($peer->task_id);
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => $seed->evidence + ['initial_source_verified' => true]])->save();
+        (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
+        $base = time() + 10;
+        DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id' => $run->service_id, 'enabled' => true,
+            'generation' => 1, 'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id,
+            'changed_at' => $base-60, 'check_interval_seconds' => 5]);
+        $command = app(\App\Console\Commands\CollectMachineFailoverSources::class);
+        $command->setLaravel(app());
+        $tester = new \Symfony\Component\Console\Tester\CommandTester($command);
+        $appPath = app_path();
+        $root = sys_get_temp_dir().'/collector-'.Str::uuid();
+        $cloud = 'Services/ServerMachine/Cloud';
+        $changed = "$cloud/MachineFailoverObserver.php";
+        $pinned = "$root/collector/releases/r1/app";
+        $step = -1;
+        $active = true;
+        try {
+            foreach ([$pinned, "$root/web", "$root/worker", "$root/web-next", "$root/worker-next"] as $path) {
+                mkdir("$path/$cloud", 0755, true);
+                foreach ((new \ReflectionMethod($command, 'samplingRevision'))->invoke($command) as $name => $hash) {
+                    $file = "$cloud/MachineFailover{$name}.php";
+                    self::assertTrue(copy("$appPath/$file", "$path/$file"));
+                }
+                if (str_ends_with($path, '-next')) file_put_contents("$path/$changed", "\n// next\n", FILE_APPEND);
+            }
+            app()->useAppPath($pinned);
+            $deadline = microtime(true) + 35;
+            DB::listen(function ($query) use (&$active, &$step, $deadline, $base, $root, $pinned, $changed, $source, $seed, $peer, $peerTask) {
+                if (!$active) return;
+                if (microtime(true) > $deadline) self::fail('Collector did not stop on its own code change');
+                if (!str_contains($query->sql, 'from "'.MachineFailoverServiceAuto::TABLE.'"')
+                    || !str_contains($query->sql, 'order by "service_id" asc')) return;
+                ++$step;
+                self::assertLessThanOrEqual(10, $step);
+                Carbon::setTestNow(Carbon::createFromTimestampUTC($base + $step));
+                if ($step === 3 || $step === 6) {
+                    $role = $step === 3 ? 'web' : 'worker';
+                    self::assertTrue(rename("$root/$role", "$root/$role-old"));
+                    self::assertTrue(rename("$root/$role-next", "$root/$role"));
+                    self::assertNotSame(hash_file('sha256', "$root/$role/$changed"), hash_file('sha256', "$pinned/$changed"));
+                }
+                if ($step % 5 === 0) {
+                    $this->report($source, $seed, $source['sourceIp'], true, $base+$step, true);
+                    $this->report($source, $peerTask, $peer->ip, true, $base+$step, true);
+                }
+                if ($step === 10) file_put_contents("$pinned/$changed", "\n// guarded change\n", FILE_APPEND);
+            });
+            self::assertSame(0, $tester->execute([]));
+            $active = false;
+            self::assertSame(10, $step);
+            self::assertSame('collector_source_changed', trim($tester->getDisplay()));
+            foreach (['123' => [$source['policy']->id, $seed], '1231' => [$peer->policy_id, $peerTask]] as $member => [$policy, $task]) {
+                $rows = DB::table('v2_machine_failover_observation')->where('policy_id', $policy)
+                    ->where('observed_at', '>=', $base)->orderBy('id')->get();
+                self::assertSame([$base, $base+5, $base+10], $rows->pluck('observed_at')->all(), (string) $member);
+                self::assertSame([$task->installation_id], $rows->pluck('installation_id')->unique()->values()->all());
+                self::assertSame(['healthy'], $rows->pluck('state')->unique()->values()->all());
+            }
+        } finally {
+            $active = false;
+            Carbon::setTestNow();
+            app()->useAppPath($appPath);
+            \Illuminate\Queue\Queue::createPayloadUsing(null);
+            (new \Illuminate\Filesystem\Filesystem())->deleteDirectory($root);
+        }
+    }
+
     public function test_collector_cli_without_a_consumer_owns_sampling_but_not_execution_tickets(): void
     {
         [$source, , $task, $run] = $this->plannedOverlapFixture();

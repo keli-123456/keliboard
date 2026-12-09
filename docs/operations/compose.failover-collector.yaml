@@ -1,0 +1,44 @@
+name: keliboard-failover-collector
+services:
+  collector:
+    container_name: keli-source-collector
+    image: ${COLLECTOR_IMAGE:?pin the installed PHP image by digest or image ID}
+    pull_policy: never
+    network_mode: host
+    user: "65086:65085"
+    working_dir: /www
+    read_only: true
+    entrypoint: ["/bin/sh", "/www/scripts/start-failover-collector.sh"]
+    restart: unless-stopped
+    stop_grace_period: 10s
+    pids_limit: 16
+    cpus: 0.25
+    mem_limit: 192m
+    memswap_limit: 192m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      options: {max-size: "2m", max-file: "2"}
+    environment:
+      COLLECTOR_RELEASE: ${COLLECTOR_RELEASE:?pin the collector manifest SHA-256}
+      APP_CONFIG_CACHE: /run/keli-failover-operator-config/config.php
+      APP_SERVICES_CACHE: /www/storage/services.php
+    volumes:
+      - type: bind
+        source: /opt/keliboard-failover-collector/releases/${COLLECTOR_RELEASE:?pin the collector manifest SHA-256}
+        target: /www
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${COLLECTOR_CONFIG_FILE:?existing approved config cache}
+        target: /run/keli-failover-operator-config/config.php
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${COLLECTOR_SOCKET_DIR:?existing restricted socket directory}
+        target: /run/keli-failover-operator
+        read_only: true
+        bind: {create_host_path: false}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /www/storage:rw,noexec,nosuid,size=16m,uid=65086,gid=65085
