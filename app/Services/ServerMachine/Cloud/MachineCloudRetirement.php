@@ -19,7 +19,6 @@ use App\Services\ServerMachine\Dns\DnsProviderClient;
 use App\Services\ServerMachine\Dns\MachineDnsRecordSetExecution;
 use App\Services\ServerMachine\MachineEntryProbe;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 
 final class MachineCloudRetirement
@@ -104,8 +103,7 @@ final class MachineCloudRetirement
         $this->checkWriters($r);
         $commitIntent();
         // An unknown outcome is not retryable. Subsequent sweeps only read the exact identity.
-        $response = Http::withToken($a->credentials['api_token'])->acceptJson()->withoutRedirecting()
-            ->connectTimeout(3)->timeout(5)->delete($url . $id);
+        $response = app(CloudEgressTransport::class)->account($a, 'DELETE', $url . $id);
         if (!$response->successful()) throw new CloudException('cleanup_outcome_unknown');
     }
 

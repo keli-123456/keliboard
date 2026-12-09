@@ -5,7 +5,6 @@ use App\Models\MachineCloudAccount as Account;
 use App\Models\User;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
@@ -171,7 +170,7 @@ class MachineCloudCredentialHealth
                 'vultr' => 'https://api.vultr.com/v2/account', default => throw new CloudException('unsupported_provider'),
             };
             try {
-                try { $response = Http::withToken($account->credentials['api_token'])->acceptJson()->withoutRedirecting()->connectTimeout(3)->timeout(5)->get($origin); }
+                try { $response = app(CloudEgressTransport::class)->account($account, 'GET', $origin); }
                 catch (\Throwable) { throw new CloudRequestFailure(app(CloudFailurePolicy::class)->transport($account->provider, 'GET')); }
                 $body = strlen($response->body()) <= 524288 ? $response->json() : null;
                 if (!$response->successful() || !is_array($body)) throw new CloudRequestFailure(app(CloudFailurePolicy::class)->response($account->provider, 'GET', $response->status(), $body, $response->headers()));

@@ -3,7 +3,6 @@ namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineCloudAccount;
 use App\Services\ServerMachine\MachineEntryProbe;
-use Illuminate\Support\Facades\Http;
 
 class LinodeClient implements CloudClient
 {
@@ -29,9 +28,9 @@ class LinodeClient implements CloudClient
     protected function request(MachineCloudAccount $account, string $method, string $path, array $query = [], array $filter = []): array
     {
         try {
-            $client = Http::withToken($account->credentials['api_token'])->acceptJson()->connectTimeout(3)->timeout(5)->withoutRedirecting();
-            if ($filter) $client = $client->withHeaders(['X-Filter' => json_encode($filter, JSON_THROW_ON_ERROR)]);
-            $response = $client->send($method, 'https://api.linode.com/v4' . $path, $method === 'GET' ? ['query' => $query] : ['json' => new \stdClass()]);
+            $response = app(CloudEgressTransport::class)->account($account, $method, 'https://api.linode.com/v4' . $path,
+                $method === 'GET' ? ['query' => $query] : ['json' => new \stdClass()],
+                $filter ? ['X-Filter'=>json_encode($filter, JSON_THROW_ON_ERROR)] : []);
         } catch (\Throwable) { throw new CloudRequestFailure(app(CloudFailurePolicy::class)->transport('linode', $method)); }
         $failure = fn () => new CloudRequestFailure(app(CloudFailurePolicy::class)->response('linode', $method, $response->status(),
             strlen($response->body()) <= 524288 ? $response->json() : null, $response->headers()));

@@ -5,7 +5,6 @@ use App\Models\MachineCloudAccount;
 use App\Models\MachineProvisionTask as Task;
 use App\Services\ServerMachine\MachineEntryProbe;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 
 // The caller owns scope/lease guards, durable delete intent and two separated absence readbacks.
@@ -61,8 +60,7 @@ class MachineCandidateCleanupClient
         // Guard failures are local revocations, not ambiguous provider transport failures.
         if ($beforeDelete !== null) $beforeDelete();
         try {
-            $response = Http::withToken($account->credentials['api_token'])->acceptJson()->withoutRedirecting()
-                ->connectTimeout(3)->timeout(5)->send('DELETE', $url);
+            $response = app(CloudEgressTransport::class)->account($account, 'DELETE', $url);
         } catch (\Throwable) {
             throw new CloudRequestFailure(app(CloudFailurePolicy::class)->transport($account->provider, 'DELETE'));
         }

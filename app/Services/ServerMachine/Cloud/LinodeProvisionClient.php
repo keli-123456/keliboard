@@ -2,7 +2,6 @@
 namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineCloudAccount;
-use Illuminate\Support\Facades\Http;
 
 class LinodeProvisionClient extends LinodeClient implements ProvisionClient
 {
@@ -47,8 +46,8 @@ class LinodeProvisionClient extends LinodeClient implements ProvisionClient
         $newRequest = !array_key_exists('root_pass', $request);
         if ($newRequest) $request['root_pass'] = bin2hex(random_bytes(20)) . 'aA9!';
         try {
-            $response = Http::withToken($account->credentials['api_token'])->acceptJson()->withoutRedirecting()
-                ->connectTimeout(3)->timeout(15)->post('https://api.linode.com/v4/linode/instances', $request);
+            $response = app(CloudEgressTransport::class)->account($account, 'POST', 'https://api.linode.com/v4/linode/instances',
+                ['json'=>$request], timeout: 15);
         } catch (\Throwable) { throw new CloudRequestFailure(app(CloudFailurePolicy::class)->transport('linode', 'POST')); }
         $failure = function () use ($response, $request) {
             $decision = app(CloudFailurePolicy::class)->response('linode', 'POST', $response->status(),

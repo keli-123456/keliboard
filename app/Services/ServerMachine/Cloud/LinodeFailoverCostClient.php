@@ -2,7 +2,6 @@
 namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineCloudAccount as Account;
-use Illuminate\Support\Facades\Http;
 
 // All requests are bounded GETs. Absence is trusted only for an unrestricted account view.
 class LinodeFailoverCostClient extends LinodeClient implements FailoverCostClient
@@ -23,8 +22,7 @@ class LinodeFailoverCostClient extends LinodeClient implements FailoverCostClien
     private function unrestricted(Account $account): bool
     {
         try {
-            $response = Http::withToken($account->credentials['api_token'])->acceptJson()->withoutRedirecting()->connectTimeout(3)->timeout(5)
-                ->get('https://api.linode.com/v4/profile/grants');
+            $response = app(CloudEgressTransport::class)->account($account, 'GET', 'https://api.linode.com/v4/profile/grants');
         } catch (\Throwable) { throw new CloudException('cost_read_failed'); }
         if ($response->status() === 204 && trim($response->body()) === '') return true;
         if ($response->status() === 200 && is_array($response->json())) return false;

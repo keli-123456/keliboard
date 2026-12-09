@@ -3,7 +3,6 @@ namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineCloudAccount;
 use App\Services\ServerMachine\MachineEntryProbe;
-use Illuminate\Support\Facades\Http;
 
 abstract class JsonCloudClient implements CloudClient
 {
@@ -12,9 +11,8 @@ abstract class JsonCloudClient implements CloudClient
     protected function request(MachineCloudAccount $account, string $method, string $path, array $data = []): array
     {
         try {
-            $response = Http::withToken($account->credentials['api_token'])->acceptJson()->withoutRedirecting()
-                ->connectTimeout(3)->timeout(5)->send($method, $this->origin() . $path,
-                    $method === 'GET' ? ['query' => $data] : ['json' => $data ?: new \stdClass()]);
+            $response = app(CloudEgressTransport::class)->account($account, $method, $this->origin() . $path,
+                $method === 'GET' ? ['query' => $data] : ['json' => $data ?: new \stdClass()]);
         } catch (\Throwable) { throw new CloudRequestFailure(app(CloudFailurePolicy::class)->transport($account->provider, $method)); }
         $failure = fn () => new CloudRequestFailure(app(CloudFailurePolicy::class)->response($account->provider, $method, $response->status(),
             strlen($response->body()) <= 524288 ? $response->json() : null, $response->headers()));

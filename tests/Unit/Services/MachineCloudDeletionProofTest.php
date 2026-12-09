@@ -14,6 +14,8 @@ use Tests\TestCase;
 
 class MachineCloudDeletionProofTest extends TestCase
 {
+    use \Tests\Support\InteractsWithInMemoryDatabase;
+
     public static function invalidEvents(): iterable
     {
         foreach (['digitalocean', 'vultr'] as $provider)
@@ -24,6 +26,8 @@ class MachineCloudDeletionProofTest extends TestCase
     #[DataProvider('invalidEvents')]
     public function test_inconclusive_provider_history_cannot_attest_deletion(string $provider, string $fault): void
     {
+        $this->setUpInMemoryDatabase();
+        (require database_path('migrations/2026_12_09_120000_create_machine_cloud_egress.php'))->up();
         app()->instance('encrypter', new Encrypter(str_repeat('c', 32), 'AES-256-CBC'));
         Http::swap(new Factory()); Http::preventStrayRequests();
         $do = $provider === 'digitalocean';

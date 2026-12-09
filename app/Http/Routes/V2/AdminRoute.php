@@ -222,6 +222,9 @@ class AdminRoute
                 $router->post('/cloud/provision/queue', [\App\Http\Controllers\V2\Admin\Server\MachineProvisionController::class, 'queue']);
                 $router->post('/cloud/provision/cancel', [\App\Http\Controllers\V2\Admin\Server\MachineProvisionController::class, 'cancel']);
                 $router->post('/cloud/account', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'account']);
+                $router->get('/cloud/egress', [\App\Http\Controllers\V2\Admin\Server\MachineCloudEgressController::class, 'show']);
+                $router->post('/cloud/egress', [\App\Http\Controllers\V2\Admin\Server\MachineCloudEgressController::class, 'save']);
+                $router->post('/cloud/egress/probe', [\App\Http\Controllers\V2\Admin\Server\MachineCloudEgressController::class, 'probe'])->middleware('throttle:10,1,cloud-egress');
                 $router->post('/cloud/cleanup/policy', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'cleanupPolicy']);
                 $router->post('/cloud/failover/pool', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'pool']);
                 $router->post('/cloud/cleanup/mark', [\App\Http\Controllers\V2\Admin\Server\MachineCloudController::class, 'cleanupMark']);
