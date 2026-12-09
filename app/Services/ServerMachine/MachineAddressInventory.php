@@ -3,6 +3,7 @@
 namespace App\Services\ServerMachine;
 
 use App\Models\ServerMachine;
+use App\Services\ServerMachine\Cloud\MachineCandidateProbe;
 use App\Services\Node\NodeReportSource;
 use Illuminate\Support\Facades\Cache;
 
@@ -38,6 +39,7 @@ class MachineAddressInventory
                     $next['fast_network'] = array_replace($this->network($net, $now, true) ?? $fast, $tick);
                 }
                 $oldProbe = $previous['entry_probe'] ?? null;
+                $next = MachineCandidateProbe::failureBoundary($previous, $probe) + $next;
                 if ($probe !== null && ($oldProbe === null || $probe['revision'] !== $oldProbe['revision']
                     || ($probe['state'] === 'ready' && $probe['checked_at'] > $oldProbe['checked_at']))) {
                     $next['entry_probe'] = $probe;

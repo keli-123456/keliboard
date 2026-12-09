@@ -391,20 +391,25 @@ trait TestsHandoverDispatch
         self::assertSame('waiting_initialization', $task->status);
         self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
         $task->refresh();
-        $task->fill(['dispatched_at' => $at - 30])->save();
+        $task->fill(['dispatched_at' => $at - 75])->save();
         $this->retryClock = new class extends \App\Services\ServerMachine\Cloud\MachineCandidateRetry {
             public int $at;
             protected function clock(): int { return $this->at; }
         };
-        $this->retryClock->at = time();
+        $this->retryClock->at = $at - 63;
         app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
-        $this->report($a, $task, $task->public_ips[0], false, $at - 8);
+        $this->report($a, $task, $task->public_ips[0], false, $at - 63);
         $run = $this->operatorTick($run);
         self::assertSame('checking_ipv4', $run['members'][0]['phase'], json_encode($run));
         self::assertSame(1, $run['members'][0]['attempts'][0]['candidate_retry']['failures']);
         $run = $this->operatorTick($run);
         self::assertSame(1, $run['members'][0]['attempts'][0]['candidate_retry']['failures']);
         self::assertSame(0, $this->candidateDeletes);
+        $this->retryClock->at = $at - 33;
+        $this->report($a, $task, $task->public_ips[0], false, $at - 33);
+        $run = $this->operatorTick($run);
+        self::assertSame(0, $this->candidateDeletes);
+        $this->retryClock->at = $at;
         $this->report($a, $task, $task->public_ips[0], false, $at - 3);
         $run = $this->operatorTick($run);
         self::assertSame('confirming_candidate_cleanup', $run['members'][0]['phase'], json_encode($run));
@@ -929,17 +934,22 @@ trait TestsHandoverDispatch
         $task = $this->task(); $ip = $task->public_ips[0];
         Carbon::setTestNow(); $base = time();
         self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
-        $task->refresh()->fill(['dispatched_at' => $base - 15])->save();
+        $task->refresh()->fill(['dispatched_at' => $base - ($cleanup ? 75 : 15)])->save();
         if ($cleanup) {
             $this->retryClock = new class extends \App\Services\ServerMachine\Cloud\MachineCandidateRetry {
                 public int $at;
                 protected function clock(): int { return $this->at; }
             };
             app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
-            $this->retryClock->at = $base;
-            foreach ([-10,-9,-8] as $i) $this->report($source,$task,$ip,false,$base+$i,true,uptime:110+$i);
+            $this->retryClock->at = $base-62;
+            foreach ([-64,-63,-62] as $i) $this->report($source,$task,$ip,false,$base+$i,true,uptime:200+$i);
             $this->operatorTick($target);
-            $this->report($source,$task,$ip,false,$base-2,true,uptime:108);
+            $this->retryClock->at = $base-32;
+            $this->report($source,$task,$ip,false,$base-32,true,uptime:168);
+            $this->operatorTick($target);
+            self::assertSame(0,$this->candidateDeletes);
+            $this->retryClock->at = $base;
+            $this->report($source,$task,$ip,false,$base-2,true,uptime:198);
             $result = $this->operatorTick($target);
             self::assertSame('confirming_candidate_cleanup',$result['members'][0]['phase'],json_encode($result));
             $this->operatorTick($target);
@@ -2308,7 +2318,10 @@ trait TestsHandoverDispatch
 
     #[\PHPUnit\Framework\Attributes\TestWith([true], 'reachable after three reports')]
     #[\PHPUnit\Framework\Attributes\TestWith([false], 'unreachable closes after two absences without reissuing')]
-    public function test_planned_shared_candidate_follows_its_own_probe_and_never_reissues(bool $reachable): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false, 'revision'], 'intervening probe revision')]
+    #[\PHPUnit\Framework\Attributes\TestWith([false, 'error'], 'intervening probe error')]
+    #[\PHPUnit\Framework\Attributes\TestWith([false, 'legacy'], 'old count without a timed window')]
+    public function test_planned_shared_candidate_follows_its_own_probe_and_never_reissues(bool $reachable, string $interruption = 'reachable'): void
     {
         [$source, $machine, $task, $run] = $this->plannedOverlapFixture();
         $peer = $this->addOverlapPeer($source, $run);
@@ -2339,15 +2352,22 @@ trait TestsHandoverDispatch
         };
         app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
         $base = $this->retryClock->at = time();
-        $task->fill(['dispatched_at' => $base-15])->save();
+        $task->fill(['dispatched_at' => $base-90])->save();
         $tick = fn () => $this->operatorTick(['id' => $run->id]);
         $this->report($source, Task::findOrFail($peer->task_id), $peer->ip, true, $base-1, true, uptime: 200);
-        foreach ([-14,-13] as $i) $this->report($source, $task, $task->public_ips[0], $reachable, $base+$i, true, uptime: 110+$i);
+        $start = $reachable ? -14 : -82;
+        $this->retryClock->at = $base+$start+1;
+        foreach ([$start,$start+1] as $i) $this->report($source, $task, $task->public_ips[0], false, $base+$i, true, uptime: 200+$i);
         $result = $tick();
         self::assertSame('waiting_reports', $result['members'][0]['phase'], json_encode($result));
-        $this->report($source, $task, $task->public_ips[0], $reachable, $base-12, true, uptime: 98);
+        $this->retryClock->at = $base+$start+2;
+        $this->report($source, $task, $task->public_ips[0], false, $this->retryClock->at, true, uptime: 202+$start);
         $result = $tick();
         if ($reachable) {
+            self::assertSame('checking_ipv4', $result['members'][0]['phase']);
+            $this->retryClock->at += 5;
+            $this->report($source, $task, $task->public_ips[0], true, $this->retryClock->at, true, uptime: 207+$start);
+            $result = $tick();
             self::assertSame('awaiting_dns', $result['members'][0]['phase'], json_encode($result));
             self::assertSame('active', $peer->fresh()->status);
             self::assertCount(1, $this->posts);
@@ -2358,11 +2378,37 @@ trait TestsHandoverDispatch
         self::assertSame('checking_ipv4', $result['members'][0]['phase'], json_encode($result));
         $tick();
         self::assertSame(0, $this->candidateDeletes);
-        // The Agent saw an intervening error that the worker did not poll. Start again at one.
-        $this->report($source, $task, $task->public_ips[0], false, $base-7, true, uptime: 103, failures: 1);
-        $tick(); $tick();
+        // Interrupt the evidence between worker polls; a pair of fresh red reports may hide that break.
+        if ($interruption === 'legacy') {
+            $attempt = Attempt::where('task_id', $task->id)->sole();
+            $payload = $attempt->payload;
+            unset($payload['candidate_retry']['first_failed_at']);
+            $payload['candidate_retry']['failures'] = $payload['candidate_retry']['threshold'];
+            $attempt->update(['payload' => $payload]);
+            $tick();
+            self::assertSame(0, $this->candidateDeletes);
+        } elseif ($interruption === 'reachable') {
+            $this->report($source, $task, $task->public_ips[0], true, $base-73, true, uptime: 127);
+        } else {
+            // Read the inbound inventory here, before the worker's per-installation projection.
+            $inventory = new \App\Services\ServerMachine\MachineAddressInventory();
+            $probe = $inventory->snapshots([$machine])[$machine->id][$task->installation_id]['entry_probe'];
+            $probe['checked_at'] = $base-73;
+            if ($interruption === 'error') $probe['state'] = 'error';
+            else $probe['revision'] = str_repeat('a', 64);
+            $inventory->record($machine, $task->installation_id, null, $base-73, [], $probe);
+        }
+        $this->report($source, $task, $task->public_ips[0], false, $base-67, true, uptime: 133);
+        foreach ([-62,-32,-8] as $i) {
+            $this->retryClock->at = $base+$i;
+            $this->report($source, $task, $task->public_ips[0], false, $base+$i, true, uptime: 200+$i);
+            $tick();
+            self::assertSame(0, $this->candidateDeletes);
+        }
+        $this->retryClock->at = $base-2;
+        $tick(); // The same old report is not a second confirmation.
         self::assertSame(0, $this->candidateDeletes);
-        $this->report($source, $task, $task->public_ips[0], false, $base-2, true, uptime: 108);
+        $this->report($source, $task, $task->public_ips[0], false, $base-2, true, uptime: 198);
         $result = $tick();
         self::assertSame('confirming_candidate_cleanup', $result['members'][0]['phase'], json_encode($result));
         $tick();
@@ -2757,8 +2803,11 @@ trait TestsHandoverDispatch
         };
         app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
         $base = $this->retryClock->at = time();
-        $task->fill(['dispatched_at' => $base - 15])->save();
-        $report = fn ($n) => $this->report($this->fixtures[0], $task, $task->public_ips[0], false, $base+$n, true, uptime: 110+$n);
+        $task->fill(['dispatched_at' => $base - 75])->save();
+        $report = function ($n) use ($base, $task) {
+            $this->retryClock->at = $base+$n;
+            $this->report($this->fixtures[0], $task, $task->public_ips[0], false, $base+$n, true, uptime: 200+$n);
+        };
         $tick = fn () => $this->operatorTick(['id' => $run->id]);
         $row = DB::table(MachineFailoverServiceAuto::TABLE)->sole();
         $next = fn ($row) => \App\Services\ServerMachine\Cloud\MachinePlannedRetry::next($row, $run->payload['snapshot']['members']);
@@ -2766,20 +2815,24 @@ trait TestsHandoverDispatch
             $steps = app(\App\Services\ServerMachine\Cloud\MachineCandidateProgress::class)->read([$run->id], true);
             return array_values($steps[$run->id])[0];
         };
-        $report(-10); $report(-9); $tick();
+        $report(-70); $report(-69); $tick();
         self::assertSame(2, $progress()['reports']);
-        $report(-8); $tick();
+        $report(-68); $tick();
+        foreach ([-39,-9] as $i) {
+            $report($i); $tick();
+            self::assertSame(0, $this->candidateDeletes);
+        }
         self::assertSame(3, $progress()['reports']);
         self::assertSame('round_failed', $progress()['probe']);
         self::assertSame(0, $progress()['reachable']);
-        self::assertSame(1, $progress()['failed_rounds']);
+        self::assertSame(2, $progress()['failed_rounds']);
         $activity = app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceActivity::class)->overview([$id])[$id];
         self::assertSame('checking_ipv4', $activity['phase']);
         $list = $activity['candidate'];
         self::assertSame(3, $list['reports']);
         self::assertArrayNotHasKey('attempt', $list);
         self::assertStringNotContainsString($task->installation_id, json_encode($list));
-        $report(-2); $tick();
+        $report(-4); $this->retryClock->at = $base; $tick();
         if ($stop !== 'early') $tick();
         self::assertSame($stop === 'early' ? 0 : 1, $progress()['absences']);
         self::assertNull($progress()['retry_at']);
@@ -2940,14 +2993,15 @@ trait TestsHandoverDispatch
             // Provisioning uses wall time. Start the second cleanup clock from
             // its real callback, not the first round's simulated cooldown.
             $at = $this->retryClock->at = time();
-            $nextTask->fill(['dispatched_at' => $at - 15])->save();
+            $nextTask->fill(['dispatched_at' => $at - 75])->save();
             $secondTick = function () use ($second, $nextTask) {
                 $nextTask->refresh()->fill(['next_check_at' => 0])->save();
                 return $this->operatorTick(['id' => $second->id]);
             };
-            foreach ([-10, -9, -8, -2] as $offset) {
-                $this->report($this->fixtures[0], $nextTask, $nextTask->public_ips[0], false, $at+$offset, true, uptime: 110+$offset);
-                if ($offset !== -10) $secondTick();
+            foreach ([-70,-69,-68,-38,-8] as $offset) {
+                $this->retryClock->at = $at+$offset;
+                $this->report($this->fixtures[0], $nextTask, $nextTask->public_ips[0], false, $at+$offset, true, uptime: 200+$offset);
+                if ($offset !== -70) $secondTick();
             }
             $secondTick();
             self::assertNull($next($row));

@@ -1226,19 +1226,22 @@ class MachineProviderGroupsTest extends TestCase
         $at = time();
         if ($this->unreachableChild) {
             // Model a create outside account cooldown, but a just-confirmed deletion.
-            $at -= 45;
+            $at -= 100;
             $task->update(['dispatched_at'=>time()-1900,'created_at'=>time()-1901]);
             $clock = new class extends \App\Services\ServerMachine\Cloud\MachineCandidateRetry {
                 public int $at;
                 protected function clock(): int { return $this->at; }
             };
-            $clock->at = $at;
+            $clock->at = $at + 15;
             app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class,$clock);
         }
         self::assertTrue($task->fresh()->payload['candidate_probe']);
-        $publish($packet($new,$ip,$at-1,true,2)); $step();
+        $received = $this->unreachableChild ? $clock->at : $at;
+        $publish($packet($new,$ip,$received-1,true,2)); $step();
         self::assertSame('waiting_agent',$task->fresh()->status); self::assertSame('active',$source->fresh()->status);
-        $publish($packet($new,$ip,$at,false)); $step();
+        $failed = $packet($new,$ip,$received,false);
+        $failed['entry_probe']['checked_at'] = $at;
+        $publish($failed); $step();
         self::assertSame('waiting_ipv4_probe',$task->fresh()->status); self::assertSame('active',$source->fresh()->status);
         if ($this->unreachableChild) {
             $cleanup = $this->createMock(\App\Services\ServerMachine\Cloud\MachineCandidateCleanupClient::class);
@@ -1254,7 +1257,13 @@ class MachineProviderGroupsTest extends TestCase
             $journal = fn () => $task->fresh()->payload['auto_candidate_cleanup'] ?? [];
             $step(); $step();
             self::assertSame(1,$journal()['failures'] ?? null,json_encode($journal()));
-            $clock->at += 5;
+            foreach ([25,55] as $offset) {
+                $clock->at = $at+$offset;
+                $publish($packet($new,$ip,$clock->at,false)); $step();
+                self::assertSame('observing',$journal()['state']);
+                self::assertArrayNotHasKey('delete_dispatched_at',$journal());
+            }
+            $clock->at = $at+60;
             $publish($packet($new,$ip,$clock->at,false)); $step();
             self::assertSame('confirming',$journal()['state'],json_encode([$journal(),DB::table(MachineFailoverServiceAuto::TABLE)->value('blocker')]));
             $this->code('candidate_cleanup_unconfirmed',fn ()=>$clock->assertCleanupClear($service));

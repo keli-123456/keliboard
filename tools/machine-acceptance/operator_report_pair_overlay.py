@@ -84,5 +84,21 @@ def patch_pair_publisher(source: str) -> str:
                   "function publishMachine(ServerMachine $machine, callable $merge, ?string $requiredReporter = null):")
     source = once(source, "use ($machine, $merge): array {\n                if (!self::conflicted((int) $machine->id))",
                   "use ($machine, $merge, $requiredReporter): array {\n                if ($requiredReporter === null && !self::conflicted((int) $machine->id))")
-    return once(source, "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge);",
-                "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge, $requiredReporter);")
+    source = once(source, "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge);",
+                  "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge, $requiredReporter);")
+    return patch_candidate_window(source)
+
+
+def patch_candidate_window(source: str) -> str:
+    """Keep the per-installation interruption watermark in the private worker evidence as well."""
+    source = once(source, "['entry_probe','entry_probe_updated_at','fast_session']",
+                  "['entry_probe','entry_probe_updated_at','fast_session','candidate_failure_break_at']")
+    source = once(source, "|| ($probe['schema'] ?? null) !== 1 || ($probe['state'] ?? null) !== 'ready')",
+                  "|| ($probe['schema'] ?? null) !== 1)")
+    anchor = "            if (($prior['checked_at'] ?? 0) >= $checked) return $rows;"
+    return once(source, anchor, anchor + """
+            $row = MachineCandidateProbe::failureBoundary($row, $probe) + $row;
+            if (($probe['state'] ?? null) !== 'ready') {
+                $rows[$id] = $row;
+                return $rows;
+            }""")

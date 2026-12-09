@@ -23,6 +23,7 @@ use Illuminate\Support\Facades\Schema;
 class MachineCandidateRetry
 {
     private const KEY = 'candidate_retry';
+    private const FAILURE_WINDOW_SECONDS = 60;
     private const READBACK_GAP = 10;
     private const RETRYABLE_READ_ERRORS = ['provider_unavailable', 'provider_rate_limited', 'rate_limited'];
 
@@ -335,7 +336,7 @@ class MachineCandidateRetry
                 unset($journal['next_check_at']);
                 $journal = $this->observe($journal, $task, $run, $policy);
                 $this->save($attempt, $task, $journal);
-                if (($journal['failures'] ?? 0) < ($journal['threshold'] ?? PHP_INT_MAX)) return null;
+                if (!$this->failureConfirmed($task, $journal)) return null;
                 $client = app(MachineCandidateCleanupClient::class);
                 $stage = 'cleanup_source_check';
                 try {
@@ -351,7 +352,7 @@ class MachineCandidateRetry
                 $this->guard($attempt?->fresh(), $task->fresh(), $member, $run, $policy);
                 $journal = $this->observe($journal, $task, $run, $policy);
                 $this->save($attempt, $task, $journal);
-                if (($journal['failures'] ?? 0) < ($journal['threshold'] ?? PHP_INT_MAX)) return 'checking_ipv4';
+                if (!$this->failureConfirmed($task, $journal)) return 'checking_ipv4';
                 $observed = $journal;
                 // A crash after this write must never dispatch a second delete or a new create.
                 $journal += ['identity' => $this->identity($task), 'delete_dispatched_at' => $this->clock(),
@@ -463,6 +464,14 @@ class MachineCandidateRetry
         if (!$valid) return ['state' => 'observing', 'failures' => 0, 'last_checked_at' => max($journal['last_checked_at'] ?? 0, $probe['checked_at'] ?? 0)];
         $context = hash('sha256', MachineIntentJson::encode([$this->identity($task), $config, $runtime['observation_session']]));
         $at = $probe['checked_at']; $last = $journal['last_checked_at'] ?? 0;
+        $since = $journal['first_failed_at'] ?? null;
+        $break = $row['candidate_failure_break_at'] ?? 0;
+        // Old journals have counts but no window. Re-observe rather than deleting on a replay.
+        if ($state !== null && (!is_int($since) || $since < $break || $since > $last)) {
+            $since = null;
+            $journal['failures'] = 0;
+            unset($journal['first_failed_at']);
+        }
         if (($journal['context'] ?? null) !== $context) $journal['failures'] = 0;
         $journal['threshold'] = $threshold;
         if ($at <= $last) return ($journal['context'] ?? null) === $context ? $journal
@@ -473,7 +482,12 @@ class MachineCandidateRetry
         if ($state !== null && ($probe['consecutive_failures'] < 2 || $probe['source_failures'][$ips[0]] < 2)) {
             $continuous = false;
         }
-        return ['state' => 'observing', 'context' => $context, 'last_checked_at' => $at,
+        $window = [];
+        if ($state !== null) {
+            if ($at < $break) return ['state' => 'observing', 'failures' => 0, 'last_checked_at' => $last];
+            $window = ['first_failed_at' => $continuous && $since !== null ? $since : $at];
+        }
+        return $window + ['state' => 'observing', 'context' => $context, 'last_checked_at' => $at,
             'failures' => $continuous ? min($threshold, ($journal['failures'] ?? 0) + 1) : 1,
             'threshold' => $threshold, 'source_ip' => $ips[0], 'probe_revision' => $config['revision']]
             + array_intersect_key($journal, ['first_error'=>true]);
@@ -517,10 +531,17 @@ class MachineCandidateRetry
             throw new CloudException('candidate_cleanup_scope_changed');
     }
 
+    private function failureConfirmed(Task $task, array $journal): bool
+    {
+        return ($journal['failures'] ?? 0) >= ($journal['threshold'] ?? PHP_INT_MAX)
+            && (empty($task->payload['candidate_probe']) || (isset($journal['first_failed_at'], $journal['last_checked_at'])
+                && $journal['last_checked_at'] - $journal['first_failed_at'] >= self::FAILURE_WINDOW_SECONDS));
+    }
+
     private function failureCurrent(array $journal, Task $task, ?Execution $run, Policy $policy): void
     {
         $current = $this->observe($journal, $task, $run, $policy);
-        if (($current['failures'] ?? 0) < ($current['threshold'] ?? PHP_INT_MAX) || ($current['context'] ?? null) !== ($journal['context'] ?? null))
+        if (!$this->failureConfirmed($task, $current) || ($current['context'] ?? null) !== ($journal['context'] ?? null))
             throw new CloudException('candidate_failure_no_longer_current');
     }
 

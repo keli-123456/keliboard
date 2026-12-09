@@ -27,6 +27,33 @@ final class MachineCandidateProbe
         return $config;
     }
 
+    public static function failureBoundary(array $previous, ?array $probe): array
+    {
+        $old = $previous['entry_probe'] ?? [];
+        // Preserve interruptions between worker polls without treating replays as new evidence.
+        if ($probe !== null && (isset($probe['candidate_session']) || isset($old['candidate_session']))
+            && $probe['checked_at'] > ($old['checked_at'] ?? 0) && !self::continuesCandidateFailure($probe, $old)) {
+            return ['candidate_failure_break_at' => max($probe['checked_at'], $previous['candidate_failure_break_at'] ?? 0)];
+        }
+        return array_intersect_key($previous, ['candidate_failure_break_at' => true]);
+    }
+
+    private static function continuesCandidateFailure(array $probe, array $previous): bool
+    {
+        $sources = $probe['source_failures'] ?? [];
+        $ip = array_key_first($sources);
+        if ($ip === null || count($sources) !== 1 || $sources[$ip] < 2 || ($probe['consecutive_failures'] ?? 0) < 2
+            || $probe['state'] !== 'ready' || ($probe['failed_target_attempts'] ?? 0) !== 3
+            || ($probe['candidate_elapsed_seconds'] ?? 0) < 60 || !isset($previous['candidate_session'])
+            || ($probe['candidate_session'] ?? null) !== $previous['candidate_session'] || $probe['revision'] !== $previous['revision']
+            || !isset($previous['source_failures'][$ip]) || count($probe['targets']) !== count($previous['targets'])) return false;
+        $prior = array_column($previous['targets'], 'id', 'id');
+        foreach ($probe['targets'] as $target) {
+            if (!isset($prior[$target['id']]) || $target['status'] !== 'unreachable' || ($target['source_ip'] ?? null) !== $ip) return false;
+        }
+        return true;
+    }
+
     public static function display(?Task $task): ?string
     {
         if ($task?->reason === 'candidate_ipv4_unreachable') return 'unreachable';

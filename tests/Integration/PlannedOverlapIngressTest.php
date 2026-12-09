@@ -20,12 +20,11 @@ final class ReportFixtureRedis
 
 final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
 {
-    public function test_private_overlap_ingress_from_http_status_and_telemetry(): void
+    private function privateStore(): void
     {
         self::assertTrue(class_exists(MachineFailoverDomainState::class), 'Load the assembled private runtime before running this test');
-        self::assertFalse(class_exists(MachineFailoverOperatorRedis::class, false));
-        class_alias(ReportFixtureRedis::class, MachineFailoverOperatorRedis::class);
-        [$source, $machine, $task, $run, , $release] = $this->plannedOverlapFixture();
+        if (!class_exists(MachineFailoverOperatorRedis::class, false)) class_alias(ReportFixtureRedis::class, MachineFailoverOperatorRedis::class);
+        self::assertTrue(is_a(MachineFailoverOperatorRedis::class, ReportFixtureRedis::class, true));
         ReportFixtureRedis::$store = new class extends Connection {
             public array $kv = [];
             public function createSubscription($channels, \Closure $callback, $method = 'subscribe') {}
@@ -43,6 +42,38 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
                 };
             }
         };
+    }
+
+    public function test_private_candidate_error_survives_full_reports_without_replacing_the_probe(): void
+    {
+        $this->privateStore();
+        [, $machine, $task] = $this->plannedOverlapFixture();
+        config(['machine_failover.operator_private_state' => true]);
+        $now = time();
+        $session = str_repeat('c', 32);
+        $ip = $task->public_ips[0];
+        $id = $task->installation_id;
+        $row = ['installation_id'=>$id, 'runtime'=>['binary_sha256'=>str_repeat('e',64), 'observation_session'=>$session]];
+        $full = fn ($at) => MachineFailoverDomainState::full($machine, ['at'=>$now+$at] + $row);
+        $read = fn () => MachineFailoverDomainState::machine($machine)[$id];
+        $full(-16);
+        $probe = ['schema'=>1,'revision'=>str_repeat('a',64),'state'=>'ready','candidate_session'=>$session,
+            'candidate_elapsed_seconds'=>100,'consecutive_failures'=>2,'failed_target_attempts'=>3,'source_failures'=>[$ip=>2],
+            'targets'=>array_map(fn ($t)=>['id'=>$t['id'],'status'=>'unreachable','source_ip'=>$ip],app(MachineEntryProbe::class)->configuration()['targets'])];
+        $send = fn ($at, $state) => MachineFailoverDomainState::fast($machine, $id,
+            ['state'=>$state,'checked_at'=>$now+$at] + $probe, '1-'.($now-30).'000000000');
+        $send(-15, 'ready'); $send(-10, 'error');
+        self::assertSame($now-15, $read()['entry_probe']['checked_at']);
+        self::assertSame($now-10, $read()['candidate_failure_break_at']);
+        $full(-9); $send(-5, 'ready'); $send(0, 'ready');
+        self::assertSame($now-10, $read()['candidate_failure_break_at']);
+        self::assertSame($now, $read()['entry_probe']['checked_at']);
+    }
+
+    public function test_private_overlap_ingress_from_http_status_and_telemetry(): void
+    {
+        $this->privateStore();
+        [$source, $machine, $task, $run, , $release] = $this->plannedOverlapFixture();
         config(['machine_failover.operator_private_state' => true]);
         $old = $source['source']->installation_id;
         $next = $task->installation_id;
@@ -80,6 +111,7 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
 
         $config = app(MachineEntryProbe::class)->configuration();
         $probe = ['schema'=>1, 'revision'=>$config['revision'], 'state'=>'ready', 'checked_at'=>$now-2,
+            'candidate_session'=>str_repeat('c',32), 'candidate_elapsed_seconds'=>98,
             'targets'=>array_map(fn ($t) => ['id'=>$t['id'], 'status'=>'reachable', 'source_ip'=>$ip], $config['targets'])];
         $tick = ['session'=>'1-' . ($now-20) . '000000000', 'sequence'=>1,
             'status'=>['cpu'=>0,'mem'=>['total'=>1,'used'=>0],'swap'=>['total'=>0,'used'=>0],'net'=>null,'uptime'=>100],
@@ -94,6 +126,7 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
         $controller->telemetry($request($next, $tick));
         self::assertSame($rows, $workerRead(), 'An older fast report must not replace the probe');
         $tick['entry_probe']['checked_at'] = $now;
+        unset($tick['entry_probe']['candidate_session'], $tick['entry_probe']['candidate_elapsed_seconds']);
         foreach ($tick['entry_probe']['targets'] as $i => $target) $tick['entry_probe']['targets'][$i]['source_ip'] = $source['sourceIp'];
         self::assertSame(200, $controller->telemetry($request($old, $tick))->getStatusCode());
         $advanced = $this->operatorTick(['id'=>$run->id])['members'][0];
