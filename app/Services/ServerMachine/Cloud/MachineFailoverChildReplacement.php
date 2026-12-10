@@ -220,7 +220,7 @@ final class MachineFailoverChildReplacement
             if (!$manual) $this->requireFailure($policy,$member,$source,$auto,$pin);
             $ownership = app(MachineInstanceOwnership::class);
             $ownership->assertExclusive($policy);
-            if (!$manual && app(MachineProvisionLimits::class)->policyReached($policy,$task->id)) throw new CloudException('daily_budget_reached');
+            if (!$manual && app(MachineProvisionLimits::class)->memberDailyLimitBlocksReplacement($policy,$task->id)) throw new CloudException('daily_budget_reached');
             $accounts = app(MachineCloudCredentialHealth::class)->sameAccountIds(\App\Models\MachineCloudAccount::query()->findOrFail($task->account_id));
             $last = Task::query()->whereIn('account_id',$accounts)->where('id','!=',$task->id)
                 ->whereNotIn('id',array_keys(MachinePlannedRetry::cooled($policy, $manual)))

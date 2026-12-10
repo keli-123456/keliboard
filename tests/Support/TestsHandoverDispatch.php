@@ -646,6 +646,8 @@ trait TestsHandoverDispatch
                 'status' => 'failed', 'external_id' => null, 'created_at' => time() - $age])->save();
         }
         config(['machine_provision.daily_limit_per_account' => $accountLimit]);
+        $this->code('credential_group_exhausted', fn () => app(\App\Services\ServerMachine\Cloud\MachineFailoverCredentials::class)
+            ->selection($fixture['policy'], operatorPreview: true));
         $view = $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
         self::assertSame('credential_group_exhausted', $view['blocker'], json_encode($view));
         self::assertNull($view['confirmation']);
@@ -744,7 +746,9 @@ trait TestsHandoverDispatch
     {
         return ['follow successor' => [false, false], 'disable committed run' => [true, false],
             'automatic anchor yields after confirmed cleanup' => [false,false,false,false,'',true],
-            'automatic member limit' => [false, true], 'enrolled anchor with inherited dual-stack peer' => [false,false,true],
+            'automatic replacement despite spent member limit' => [false, true],
+            'automatic backup credential despite spent member limit' => [false,true,false,false,'reject'],
+            'enrolled anchor with inherited dual-stack peer' => [false,false,true],
             'dual-stack peer address collision' => [false,false,true,true],
             'auto retries absent instance with one candidate slot'=>[false,false,false,false,'reject'],
             'auto retries a denied preflight without posting on the first credential'=>[false,false,false,false,'preflight_once'],
@@ -886,12 +890,11 @@ trait TestsHandoverDispatch
         config(['machine_failover.manual_record_enrollment_scopes' => []]);
         $sample(24, false);
         self::assertSame(0, Execution::query()->count());
-        $sample(30, false);
         if ($dailyLimit) {
-            self::assertSame(0, Execution::query()->count()); self::assertCount(0, $this->posts);
-            self::assertContains($prefs->value('blocker'), ['daily_budget', 'credential_group_daily_budget']);
-            return;
+            self::assertTrue(app(\App\Services\ServerMachine\Cloud\MachineProvisionLimits::class)->policyReached($source['policy']));
+            self::assertCount(0, $this->posts);
         }
+        $sample(30, false);
         self::assertSame(1, Execution::query()->count(), json_encode($prefs->first()));
         $run = Execution::query()->sole();
         self::assertSame($paired ? 4 : 3, $run->payload['automatic_generation']);

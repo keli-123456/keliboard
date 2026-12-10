@@ -429,7 +429,7 @@ class MachineProviderGroupsTest extends TestCase
         $request = ['service_id' => $sid, 'expected_revision' => $a['revision'], 'mode' => 'template',
             'policy' => array_replace($this->input($this->catalog('digitalocean')), ['isolation_confirmed' => false, 'name' => '1231'])];
         if ($scenario === 'member_a_set') $request['policy']['create_ipv6'] = $manual;
-        if ($cleanup) $request['policy']['daily_limit'] = 2;
+        if ($cleanup || $retryCredential) $request['policy']['daily_limit'] = 1;
         $child = $registry->addSourceMember($request, $this->admin->id, true)['pending_members'][0];
         foreach (['2026_11_06_050000_create_machine_acceptance_tables', '2026_06_12_000002_create_v2_server_machine_release_table',
             '2026_07_14_000001_add_binary_sha256_to_server_machine_release'] as $name)
@@ -970,12 +970,15 @@ class MachineProviderGroupsTest extends TestCase
         $this->bindTestSettings(['app_url' => 'https://panel.example.test', 'server_entry_probe_enable' => true,
             'server_entry_probe_interval' => 5,'server_entry_probe_targets' => ['1.1.1.1','9.9.9.9']]);
         $now = time(); $machine = $this->machine;
-        // Model a previously accepted source outside the configured cooldown / daily creation window.
-        DB::table('v2_machine_provision_task')->where('id',$seed->id)->update(['created_at'=>$now-90000,'dispatched_at'=>$now-89900]);
+        // For automatic replacement the seed still counts in today's audit, but its cooldown is over.
+        $age = $manual ? 90000 : 7200;
+        DB::table('v2_machine_provision_task')->where('id',$seed->id)->update(['created_at'=>$now-$age,'dispatched_at'=>$now-$age+100]);
         DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->update(['changed_at'=>$now-100]);
         $member->auto_joined_at=$now-60; $member->save();
         $policy = Policy::query()->findOrFail($member->policy_id);
         $policy->update(['created_at'=>$now-90]);
+        if (!$manual && ($this->unreachableChild || $this->childCredentialRetry))
+            self::assertTrue(app(MachineProvisionLimits::class)->policyReached($policy));
         $source = \App\Models\MachineOwnedInstance::query()->where('active_policy_id',$policy->id)->sole();
         $probe = app(\App\Services\ServerMachine\MachineEntryProbe::class);
         $config = $probe->configuration();
@@ -1771,6 +1774,21 @@ class MachineProviderGroupsTest extends TestCase
     {
         $policy = $this->policy(); $this->history($policy, $this->linode);
         $this->code('credential_group_daily_budget', fn () => app(MachineFailoverCredentials::class)->selection($policy));
+    }
+
+    public function test_child_replacement_budget_exception_does_not_cover_first_creation_or_another_member(): void
+    {
+        config(['machine_failover.operator_enabled' => true,
+            'queue.connections.redis_failover' => ['driver' => 'redis', 'retry_after' => 90, 'block_for' => null]]);
+        $policy = $this->policy();
+        $this->history($policy, $this->linode);
+        $blocked = fn () => app(MachineProvisionLimits::class)->memberDailyLimitBlocksReplacement($policy);
+        $pin = ['generation' => 1, 'policy' => $policy->id];
+        $operation = ['operation' => \App\Services\ServerMachine\Cloud\MachineFailoverChildReplacement::MODE];
+        self::assertTrue(MachineFailoverOperatorPermit::pending($pin, $blocked));
+        self::assertTrue(MachineFailoverOperatorPermit::pending(['policy' => $policy->id + 1] + $pin + $operation, $blocked));
+        self::assertFalse(MachineFailoverOperatorPermit::pending($pin + $operation, $blocked));
+        self::assertTrue($blocked());
     }
 
     public function test_captured_task_credential_is_not_reselected_after_dispatch_or_group_change(): void

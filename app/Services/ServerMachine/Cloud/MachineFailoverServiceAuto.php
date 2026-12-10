@@ -232,7 +232,7 @@ final class MachineFailoverServiceAuto
             if ($qualified && !(Schema::hasColumn('v2_machine_failover_member','auto_task_id')
                 && MachineFailoverMember::query()->where('service_id',$service)->whereNotNull('auto_task_id')->exists())
                 && !MachineFailoverExecution::query()->where('service_id', $row->service_id)->where('status', 'running')->exists()) {
-                $report = app(MachineFailoverShadow::class)->report($service, (int) $row->service_revision, (int) $row->admin_id, false, $retries);
+                $report = app(MachineFailoverShadow::class)->report($service, (int) $row->service_revision, (int) $row->admin_id, false, $retries, operatorPreview: true);
                 foreach ($report['members'] as $member) {
                     if (!in_array($member['policy_id'], $qualified, true)) continue;
                     if ($member['decision'] !== 'would_replace') { $reason ??= $member['blockers'][0] ?? null; continue; }

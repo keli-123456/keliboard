@@ -238,6 +238,14 @@ final class MachineFailoverOperatorPermit
         return self::enabled() && $this->phase !== 'callback' && in_array($policy, $this->policies, true);
     }
 
+    public function coversMemberReplacement(?int $policy): bool
+    {
+        if ($policy === null) return false; // A pending first machine has no enrolled policy yet.
+        return $this->allowsPolicy($policy) || ($this->phase === 'pending' && self::enabled()
+            && ($this->firstInstance['policy'] ?? null) === $policy
+            && MachineFailoverChildReplacement::is($this->firstInstance));
+    }
+
     public function allowsPlan(int $plan): bool
     {
         return self::enabled() && $this->phase !== 'callback' && in_array($plan, $this->plans, true);

@@ -38,12 +38,12 @@ class MachineFailoverCredentials
         return $this->grouped($policy) ? $this->pool($policy->credential_group_id, $policy->provider)['accounts']->pluck('id')->all() : [$policy->account_id];
     }
 
-    public function selection(Policy $policy, bool $manualPreview = false): array
+    public function selection(Policy $policy, bool $manualPreview = false, bool $operatorPreview = false): array
     {
         if (!$this->grouped($policy)) return ['account_id' => $policy->account_id];
         if (!Schema::hasTable('v2_machine_provision_task') || !Schema::hasTable('v2_machine_cloud_task')) throw new CloudException('budget_history_unavailable');
         $limits = app(MachineProvisionLimits::class);
-        if ($limits->memberDailyLimitBlocksReplacement($policy, manualPreview: $manualPreview)) throw new CloudException('credential_group_daily_budget');
+        if ($limits->memberDailyLimitBlocksReplacement($policy, operatorPreview: $manualPreview || $operatorPreview)) throw new CloudException('credential_group_daily_budget');
         $pool = $this->pool($policy->credential_group_id, $policy->provider);
         $candidates = [];
         $health = app(MachineCloudCredentialHealth::class);
@@ -69,9 +69,9 @@ class MachineFailoverCredentials
             + ($policy->provider !== 'linode' && $policy->create_ipv6 === false ? ['create_ipv6'=>false] : []);
     }
 
-    public function context(Policy $policy, ?Task $task = null, bool $manualPreview = false): array
+    public function context(Policy $policy, ?Task $task = null, bool $manualPreview = false, bool $operatorPreview = false): array
     {
-        if ($task === null) return $this->selection($policy, $manualPreview);
+        if ($task === null) return $this->selection($policy, $manualPreview, $operatorPreview);
         if (!$this->owns($policy, $task)) throw new CloudException('ownership_mismatch');
         $plan = $task->payload['plan'];
         if (!$this->grouped($policy)) return ['account_id' => $policy->account_id];
@@ -109,7 +109,8 @@ class MachineFailoverCredentials
         $current = Account::query()->findOrFail($task->account_id); $plan = $task->payload['plan']; $candidates = [];
         $limits = app(MachineProvisionLimits::class);
         $absent = $limits->absentInEpisode($policy);
-        $remaining = $manual || $policy->daily_limit === 0 ? 1000 : max(0, $policy->daily_limit
+        $remaining = $manual || $policy->daily_limit === 0 || MachineFailoverOperatorPermit::current()?->coversMemberReplacement($policy->id)
+            ? 1000 : max(0, $policy->daily_limit
             - Task::query()->when($absent,fn ($q) => $q->creationAttempts())->where('machine_id',$policy->machine_id)->where('slot',$policy->slot)->whereNotIn('id',$absent)
                 ->where('created_at','>=',time()-86400)->count());
         foreach ($pool['accounts'] as $row) {

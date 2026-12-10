@@ -222,7 +222,7 @@ class MachineFailoverPolicyService
 
     public function localChecks(Policy $policy, ?\App\Models\MachineProvisionTask $task = null,
         ?\App\Models\MachineFailoverAttempt $attempt = null, bool $readOnlyCatalog = false, bool $manualPreview = false,
-        bool $observationOnly = false): array
+        bool $observationOnly = false, bool $operatorPreview = false): array
     {
         $credentials = app(MachineFailoverCredentials::class); $grouped = $credentials->grouped($policy);
         $account = Account::query()->find($policy->account_id, ['id', 'provider', 'revision']);
@@ -242,7 +242,7 @@ class MachineFailoverPolicyService
                     app(MachineFailoverNativeBridge::class)->assertAttempt($attempt);
                     $account = $credentials->assertPlan($attempt->payload['plan']);
                 } else {
-                    $choice = $credentials->context($policy, $task, $manualPreview); $account = Account::query()->find($choice['account_id']);
+                    $choice = $credentials->context($policy, $task, $manualPreview, $operatorPreview); $account = Account::query()->find($choice['account_id']);
                 }
                 $add('credential_group_ready', 'passed');
             } catch (CloudException $error) { $add($error->getMessage(), 'blocked'); }

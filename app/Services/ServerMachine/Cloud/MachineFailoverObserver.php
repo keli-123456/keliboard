@@ -187,7 +187,7 @@ class MachineFailoverObserver
         } else {
             $this->supersedeBlocked($id, $now, 'policy_changed', $policy->revision);
         }
-        if ($reached) $this->plan($policy, $row, $now);
+        if ($reached) $this->plan($policy, $row, $now, $operator);
         $this->prune($id, $now);
         return $this->present($row);
     }
@@ -363,16 +363,16 @@ class MachineFailoverObserver
         }
     }
 
-    private function plan(Policy $policy, Observation $row, int $now): void
+    private function plan(Policy $policy, Observation $row, int $now, bool $operator): void
     {
         $episode = $this->hash([$policy->id, $policy->revision, $row->context_key, $row->baseline_at, $row->first_failure_at]);
-        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, observationOnly: true);
+        $checks = app(MachineFailoverPolicyService::class)->localChecks($policy, observationOnly: true, operatorPreview: $operator);
         $blockers = array_column(array_filter($checks, fn ($check) => $check['status'] !== 'passed'), 'code');
         $actor = User::query()->find($policy->getRawOriginal('updated_by'), ['id', 'is_admin', 'banned']);
         if (!$actor || !$actor->is_admin || $actor->banned) $blockers[] = 'permission_revoked';
         $attempts = null; $lastDispatch = null;
         $selection = null;
-        try { $selection = app(MachineFailoverCredentials::class)->selection($policy); }
+        try { $selection = app(MachineFailoverCredentials::class)->selection($policy, operatorPreview: $operator); }
         catch (CloudException $error) { $blockers[] = $error->getMessage(); }
         $accountId = $selection['account_id'] ?? null;
         if (!Schema::hasTable('v2_machine_provision_task')) $blockers[] = 'budget_history_unavailable';
@@ -383,7 +383,8 @@ class MachineFailoverObserver
             $limits = app(MachineProvisionLimits::class);
             try {
                 $settings = $limits->settings($account); $usage = $limits->usage($account);
-                if ($limits->policyReached($policy) || MachineProvisionLimits::reached($usage['attempts_24h'], $settings['daily_limit'])) $blockers[] = 'daily_budget_reached';
+                if ($limits->memberDailyLimitBlocksReplacement($policy, operatorPreview: $operator)
+                    || MachineProvisionLimits::reached($usage['attempts_24h'], $settings['daily_limit'])) $blockers[] = 'daily_budget_reached';
                 if ($usage['active'] >= $settings['max_parallel']) $blockers[] = 'active_creation_task';
                 if (MachineProvisionLimits::reached($usage['used'], $settings['max_instances'])) $blockers[] = 'credential_capacity_full';
             } catch (CloudException $error) { $blockers[] = $error->getMessage(); }
