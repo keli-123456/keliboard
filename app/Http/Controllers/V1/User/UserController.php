@@ -173,6 +173,8 @@ class UserController extends Controller
         }
         $userService = new UserService();
         $user['reset_day'] = $userService->getResetDay($user);
+        $engine = \App\Services\RiskCenter\SubscriptionPolicy::engine();
+        if ($engine) $user = $engine->attachSubscribeNotice($user);
         $user = HookManager::filter('user.subscribe.response', $user);
         if (isset($user['plan'])) {
             $user['plan'] = $this->normalizeSubscribePlan($request, $user['plan']);

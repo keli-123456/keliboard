@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services;
 
-use Plugin\SubscriptionControl\Services\SubscriptionControlEventStore;
+use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
 
 final class SubscriptionRiskContextService
 {

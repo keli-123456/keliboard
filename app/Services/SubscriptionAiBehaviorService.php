@@ -8,8 +8,8 @@ use App\Models\User;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
-use Plugin\SubscriptionControl\Services\SubscriptionClientIpResolver;
-use Plugin\SubscriptionControl\Services\SubscriptionRiskAnalyzer;
+use App\Services\RiskCenter\Rules\SubscriptionClientIpResolver;
+use App\Services\RiskCenter\Rules\SubscriptionRiskAnalyzer;
 
 class SubscriptionAiBehaviorService
 {

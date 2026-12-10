@@ -6,7 +6,7 @@ namespace App\Services;
 
 use App\Jobs\ProcessSubscriptionAiActionJob;
 use App\Jobs\SendEmailJob;
-use App\Models\Plugin;
+use App\Services\RiskCenter\SubscriptionPolicy;
 use App\Models\SubscriptionAiAction;
 use App\Models\User;
 use App\Utils\Helper;
@@ -52,11 +52,10 @@ class SubscriptionAiAutomationService
     private function policySnapshot(): array
     {
         if (!$this->available()) return ['settings' => self::DEFAULTS, 'revision' => 0, 'authorized_by' => null];
-        $plugin = Plugin::query()->where('code', 'subscription_control')->first();
         $row = DB::table('v2_subscription_ai_policy')->where('id', 1)->first();
         $stored = json_decode((string) ($row->config ?? '{}'), true);
         $settings = $this->normalize(is_array($stored) ? $stored : []);
-        $settings['ai_auto_enabled'] = $settings['ai_auto_enabled'] && (bool) $plugin?->is_enabled;
+        $settings['ai_auto_enabled'] = $settings['ai_auto_enabled'] && SubscriptionPolicy::aiEnabled();
         return ['settings' => $settings, 'revision' => (int) ($row->revision ?? 0), 'authorized_by' => $row->updated_by ?? null];
     }
 
@@ -107,8 +106,13 @@ class SubscriptionAiAutomationService
                 $next['ai_auto_site_ids'] = $this->normalize(is_array($stored) ? $stored : [])['ai_auto_site_ids'];
             }
             if ($next['ai_auto_enabled'] && $next['ai_auto_mode'] !== 'legacy' && !app(SubscriptionAiBehaviorService::class)->available()) throw new RuntimeException('migration_required');
-            $plugin = Plugin::query()->where('code', 'subscription_control')->first();
-            if ($next['ai_auto_enabled'] && (!$plugin || !$plugin->is_enabled)) throw new RuntimeException('plugin_disabled');
+            $rules = SubscriptionPolicy::row(true);
+            if ($next['ai_auto_enabled'] && !$rules?->is_enabled) throw new RuntimeException('plugin_disabled');
+            if ($next['ai_auto_enabled'] && SubscriptionPolicy::builtin() && !$rules->ai_gate_enabled) {
+                // Only an explicitly confirmed AI policy save can widen the imported effective gate.
+                $rules->ai_gate_enabled = true;
+                $rules->saveOrFail();
+            }
             if ($next['ai_auto_enabled'] && $next['ai_auto_mode'] !== 'shadow' && !app(SubscriptionAiBenchmarkService::class)->permitsMode($next)) throw new RuntimeException('benchmark_required');
             DB::table('v2_subscription_ai_policy')->where('id', 1)->update([
                 'config' => json_encode($next, JSON_THROW_ON_ERROR), 'revision' => (int) $policy->revision + 1, 'updated_by' => $adminId, 'updated_at' => time(),

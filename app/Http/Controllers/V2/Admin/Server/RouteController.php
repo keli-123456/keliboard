@@ -8,7 +8,7 @@ use App\Models\ServerRoute;
 use App\Services\NodeRealtime\NodeRealtimePublisher;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
-use Plugin\SubscriptionControl\Services\ManagedNodeRouteService;
+use App\Services\RiskCenter\Rules\ManagedNodeRouteService;
 
 class RouteController extends Controller
 {

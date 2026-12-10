@@ -16,7 +16,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use App\Exceptions\ApiException;
-use Plugin\SubscriptionControl\Services\SubscriptionControlEventStore;
+use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
 
 class TicketController extends Controller
 {

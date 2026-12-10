@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Exceptions\TicketAiProviderException;
 use App\Models\SubscriptionControlAiReview;
 use App\Services\Plugin\PluginConfigService;
+use App\Services\RiskCenter\SubscriptionPolicy;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -155,6 +156,7 @@ class SubscriptionControlAiAdvisorService
                 throw new RuntimeException('suggestion_required');
             }
 
+            if (SubscriptionPolicy::builtin()) SubscriptionPolicy::row(true);
             $dbConfig = $this->configService()->getDbConfig(self::PLUGIN);
             $live = $this->currentConfig();
             $changes = [];
@@ -205,6 +207,7 @@ class SubscriptionControlAiAdvisorService
                 throw new RuntimeException('review_not_rollbackable');
             }
 
+            if (SubscriptionPolicy::builtin()) SubscriptionPolicy::row(true);
             $dbConfig = $this->configService()->getDbConfig(self::PLUGIN);
             $live = $this->currentConfig();
             foreach (array_reverse($changes) as $change) {

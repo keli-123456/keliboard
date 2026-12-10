@@ -1,0 +1,322 @@
+<?php
+
+namespace Tests\Unit\Services;
+
+use App\Console\Commands\ImportSubscriptionRiskPolicy;
+use App\Http\Controllers\V1\Client\ClientController;
+use App\Http\Controllers\V2\Admin\SubscriptionControlController;
+use App\Models\User;
+use App\Services\Plugin\HookManager;
+use App\Services\Plugin\InterceptResponseException;
+use App\Services\RiskCenter\SubscriptionPolicy;
+use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
+use App\Services\ServerMachine\MachineRiskCredentialActions;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Plugin\SubscriptionControl\Plugin;
+use Symfony\Component\Console\Tester\CommandTester;
+use Tests\Support\InteractsWithInMemoryDatabase;
+use Tests\TestCase;
+
+final class BuiltinSubscriptionPolicyTest extends TestCase
+{
+    use InteractsWithInMemoryDatabase;
+    private const SOURCE = 'plugins:enabled:list';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->setUpInMemoryDatabase();
+        $this->bindJsonResponseFactory();
+        Schema::create('v2_plugins', function (Blueprint $t) {
+            $t->id(); $t->string('code'); $t->boolean('is_enabled'); $t->text('config');
+        });
+        (require database_path('migrations/2026_12_10_230000_create_subscription_risk_policy.php'))->up();
+    }
+
+    private function runImport(?string $digest = null, string $source = 'enabled-cache'): array
+    {
+        $cmd = new ImportSubscriptionRiskPolicy();
+        $cmd->setLaravel(app());
+        $tester = new CommandTester($cmd);
+        $args = ['--source' => $source];
+        if ($digest !== null) $args['--confirm'] = $digest;
+        return [$tester->execute($args), trim($tester->getDisplay())];
+    }
+
+    public function test_bundled_schema_preserves_every_legacy_field_and_default(): void
+    {
+        $legacy = json_decode(file_get_contents(base_path('plugins-core/SubscriptionControl/config.json')), true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame($legacy['config'], SubscriptionPolicy::fields());
+    }
+
+    private function stage(array $config): string
+    {
+        Cache::put(self::SOURCE, [['code' => 'subscription_control', 'config' => json_encode($config)]]);
+        [$rc, $preview] = $this->runImport();
+        self::assertSame(0, $rc);
+        return json_decode($preview, true, 512, JSON_THROW_ON_ERROR)['digest'];
+    }
+
+    public function test_cache_only_import_requires_matching_review_and_preserves_receipts_and_ai_gate(): void
+    {
+        foreach (['v2_subscription_control_event', 'v2_machine_risk_credential_action'] as $name) {
+            Schema::create($name, fn (Blueprint $t) => $t->string('proof'));
+            DB::table($name)->insert(['proof' => 'old-receipt']);
+        }
+        self::assertSame(1, $this->runImport()[0]);
+        $old = $this->stage(['enable_rate_limit' => false, 'rate_limit_requests' => 10]);
+        $digest = $this->stage(['enable_rate_limit' => false, 'rate_limit_requests' => 11]);
+        self::assertSame(1, $this->runImport($old)[0]);
+        self::assertSame(0, DB::table('v2_subscription_risk_policy')->count());
+        self::assertSame(0, $this->runImport($digest)[0]);
+        self::assertSame(0, $this->runImport($digest)[0]);
+        self::assertSame(1, DB::table('v2_subscription_risk_policy')->count());
+        Cache::forget(self::SOURCE);
+        Schema::drop('v2_plugins');
+        config(['risk_center.builtin_subscription' => true]);
+        self::assertFalse(SubscriptionPolicy::aiEnabled());
+        self::assertFalse(SubscriptionPolicy::decode(SubscriptionPolicy::row()->config)['enable_rate_limit']);
+        foreach (['v2_subscription_control_event', 'v2_machine_risk_credential_action'] as $name) {
+            self::assertSame(['old-receipt'], DB::table($name)->pluck('proof')->all());
+        }
+    }
+
+    public function test_missing_builtin_policy_never_uses_legacy_cache_or_defaults(): void
+    {
+        $this->stage(['enable_rate_limit' => true]);
+        config(['risk_center.builtin_subscription' => true]);
+        $this->expectExceptionMessage('subscription_risk_policy_not_imported');
+        SubscriptionPolicy::engine();
+    }
+
+    public function test_database_source_preserves_disabled_policy_even_if_cache_still_enables_it(): void
+    {
+        $this->stage(['enable_rate_limit' => true]);
+        DB::table('v2_plugins')->insert(['code' => 'subscription_control', 'is_enabled' => false, 'config' => '{"enable_rate_limit":false}']);
+        [, $json] = $this->runImport(null, 'database');
+        $preview = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+        self::assertFalse($preview['sources_agree']);
+        self::assertSame(0, $this->runImport($preview['digest'], 'database')[0]);
+        config(['risk_center.builtin_subscription' => true]);
+        self::assertNull(SubscriptionPolicy::engine());
+        self::assertFalse(SubscriptionPolicy::aiEnabled());
+    }
+
+    public function test_builtin_http_counts_once_with_legacy_adapter_present_then_throttles_without_rotating(): void
+    {
+        $digest = $this->stage(['enable_rate_limit' => true, 'rate_limit_requests' => 2, 'rate_limit_window' => 300,
+            'enable_ip_intelligence' => false, 'enable_auto_trusted_node_ips' => false, 'enable_auto_trusted_machine_ips' => false,
+            'enable_auto_trusted_node_dns' => false, 'enable_email_notice' => false, 'enable_telegram_notice' => false]);
+        self::assertSame(0, $this->runImport($digest)[0]);
+        config(['risk_center.builtin_subscription' => true]);
+        $plugin = new Plugin('subscription_control');
+        $plugin->boot();
+        self::assertFalse(HookManager::hasHook('client.subscribe.access'));
+        self::assertFalse(HookManager::hasHook('user.subscribe.response'));
+        // A previously registered callback must also become inert; skipping new registration alone is insufficient.
+        config(['risk_center.builtin_subscription' => false]);
+        $plugin->setConfig(['enable_rate_limit' => true, 'rate_limit_requests' => 2, 'rate_limit_window' => 300]);
+        $plugin->boot();
+        config(['risk_center.builtin_subscription' => true]);
+        self::assertTrue(HookManager::hasHook('client.subscribe.access'));
+        $this->createUserTable();
+        $user = User::create(['email' => 'unit@example.test', 'uuid' => 'unchanged', 'token' => 'synthetic', 'transfer_enable' => 100]);
+        Cache::put('subscription_control:rate_limit:' . $user->id, [time()], 300);
+        $request = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => '127.0.0.1', 'HTTP_USER_AGENT' => 'Unit']);
+        $request->setUserResolver(fn () => $user);
+        $controller = new class extends ClientController {
+            public function doSubscribe(Request $request, $user, $servers = null) { return response('ok'); }
+        };
+        self::assertSame(200, $controller->subscribe($request)->getStatusCode());
+        self::assertCount(2, Cache::get('subscription_control:rate_limit:' . $user->id));
+        try {
+            $controller->subscribe($request);
+            self::fail('Expected HTTP 429 on exhaustion of the existing window');
+        } catch (InterceptResponseException $e) {
+            self::assertSame(429, $e->getResponse()->getStatusCode());
+        }
+        self::assertSame('unchanged', $user->refresh()->uuid);
+        self::assertSame('synthetic', $user->token);
+    }
+
+    public function test_native_admin_write_requires_current_revision_and_retains_unedited_rules(): void
+    {
+        $this->runImport($this->stage(['enable_rate_limit' => false, 'rate_limit_requests' => 10]));
+        config(['risk_center.builtin_subscription' => true]);
+        Schema::drop('v2_plugins');
+        $controller = new SubscriptionControlController();
+        $rev = $controller->policy()->getData(true)['data']['revision'];
+        $save = fn ($value) => $controller->savePolicy(Request::create('/', 'POST', ['revision' => $rev, 'rules' => ['rate_limit_requests' => $value]]));
+        self::assertSame(422, $save('invalid')->getStatusCode());
+        self::assertSame(200, $save(11)->getStatusCode());
+        self::assertSame(409, $save(12)->getStatusCode());
+        self::assertSame(['enable_rate_limit' => false, 'rate_limit_requests' => 11], SubscriptionPolicy::decode(SubscriptionPolicy::row()->config));
+    }
+
+    public function test_confirmed_30_per_300_rolls_per_account_without_waking_shadow_ai(): void
+    {
+        // Full-shaped cache fixture. Never copy production IP lists into test data.
+        $before = array_replace(array_map(fn ($field) => $field['default'] ?? null, SubscriptionPolicy::fields()), [
+            'enable_rate_limit' => false, 'rate_limit_requests' => 10, 'rate_limit_window' => 86400,
+            'enable_client_ua_whitelist' => false, 'enable_ip_limit' => false, 'enable_leak_guard' => false,
+            'enable_leak_guard_strict_mode' => false, 'enable_node_source_ip_managed_routes' => true,
+            'client_ua_unknown_action' => 'observe', 'multi_region_online_action' => 'observe',
+            'multi_region_pull_action' => 'observe', 'multi_ua_action' => 'observe', 'ip_limit_action' => 'throttle',
+            'leak_guard_action' => 'throttle', 'leak_guard_escalate_action' => 'throttle', 'source_batch_action' => 'throttle',
+            'node_source_ip_provider_policy' => "example-a=allow\nexample-b=block", 'source_ip_deny_cidrs' => "192.0.2.1\n198.51.100.0/28",
+            'enable_one_time' => false, // Isolate account refresh from the separate lifetime link-use quota.
+            'enable_ip_intelligence' => false, 'enable_auto_trusted_node_ips' => false, 'enable_auto_trusted_machine_ips' => false,
+            'enable_auto_trusted_node_dns' => false, 'enable_email_notice' => false, 'enable_telegram_notice' => false]);
+        $digest = $this->stage($before);
+        $originalCache = Cache::get(self::SOURCE);
+        self::assertSame(0, $this->runImport($digest)[0]);
+        $legacy = new Plugin('subscription_control');
+        $legacy->setConfig(['enable_rate_limit' => true, 'rate_limit_requests' => 1, 'rate_limit_window' => 300]);
+        $legacy->boot();
+        config(['risk_center.builtin_subscription' => true]);
+        $this->createUserTable();
+        foreach (['v2_subscription_ai_action', 'v2_subscription_ai_policy'] as $name) {
+            Schema::create($name, function (Blueprint $t) { $t->id(); $t->text('config')->nullable(); });
+        }
+        DB::table('v2_subscription_ai_policy')->insert(['id' => 1, 'config' => '{"ai_auto_enabled":true,"ai_auto_mode":"shadow"}']);
+        $admin = new SubscriptionControlController();
+        $rules = ['enable_rate_limit' => true, 'rate_limit_requests' => 30, 'rate_limit_window' => 300];
+        $rev = $admin->policy()->getData(true)['data']['revision'];
+        self::assertSame(200, $admin->savePolicy(Request::create('/', 'POST', ['revision' => $rev, 'rules' => $rules]))->getStatusCode());
+        self::assertSame(array_replace($before, $rules), $admin->policy()->getData(true)['data']['rules']);
+        self::assertSame($originalCache, Cache::get(self::SOURCE));
+        $effective = app(\App\Services\SubscriptionAiAutomationService::class)->settings();
+        self::assertFalse($effective['ai_auto_enabled']);
+        self::assertSame('shadow', $effective['ai_auto_mode']);
+
+        $client = new class extends ClientController {
+            public function doSubscribe(Request $request, $user, $servers = null) { return response('ok'); }
+        };
+        $pull = function (User $account) use ($client): int {
+            $request = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => '127.0.0.1', 'HTTP_USER_AGENT' => 'Unit']);
+            $request->setUserResolver(fn () => $account);
+            try { return $client->subscribe($request)->getStatusCode(); }
+            catch (InterceptResponseException $e) { return $e->getResponse()->getStatusCode(); }
+        };
+        $first = User::create(['uuid' => 'first', 'token' => 'synthetic-first', 'transfer_enable' => 100]);
+        $other = User::create(['uuid' => 'other', 'token' => 'synthetic-other', 'transfer_enable' => 100]);
+        $key = 'subscription_control:rate_limit:' . $first->id;
+        for ($i = 1; $i <= 30; $i++) self::assertSame(200, $pull($first), "Request #$i");
+        self::assertSame(429, $pull($first));
+        self::assertCount(30, Cache::get($key));
+        self::assertSame(200, $pull($other));
+        // Age just one synthetic timestamp; a rolling window must free one slot, not the whole quota.
+        $timestamps = Cache::get($key);
+        $timestamps[0] = time() - 301;
+        Cache::put($key, $timestamps, 300);
+        self::assertSame(200, $pull($first));
+        self::assertSame(429, $pull($first));
+        self::assertSame(['first', 'synthetic-first', false], [$first->refresh()->uuid, $first->token, (bool) $first->banned]);
+        self::assertSame(0, DB::table('v2_subscription_ai_action')->count());
+        self::assertSame('{"ai_auto_enabled":true,"ai_auto_mode":"shadow"}', DB::table('v2_subscription_ai_policy')->value('config'));
+
+        // Model a reconciled legacy source and a fresh Web process, retaining all request counters.
+        $target = $admin->policy()->getData(true)['data']['rules'];
+        $rollbackCache = $originalCache;
+        $rollbackCache[0]['config'] = json_encode($target, JSON_THROW_ON_ERROR);
+        Cache::put(self::SOURCE, $rollbackCache);
+        app()->instance('hook.filters', []);
+        config(['risk_center.builtin_subscription' => false]);
+        (new \App\Services\Plugin\PluginManager())->initializeEnabledPlugins();
+        self::assertTrue(HookManager::hasHook('client.subscribe.access'));
+        self::assertSame(429, $pull($first));
+        self::assertCount(30, Cache::get($key));
+        self::assertSame(200, $pull($other));
+        self::assertCount(2, Cache::get('subscription_control:rate_limit:' . $other->id));
+        self::assertFalse(SubscriptionPolicy::aiEnabled());
+        self::assertSame(['first', 'synthetic-first', false], [$first->refresh()->uuid, $first->token, (bool) $first->banned]);
+    }
+
+    public function test_legacy_event_and_node_receipt_readback_across_both_owners(): void
+    {
+        (require database_path('migrations/2026_05_30_000001_create_subscription_control_event_table.php'))->up();
+        (require database_path('migrations/2026_11_20_000001_create_machine_risk_credential_actions.php'))->up();
+        $when = time() - 600;
+        DB::table('v2_subscription_control_event')->insert(['event_id' => 'fixture-event', 'code' => 'rate_limit',
+            'reason' => 'fixture', 'action' => 'throttle', 'user_id' => 7, 'created_at' => $when, 'updated_at' => $when]);
+        $ledger = DB::table('v2_machine_risk_credential_action');
+        $receiptId = $ledger->insertGetId(['event_id' => 17, 'user_id' => 7, 'site_id' => 1,
+            'policy_revision' => 2, 'leak_review_id' => 3, 'action' => 'reset_both', 'pre_epoch' => 'before',
+            'post_epoch' => 'after', 'rotated_at' => $when]);
+        $read = function () {
+            $events = (new SubscriptionControlEventStore())->recent();
+            $receipts = app(MachineRiskCredentialActions::class)->receiptsFor([['user_id' => 7]]);
+            return [array_column($events, 'id'), (array) $receipts[7]];
+        };
+        $original = $read();
+        self::assertSame(['fixture-event'], $original[0]);
+        self::assertSame($receiptId, (int) $original[1]['id']);
+        self::assertSame($when, (int) $original[1]['rotated_at']);
+        self::assertSame(0, $this->runImport($this->stage(['enable_rate_limit' => false]))[0]);
+        foreach ([true, false] as $builtin) {
+            config(['risk_center.builtin_subscription' => $builtin]);
+            self::assertSame($original, $read());
+            self::assertSame(1, $ledger->count());
+            self::assertSame(1, DB::table('v2_subscription_control_event')->count());
+        }
+    }
+
+    public function test_two_quota_decisions_for_the_same_credential_cannot_rotate_it_twice(): void
+    {
+        $this->runImport($this->stage(['enable_one_time' => true]));
+        config(['risk_center.builtin_subscription' => true]);
+        $this->createUserTable();
+        $user = User::create(['uuid' => 'old', 'token' => 'synthetic-epoch']);
+        $engine = SubscriptionPolicy::engine();
+        $rotate = new \ReflectionMethod($engine, 'resetSubscriptionCredentials');
+        self::assertTrue($rotate->invoke($engine, $user->id, 'synthetic-epoch'));
+        $first = $user->fresh();
+        self::assertNotSame('old', $first->uuid);
+        self::assertFalse($rotate->invoke($engine, $user->id, 'synthetic-epoch'));
+        self::assertSame([$first->uuid, $first->token], [$user->refresh()->uuid, $user->token]);
+    }
+
+    public function test_legacy_and_panel_scheduling_share_one_owner_and_keep_existing_mutex_names(): void
+    {
+        $this->runImport($this->stage(['enable_node_source_ip_managed_routes' => true, 'enable_online_ip_threshold' => true]));
+        config(['risk_center.builtin_subscription' => true]);
+        app()->instance(\Illuminate\Console\Scheduling\EventMutex::class, $this->createMock(\Illuminate\Console\Scheduling\EventMutex::class));
+        app()->instance(\Illuminate\Console\Scheduling\SchedulingMutex::class, $this->createMock(\Illuminate\Console\Scheduling\SchedulingMutex::class));
+        $schedule = new \Illuminate\Console\Scheduling\Schedule();
+        (new Plugin('subscription_control'))->schedule($schedule);
+        SubscriptionPolicy::engine()->registerRiskSchedule($schedule);
+        self::assertSame(['plugin:subscription_control:prune_events', 'plugin:subscription_control:managed_node_routes', 'plugin:subscription_control:online_ip_threshold'],
+            array_column($schedule->events(), 'description'));
+    }
+
+    public function test_kernel_registers_each_subscription_job_once_before_after_and_on_rollback(): void
+    {
+        $digest = $this->stage(['enable_node_source_ip_managed_routes' => true, 'enable_online_ip_threshold' => true]);
+        self::assertSame(0, $this->runImport($digest)[0]);
+        $backup = $this->createMock(\App\Services\Backup\BackupService::class);
+        $backup->method('settings')->willReturn(['enabled' => false]);
+        app()->instance(\App\Services\Backup\BackupService::class, $backup);
+        app()->instance(\Illuminate\Console\Scheduling\EventMutex::class, $this->createMock(\Illuminate\Console\Scheduling\EventMutex::class));
+        app()->instance(\Illuminate\Console\Scheduling\SchedulingMutex::class, $this->createMock(\Illuminate\Console\Scheduling\SchedulingMutex::class));
+        $kernel = new \App\Console\Kernel(app(), new \Illuminate\Events\Dispatcher(app()));
+        foreach ([false, true, false] as $builtin) {
+            config(['risk_center.builtin_subscription' => $builtin]);
+            $schedule = new \Illuminate\Console\Scheduling\Schedule();
+            (new \ReflectionMethod($kernel, 'schedule'))->invoke($kernel, $schedule);
+            $jobs = [];
+            foreach ($schedule->events() as $event) {
+                if (!str_starts_with($event->description ?? '', 'plugin:subscription_control:')) continue;
+                self::assertTrue($event->onOneServer && $event->withoutOverlapping);
+                $jobs[] = $event->description;
+            }
+            self::assertSame(['plugin:subscription_control:prune_events', 'plugin:subscription_control:managed_node_routes',
+                'plugin:subscription_control:online_ip_threshold'], $jobs);
+            self::assertSame(!$builtin, array_key_exists(SubscriptionPolicy::CODE, app(\App\Services\Plugin\PluginManager::class)->getEnabledPlugins()));
+            self::assertFalse(SubscriptionPolicy::aiEnabled());
+        }
+    }
+}

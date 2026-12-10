@@ -100,6 +100,12 @@ class Kernel extends ConsoleKernel
             ])->dailyAt('3:35')->onOneServer()->withoutOverlapping();
         }
 
+        try {
+            \App\Services\RiskCenter\SubscriptionPolicy::engine()?->registerRiskSchedule($schedule);
+        } catch (Throwable $e) {
+            // An unready subscription policy must not prevent unrelated jobs from being scheduled.
+            Log::error('Built-in subscription risk schedule unavailable', ['error_type' => $e::class]);
+        }
         app(PluginManager::class)->registerPluginSchedules($schedule);
 
     }

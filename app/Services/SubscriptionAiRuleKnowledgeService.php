@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Services;
 
-use App\Models\Plugin;
 use App\Services\Plugin\PluginConfigService;
 use RuntimeException;
 
@@ -45,14 +44,14 @@ final class SubscriptionAiRuleKnowledgeService
     public function snapshot(): array
     {
         $fields = app(PluginConfigService::class)->getConfig('subscription_control');
-        $plugin = Plugin::query()->where('code', 'subscription_control')->first();
+        $plugin = \App\Services\RiskCenter\SubscriptionPolicy::row();
         $rules = [];
         foreach (self::RULES as $id => [$switch, $trigger, $purpose, $caveat]) {
             $parameters = [];
             foreach (self::PARAMETERS[$id] ?? [] as $key) $parameters[$key] = $this->number($fields[$key]['value'] ?? null);
             $rule = ['id' => $id, 'configured_enabled' => filter_var($fields[$switch]['value'] ?? false, FILTER_VALIDATE_BOOL),
                 'configured_parameters' => $parameters, 'trigger' => $trigger, 'purpose' => $purpose, 'caveat' => $caveat,
-                'effective_response' => \Plugin\SubscriptionControl\Services\SubscriptionRiskResponsePolicy::forEvent($id)];
+                'effective_response' => \App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy::forEvent($id)];
             if ($id === 'subscription_leak_guard') {
                 $rule['effective_response'] = 'observe_or_request_throttle';
                 foreach (['strict_mode' => 'enable_leak_guard_strict_mode', 'escalation_enabled' => 'enable_leak_guard_escalation', 'ip_intelligence_enabled' => 'enable_ip_intelligence'] as $name => $key) {
@@ -64,8 +63,8 @@ final class SubscriptionAiRuleKnowledgeService
             $rules[] = $rule;
         }
         $sources = [];
-        foreach (['Plugin.php', 'Services/SubscriptionRiskAnalyzer.php', 'Services/SubscriptionRiskResponsePolicy.php'] as $file) {
-            $sources[$file] = hash_file('sha256', base_path('plugins-core/SubscriptionControl/' . $file));
+        foreach (['SubscriptionChecks.php', 'Rules/SubscriptionRiskAnalyzer.php', 'Rules/SubscriptionRiskResponsePolicy.php'] as $file) {
+            $sources[$file] = hash_file('sha256', app_path('Services/RiskCenter/' . $file));
         }
         $pack = ['protocol' => self::VERSION, 'available' => $fields !== [], 'plugin_enabled' => (bool) $plugin?->is_enabled,
             'engine_revision' => hash('sha256', json_encode($sources, JSON_THROW_ON_ERROR)), 'rules' => $rules,

@@ -75,6 +75,9 @@ class PluginController extends Controller
             ->keyBy('code')
             ->toArray();
 
+        if (\App\Services\RiskCenter\SubscriptionPolicy::builtin()) {
+            $installedPlugins['subscription_control'] = ['is_enabled' => \App\Services\RiskCenter\SubscriptionPolicy::row()->is_enabled];
+        }
         $plugins = [];
 
         $directories = $this->pluginManager->getPluginDirectories();

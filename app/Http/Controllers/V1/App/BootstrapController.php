@@ -107,6 +107,8 @@ class BootstrapController extends Controller
         }
         $userService = new UserService();
         $subscribe['reset_day'] = $userService->getResetDay($user);
+        $engine = \App\Services\RiskCenter\SubscriptionPolicy::engine();
+        if ($engine) $subscribe = $engine->attachSubscribeNotice($subscribe);
         $subscribe = HookManager::filter('user.subscribe.response', $subscribe);
         if (isset($subscribe['plan'])) {
             $subscribe['plan'] = $this->normalizeSubscribePlan($request, $subscribe['plan']);

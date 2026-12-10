@@ -1,0 +1,500 @@
+{
+  "enable_ua_blacklist": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用UA黑名单",
+    "description": "开启后将检测并拦截明确恶意的 User-Agent，并把真实订阅来源 IP 永久加入来源黑名单"
+  },
+  "ua_blacklist": {
+    "type": "text",
+    "default": "Censys\nNone\nMozilla/5.0 (bang2013@atomicmail.io)\nJava-http-client\nApache-HttpClient\nShodan\nzgrab\nzmap\nmasscan\nnuclei\nsqlmap\nNikto\ndaed/v0.4.0rc1 (like v2rayA/1.0 WebRequestHelper) (like v2rayN/1.0 WebRequestHelper)\ndaed\ndaed/v0.4.0rc1\nMatsuri\n${sub_ua}\nscan\nASUS\nChrome/2\nChrome/3\nChrome/4\nChrome/5\nChrome/6\nChrome/16.0.912.77\nZTE\nAndroid 9\npython-requests/2.9.1\npython-requests/2.22.0\nGo-http-client\nsubconverter\nWebRequestHelper",
+    "label": "恶意 UA 黑名单（逗号或换行分隔，模糊匹配）",
+    "description": "明确恶意或脚本探测 UA。命中后直接拒绝订阅请求，并把解析后的真实客户端 IP 永久写入订阅来源 IP 黑名单；不会重置用户订阅 token 和节点 uuid"
+  },
+  "enable_ua_block_only": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用UA仅拒绝规则",
+    "description": "开启后将拒绝浏览器等不适合拉取订阅的 UA，但不会封禁来源 IP，也不会重置用户订阅 token 和节点 uuid"
+  },
+  "ua_block_only_keywords": {
+    "type": "text",
+    "default": "Mozilla\nChrome\nSafari\nFirefox\nChromium\nCriOS\nFxiOS\nVersion/\nMobile Safari\nEdg/\nEdge\nOPR/\nOpera\nMSIE\nTrident\nSamsungBrowser\nUCBrowser\nYaBrowser\nDuckDuckGo\nVivaldi\nBrave\nAvast\nAVG\nWhale\nMiuiBrowser\nHuaweiBrowser\nHeyTapBrowser\nQuark\nSogouMobileBrowser\nBaiduBrowser\nTelegram\nTelegramBot\nWeChat\nWeixin\nMicroMessenger\nQQ\nMQQBrowser\nWeibo",
+    "label": "仅拒绝访问 UA（逗号或换行分隔，模糊匹配）",
+    "description": "普通浏览器、微信/TG/QQ/微博等内置浏览器或误点订阅链接的 UA。命中后只返回拒绝访问，不封禁 IP、不重置凭证"
+  },
+  "enable_client_ua_whitelist": {
+    "type": "boolean",
+    "default": false,
+    "label": "高级：启用客户端UA白名单",
+    "description": "默认关闭。UA 容易伪造且容易误伤正常客户端；仅在需要严格限定订阅客户端时手动开启"
+  },
+  "client_ua_whitelist": {
+    "type": "text",
+    "default": "mihomo\nsing-box\nsingbox\nsfa\nshadowrocket\nclashmeta\nclash-meta\nclashx.meta\nclashxmeta\nclashmetaforandroid\nclash-verge\nclash-verge-rev\nclashvergerev\nclash-nyanpasu\nclashnyanpasu\ngui.for.clash\nguiforclash\nflclash\nflclashx\nclashmi\nflyclash\nyumebox\nbettbox\nmonadbox\nclashfest\npandora-box\npandorabox\nmihomosh\nmihomo-tui\nmihomotui\nkoala\nstelliberty\nclash-xiaoy\nclashxiaoy\ngoclashz\nzephyr\nslothclash\nclashmac\nclashbar\ncatbar\nmihoro\nshellcrash\nopenclash\nopenwrt-nikki\nnikki\nssclash\nvclash\nmerlinclash\nclashbox\ndeckyclash\ntomoon\nv2rayn\nv2rayng\nv2aya\nnekobox\nnekoray\nsparkle\nhiddify\nkaring\ngui.for.singbox\ngui.for.sing-box\nguiforsingbox\nonebox\nqsing-box\nqsingbox\nsing-box-windows\nsingbox-windows\nsingbox-launcher\nsing-box-launcher\nstash\nstreisand\nthrone\nquantumult-x\nquantumult\nsurge\nloon",
+    "label": "客户端UA白名单（逗号或换行分隔）",
+    "description": "填写允许拉取订阅的客户端关键词或内置分类。ClashMetaForAndroid 属于正常客户端；旧 ClashForAndroid / ClashForWindows 不默认放行"
+  },
+  "client_ua_unknown_action": {
+    "type": "string",
+    "default": "observe",
+    "label": "非白名单客户端处理策略",
+    "description": "未知客户端只记录观察，不重置凭据；浏览器、空 UA 和脚本仍仅拒绝本次请求。UA 本身不能证明订阅泄露"
+  },
+  "trusted_proxy_cidrs": {
+    "type": "text",
+    "default": "127.0.0.0/8\n::1/128\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\nfc00::/7\nfe80::/10\n103.21.244.0/22\n103.22.200.0/22\n103.31.4.0/22\n104.16.0.0/13\n104.24.0.0/14\n108.162.192.0/18\n131.0.72.0/22\n141.101.64.0/18\n162.158.0.0/15\n172.64.0.0/13\n173.245.48.0/20\n188.114.96.0/20\n190.93.240.0/20\n197.234.240.0/22\n198.41.128.0/17\n2400:cb00::/32\n2606:4700::/32\n2803:f800::/32\n2405:b500::/32\n2405:8100::/32\n2a06:98c0::/29\n2c0f:f248::/32",
+    "label": "可信代理 CIDR 列表",
+    "description": "仅对受控代理解析 X-Forwarded-For，并从右向左校验代理链。CF-Connecting-IP 只由直接相连的已知 Cloudflare 边缘提供；不把客户端自带的头当身份"
+  },
+  "trusted_egress_ips": {
+    "type": "text",
+    "default": "",
+    "label": "自有节点/可信出口 IP 列表",
+    "description": "填写自有节点出口或可信出口 IP/CIDR，仅降低出口共享导致的 IP/地区误报。不授予转发头权限；手工反代地址须另填可信代理 CIDR"
+  },
+  "enable_auto_trusted_node_ips": {
+    "type": "boolean",
+    "default": true,
+    "label": "自动识别自有节点出口 IP",
+    "description": "开启后自动从节点 host/ips 字段和机器上报状态补充可信出口，适合服务器 IP 经常变化的场景"
+  },
+  "enable_auto_trusted_machine_ips": {
+    "type": "boolean",
+    "default": true,
+    "label": "信任节点机器上报 IP",
+    "description": "开启后读取在线机器最近上报的 public_ipv4/public_ipv6/panel_seen，自动作为自有节点出口"
+  },
+  "enable_auto_trusted_node_dns": {
+    "type": "boolean",
+    "default": true,
+    "label": "解析节点域名作为可信出口",
+    "description": "只解析节点 host 的 A/AAAA，跳过 Cloudflare 边缘 IP；SNI、Reality 伪装域名及 WS Host 不作为可信出口，也不授予转发头权限"
+  },
+  "auto_trusted_node_ip_cache_ttl_seconds": {
+    "type": "number",
+    "default": 300,
+    "label": "自动可信出口缓存时间（秒）",
+    "description": "自动识别结果的缓存时间。动态 IP 场景建议 300 秒"
+  },
+  "auto_trusted_machine_stale_seconds": {
+    "type": "number",
+    "default": 900,
+    "label": "机器上报 IP 有效时间（秒）",
+    "description": "只信任最近该时间内仍在上报的节点机器 IP，避免旧 IP 被长期信任"
+  },
+  "enable_source_ip_denylist": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用订阅来源 IP 黑名单",
+    "description": "默认开启。真实客户端来源 IP 命中下方 IP/CIDR、ASN 或组织关键词时，将按黑名单策略处理"
+  },
+  "source_ip_deny_cidrs": {
+    "type": "text",
+    "default": "",
+    "label": "订阅来源 IP/CIDR 黑名单",
+    "description": "每行一个 IP 或 CIDR，例如 107.150.104.0/21。只用于订阅侧拦截，不会同步到节点 source_ip 托管路由"
+  },
+  "source_ip_deny_asns": {
+    "type": "text",
+    "default": "AS135377\nAS59077\nAS45102\nAS37963\nAS134963\nAS24429\nAS45090\nAS133478\nAS132203\nAS136907\nAS55990\nAS131444\nAS16509\nAS14618\nAS7224\nAS8075\nAS8068\nAS8069\nAS12076",
+    "label": "订阅来源 ASN 黑名单",
+    "description": "每行一个 ASN，支持 AS135377 或 135377。默认预置 UCloud、阿里云、腾讯云、华为云、AWS、Azure 常见 ASN，开启黑名单后生效"
+  },
+  "source_ip_deny_org_keywords": {
+    "type": "text",
+    "default": "ucloud\nUCLOUD INFORMATION TECHNOLOGY\naliyun\nalibaba\nalibaba cloud\ntaobao network\ntencent\ntencent cloud\nhuawei cloud\nhuawei clouds\nhuaweicloud\nbaidu cloud\nbaidu netcom\nvolcengine\nbytedance\nbyteplus\ntianyi cloud\nctyun\nchina mobile cloud\njd cloud\njcloud\nkingsoft cloud\namazon\namazon web services\namazon technologies\nmicrosoft\nmicrosoft azure\nazure",
+    "label": "订阅来源组织关键词黑名单",
+    "description": "每行一个组织名关键词，基于 Team Cymru ASN 组织名匹配。适合 UCloud、阿里云、腾讯云、华为云、AWS、Azure 等云厂商"
+  },
+  "source_ip_deny_action": {
+    "type": "string",
+    "default": "block",
+    "label": "订阅来源黑名单命中策略",
+    "description": "固定按 block 处理：命中后直接拒绝订阅请求，不重置订阅 token 和节点 uuid"
+  },
+  "enable_node_source_ip_managed_routes": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用节点来源 IP 托管路由",
+    "description": "开启后，插件会在路由管理中生成云厂商/高置信前缀的 source_ip 禁止访问规则，并自动绑定到启用节点。订阅来源 IP/CIDR 黑名单不会同步到节点。"
+  },
+  "enable_node_source_ip_route_learned_prefixes": {
+    "type": "boolean",
+    "default": true,
+    "label": "使用近期风控事件学习节点封禁前缀",
+    "description": "只从近 3 天明确命中来源黑名单且实际 block 的事件学习云厂商前缀；观察、限流和历史行为重置事件不会升级成节点封禁"
+  },
+  "enable_node_source_ip_builtin_provider_cidrs": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用内置云厂商 CIDR 种子",
+    "description": "开启后，节点托管路由会使用内置的高置信云厂商 CIDR 种子，避免新安装时云厂商策略显示为 0。"
+  },
+  "enable_node_source_ip_bgp_prefix_refresh": {
+    "type": "boolean",
+    "default": true,
+    "label": "自动刷新云厂商 BGP 前缀",
+    "description": "开启后，插件会按内置 ASN 目录定期从公开 BGP 数据刷新云厂商 CIDR，并合并到节点 source_ip 路由。"
+  },
+  "node_source_ip_bgp_prefix_cache_hours": {
+    "type": "number",
+    "default": 24,
+    "label": "BGP 前缀缓存时间（小时）",
+    "description": "云厂商 ASN 到 CIDR 的刷新缓存时间。建议 24 小时，避免频繁请求公开 BGP 数据源。"
+  },
+  "node_source_ip_managed_max_prefixes_per_provider": {
+    "type": "number",
+    "default": 300,
+    "label": "每个云厂商最多下发前缀数",
+    "description": "限制自动学习和 BGP 刷新的前缀数量，避免节点配置过大。建议 100-500。"
+  },
+  "node_source_ip_provider_policy": {
+    "type": "text",
+    "default": "ucloud=block\naliyun=block\ntencent=block\nhuawei=block\nbaidu=block\nvolcengine=block\ntianyi=block\nmobile_cloud=block\njdcloud=block\nkingsoft=block\naws=block\nazure=block",
+    "label": "节点来源 IP 云厂商策略",
+    "description": "每行 provider=block/allow。建议在路由管理页使用可视化入口修改。"
+  },
+  "node_source_ip_provider_cidrs": {
+    "type": "text",
+    "default": "",
+    "label": "节点来源 IP 云厂商 CIDR",
+    "description": "可选手动 CIDR 库，格式为 [ucloud] 后每行一个 CIDR。手动 CIDR 会与内置种子、BGP 刷新和近期风控事件学习结果合并。"
+  },
+  "enable_source_batch_detection": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用同源批量订阅检测",
+    "description": "默认开启。同一真实客户端IP在短时间内拉取多个用户订阅会触发风控；轮换UA也会被归入同一来源"
+  },
+  "source_batch_user_threshold": {
+    "type": "number",
+    "default": 3,
+    "label": "同源批量用户阈值",
+    "description": "同一来源在检测窗口内拉取达到该用户数时触发"
+  },
+  "source_batch_window_seconds": {
+    "type": "number",
+    "default": 600,
+    "label": "同源批量检测窗口（秒）",
+    "description": "统计同一来源拉取不同用户订阅的时间窗口"
+  },
+  "source_batch_action": {
+    "type": "string",
+    "default": "throttle",
+    "label": "同源批量命中策略",
+    "description": "固定仅对当前订阅请求返回 429，不重置 token/UUID。至少等待 60 秒后重试；如仍超过检测窗口额度，需等待窗口恢复"
+  },
+  "enable_behavior_baseline_observation": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用用户行为基线观察",
+    "description": "分析所有订阅用户近期常用客户端、地区、IP 指纹和拉取节奏。只记录匿名偏离样本，不拦截请求、不重置凭证、不发送通知"
+  },
+  "behavior_baseline_min_observations": {
+    "type": "number",
+    "default": 8,
+    "label": "行为基线最少样本数",
+    "description": "用户积累达到该次数后才判断习惯偏离，建议保持 8 次或以上"
+  },
+  "behavior_baseline_score_threshold": {
+    "type": "number",
+    "default": 45,
+    "label": "行为偏离观察分数",
+    "description": "组合偏离达到该分数后记录观察事件；无论分数多少都不会自动处罚"
+  },
+  "behavior_baseline_window_seconds": {
+    "type": "number",
+    "default": 2592000,
+    "label": "行为基线保留时间（秒）",
+    "description": "用户停止拉取后保留匿名行为基线的时间，默认 30 天"
+  },
+  "behavior_baseline_event_cooldown_seconds": {
+    "type": "number",
+    "default": 1800,
+    "label": "行为观察事件冷却时间（秒）",
+    "description": "同一用户相同偏离组合在冷却时间内只记录一次，避免观察日志刷屏"
+  },
+  "enable_leak_guard": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用订阅泄露保护模式",
+    "description": "默认开启。将按UA、拉取IP数、地区、在线地区不一致等信号打分；高风险请求会按下方策略处理，避免直接下发真实节点"
+  },
+  "leak_guard_action": {
+    "type": "string",
+    "default": "throttle",
+    "label": "泄露保护命中策略",
+    "description": "分数达标且有至少两类行为佐证时仅返回 429；单一 UA、低流量、缺少在线证据或云厂商标签不单独升级。确认泄露后由管理员轮换凭据"
+  },
+  "enable_leak_guard_strict_mode": {
+    "type": "boolean",
+    "default": false,
+    "label": "启用泄露保护严格模式",
+    "description": "开启后，同一订阅换新拉取IP/UA/地区、缺少在线地区证据都会增加风险分。适合节点正在被针对性封禁时使用"
+  },
+  "enable_leak_guard_escalation": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用泄露保护重复命中升级",
+    "description": "记录重复命中线索，仍只限制当前订阅请求，不自动升级为全账号凭据重置"
+  },
+  "leak_guard_escalate_hits": {
+    "type": "number",
+    "default": 3,
+    "label": "泄露保护升级命中次数",
+    "description": "同一订阅在检测窗口内达到该命中次数后，使用升级策略处理"
+  },
+  "leak_guard_escalate_action": {
+    "type": "string",
+    "default": "throttle",
+    "label": "泄露保护升级策略",
+    "description": "重复命中仍为请求级限流；不会因重试次数增加而自动重置 token/UUID"
+  },
+  "leak_guard_score_threshold": {
+    "type": "number",
+    "default": 80,
+    "label": "泄露保护触发分数",
+    "description": "风险分达到该值时触发保护。脚本/浏览器UA、非白名单UA、拉取地区和在线地区不一致会快速抬高分数"
+  },
+  "leak_guard_active_plan_low_usage_bytes": {
+    "type": "number",
+    "default": 104857600,
+    "label": "有效套餐低流量阈值（字节）",
+    "description": "仅对有套餐且未过期的用户生效。累计已用流量低于该值时只增加基础风险；需要叠加多UA、多IP或地区不一致等信号才会明显抬高风险；默认100MB"
+  },
+  "leak_guard_active_plan_very_low_usage_bytes": {
+    "type": "number",
+    "default": 10485760,
+    "label": "有效套餐极低流量阈值（字节）",
+    "description": "仅对有套餐且未过期的用户生效。累计已用流量低于该值时增加额外风险；默认10MB"
+  },
+  "leak_guard_window_seconds": {
+    "type": "number",
+    "default": 600,
+    "label": "泄露保护检测窗口（秒）",
+    "description": "统计同一订阅在该时间窗口内的拉取IP、UA类别和地区"
+  },
+  "leak_guard_allowed_ip_count": {
+    "type": "number",
+    "default": 2,
+    "label": "泄露保护允许拉取IP数",
+    "description": "同一订阅在检测窗口内超过该拉取IP数会增加风险分"
+  },
+  "leak_guard_allowed_ua_count": {
+    "type": "number",
+    "default": 1,
+    "label": "泄露保护允许UA类别数",
+    "description": "同一订阅在检测窗口内超过该UA类别数会增加风险分"
+  },
+  "leak_guard_allowed_region_count": {
+    "type": "number",
+    "default": 1,
+    "label": "泄露保护允许拉取地区数",
+    "description": "同一订阅在检测窗口内超过该拉取地区数会增加风险分"
+  },
+  "enable_multi_ua_detection": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用同订阅多UA检测",
+    "description": "默认开启。同一订阅在短时间内被多个客户端类别拉取会触发风控"
+  },
+  "multi_ua_allowed_count": {
+    "type": "number",
+    "default": 2,
+    "label": "允许的客户端类别数",
+    "description": "同一订阅在时间窗口内允许出现的客户端类别数量"
+  },
+  "multi_ua_window_seconds": {
+    "type": "number",
+    "default": 600,
+    "label": "多UA检测窗口（秒）",
+    "description": "同一订阅多客户端类别检测的滑动窗口"
+  },
+  "multi_ua_action": {
+    "type": "string",
+    "default": "observe",
+    "label": "多UA命中处理策略",
+    "description": "只记录观察，不拦截、不重置凭据；正常换客户端或多设备使用不能单独认定为泄露"
+  },
+  "enable_multi_region_pull_detection": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用同订阅多地区拉取检测",
+    "description": "默认开启。同一订阅短时间内从多个地区拉取会触发风控"
+  },
+  "multi_region_pull_allowed_count": {
+    "type": "number",
+    "default": 2,
+    "label": "允许的拉取地区数",
+    "description": "同一订阅在时间窗口内允许出现的地区数量"
+  },
+  "multi_region_pull_window_seconds": {
+    "type": "number",
+    "default": 600,
+    "label": "多地区拉取窗口（秒）",
+    "description": "同一订阅多地区拉取检测的滑动窗口"
+  },
+  "multi_region_pull_action": {
+    "type": "string",
+    "default": "observe",
+    "label": "多地区拉取处理策略",
+    "description": "只记录观察，不拦截、不重置凭据；移动网络、旅行与代理出口变化均可能导致地区变化"
+  },
+  "enable_multi_region_online_detection": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用在线多地区检测",
+    "description": "默认开启。插件会读取节点上报的在线IP列表，判断同一用户是否多地区同时在线"
+  },
+  "multi_region_online_allowed_count": {
+    "type": "number",
+    "default": 2,
+    "label": "允许的在线地区数",
+    "description": "同一用户当前在线IP允许出现的地区数量"
+  },
+  "multi_region_online_action": {
+    "type": "string",
+    "default": "observe",
+    "label": "在线多地区处理策略",
+    "description": "只记录在线地区观察，不拦截、不重置凭据；在线地址数量并不等于设备数或异常人数"
+  },
+  "ip_region_cache_ttl_seconds": {
+    "type": "number",
+    "default": 604800,
+    "label": "IP地区缓存时间（秒）",
+    "description": "IP归属地查询结果缓存时间，默认7天"
+  },
+  "enable_ip_intelligence": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用免费 ASN/IP 类型标签",
+    "description": "使用 Team Cymru 免费 DNS ASN 映射识别订阅来源 IP 的 ASN、组织和类型。仅用于展示和泄露保护加分，不单独封禁"
+  },
+  "ip_intelligence_score_weight": {
+    "type": "number",
+    "default": 20,
+    "label": "IP 类型风险加分",
+    "description": "来源 IP 被识别为云厂商/IDC/代理倾向时增加的泄露保护分数；不会单独封禁"
+  },
+  "ip_intelligence_cache_ttl_seconds": {
+    "type": "number",
+    "default": 604800,
+    "label": "IP 类型标签缓存时间（秒）",
+    "description": "ASN/IP 类型查询结果缓存时间，默认7天，减少外部 DNS 查询"
+  },
+  "enable_ua_reset_token": {
+    "type": "boolean",
+    "default": true,
+    "label": "观察旧客户端标识",
+    "description": "命中旧客户端关键词时仅记录观察，不阻断订阅、不重置 token/UUID"
+  },
+  "ua_reset_keywords": {
+    "type": "text",
+    "default": "west2online\nClashForWindows\nClash for Windows\nClashForAndroid\nClash for Android\nClashX/\nClashDotNetFramework\nClash.NET\nclashR\nv2rayN/6.23\nv2rayNG/1.8.\nv2rayNG/1.8.5\nQuantumult%20X/1.0.\nQuantumult%20X/1.0.29\nQuantumult X/1.0.\nLoon/636\nSurge/2390\nStash/2.4.\nSurfboard\nKitsunebi\nSagerNet\nPotatso\nPharos\nPostern\nShadowsocksX-NG\nsstap\nSSD\nv2raytun",
+    "label": "旧客户端观察关键词（逗号或换行分隔）",
+    "description": "仅记录兼容性排查线索。客户端名称或版本本身不能证明凭据已泄露"
+  },
+  "ua_reset_exclude_keywords": {
+    "type": "text",
+    "default": "ClashforWindows/0.19.23",
+    "label": "重置UA排除关键词列表（逗号或换行分隔）",
+    "description": "命中排除关键词时，即使同时命中重置 UA 关键词也不会重置订阅凭证。用于排除确认正常客户端的兼容 UA，例如 Clash Meta for Android 2.11.0.Meta 使用的 ClashforWindows/0.19.23"
+  },
+  "enable_online_ip_threshold": {
+    "type": "boolean",
+    "default": false,
+    "label": "启用在线唯一IP数阈值",
+    "description": "在线地址数超过阈值时记录观察，不重置凭据、不拦截订阅，也不自动断开节点连接"
+  },
+  "online_ip_threshold": {
+    "type": "number",
+    "default": 10,
+    "label": "在线唯一IP数阈值",
+    "description": "只用于观察提示；在线地址数不是设备数，超过此值不会单独触发凭据重置"
+  },
+  "enable_email_notice": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用邮件通知",
+    "description": "命中风控后，向用户邮箱发送提醒邮件"
+  },
+  "enable_telegram_notice": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用 TG 通知",
+    "description": "命中风控后，若用户已绑定 Telegram，则向其发送提醒"
+  },
+  "notify_cooldown_seconds": {
+    "type": "number",
+    "default": 1800,
+    "label": "通知冷却时间（秒）",
+    "description": "同一用户同一风控类型在冷却时间内只发送一次邮件/TG通知，避免刷屏"
+  },
+  "event_retention_days": {
+    "type": "number",
+    "default": 14,
+    "label": "风控事件保留天数",
+    "description": "用于人工复核和 AI 匿名聚合分析，范围 3-30 天；不会把邮箱、完整 IP、Token、UUID 或订阅链接发送给 AI"
+  },
+  "enable_ip_limit": {
+    "type": "boolean",
+    "default": false,
+    "label": "启用订阅IP限制",
+    "description": "开启后将限制时间窗口内不同IP的访问数量"
+  },
+  "ip_limit_count": {
+    "type": "number",
+    "default": 3,
+    "label": "时间窗口内允许的不同IP数量",
+    "description": "在时间窗口内允许访问的不同IP数量"
+  },
+  "ip_limit_window": {
+    "type": "number",
+    "default": 600,
+    "label": "时间窗口（秒）",
+    "description": "IP限制的时间窗口"
+  },
+  "ip_limit_action": {
+    "type": "string",
+    "default": "throttle",
+    "label": "触发限制后的操作",
+    "description": "超过所设窗口额度时只对当前请求返回 429，不重置凭据；窗口恢复后可重新获取订阅"
+  },
+  "enable_rate_limit": {
+    "type": "boolean",
+    "default": false,
+    "label": "启用订阅拉取频率限制",
+    "description": "限制订阅链接的访问频率"
+  },
+  "rate_limit_requests": {
+    "type": "number",
+    "default": 10,
+    "label": "时间窗口内允许的最大拉取次数",
+    "description": "时间窗口内允许的最大请求次数"
+  },
+  "rate_limit_window": {
+    "type": "number",
+    "default": 86400,
+    "label": "频率限制时间窗口（秒）",
+    "description": "频率限制的时间窗口"
+  },
+  "enable_one_time": {
+    "type": "boolean",
+    "default": true,
+    "label": "启用阅后即焚功能",
+    "description": "生成的阅后即焚链接仅能使用有限次数"
+  },
+  "one_time_max_uses": {
+    "type": "number",
+    "default": 10,
+    "label": "生成的阅后即焚链接可被使用的最大次数",
+    "description": "阅后即焚链接的最大使用次数"
+  },
+  "one_time_duration": {
+    "type": "number",
+    "default": 3600,
+    "label": "生成的阅后即焚链接的有效时间（秒）",
+    "description": "阅后即焚链接的有效期"
+  }
+}

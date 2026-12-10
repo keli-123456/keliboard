@@ -195,6 +195,7 @@ class PluginManager
      */
     public function install(string $pluginCode): bool
     {
+        if (\App\Services\RiskCenter\SubscriptionPolicy::owns($pluginCode)) throw new \RuntimeException('builtin_risk_policy');
         $configFile = $this->getPluginPath($pluginCode) . '/config.json';
 
         if (!File::exists($configFile)) {
@@ -366,6 +367,10 @@ class PluginManager
      */
     public function enable(string $pluginCode): bool
     {
+        if (\App\Services\RiskCenter\SubscriptionPolicy::owns($pluginCode)) {
+            $policy = \App\Services\RiskCenter\SubscriptionPolicy::row();
+            return $policy->update(['is_enabled' => true]);
+        }
         $plugin = $this->loadPlugin($pluginCode);
 
         if (!$plugin) {
@@ -412,6 +417,10 @@ class PluginManager
      */
     public function disable(string $pluginCode): bool
     {
+        if (\App\Services\RiskCenter\SubscriptionPolicy::owns($pluginCode)) {
+            $policy = \App\Services\RiskCenter\SubscriptionPolicy::row();
+            return $policy->update(['is_enabled' => false]);
+        }
         $plugin = $this->loadPlugin($pluginCode);
         if (!$plugin) {
             throw new \Exception('Plugin not found');
@@ -435,6 +444,7 @@ class PluginManager
      */
     public function uninstall(string $pluginCode): bool
     {
+        if (\App\Services\RiskCenter\SubscriptionPolicy::owns($pluginCode)) throw new \RuntimeException('builtin_risk_policy');
         $this->disable($pluginCode);
         $this->runMigrationsRollback($pluginCode);
         Plugin::query()->where('code', $pluginCode)->delete();
@@ -452,6 +462,7 @@ class PluginManager
      */
     public function delete(string $pluginCode): bool
     {
+        if (\App\Services\RiskCenter\SubscriptionPolicy::owns($pluginCode)) throw new \RuntimeException('builtin_risk_policy');
         if ($this->isCorePlugin($pluginCode) || in_array($pluginCode, Plugin::PROTECTED_PLUGINS, true)) {
             throw new \Exception('内置插件随系统版本更新，不允许删除文件');
         }
@@ -882,6 +893,7 @@ class PluginManager
      */
     public function update(string $pluginCode): bool
     {
+        if (\App\Services\RiskCenter\SubscriptionPolicy::owns($pluginCode)) throw new \RuntimeException('builtin_risk_policy');
         $dbPlugin = Plugin::where('code', $pluginCode)->first();
         if (!$dbPlugin) {
             throw new \Exception('Plugin not installed: ' . $pluginCode);
@@ -1330,6 +1342,9 @@ class PluginManager
                 ->all();
         }
 
+        if (\App\Services\RiskCenter\SubscriptionPolicy::builtin()) {
+            $plugins = array_values(array_filter($plugins, static fn ($row) => $row['code'] !== 'subscription_control'));
+        }
         if ($type === null) {
             return $plugins;
         }

@@ -35,21 +35,24 @@ class SubscriptionAiBenchmarkService
     {
         $provider = SubscriptionRiskAiSettings::forProvider(app(TicketAiAssistantService::class)->providerSettingsForInternalUse());
         $files = [];
-        foreach (['app/Services/SubscriptionRiskAiSettings.php', 'app/Services/TicketAiProviderClient.php', 'app/Services/SubscriptionAiAutomationService.php', 'app/Services/SubscriptionAiBehaviorService.php', 'app/Services/SubscriptionAiBenchmarkService.php', 'app/Services/SubscriptionAiRuleKnowledgeService.php', 'app/Services/SubscriptionEntryProtectionService.php', 'app/Services/ServerMachine/MachineEntryProtection.php', 'app/Services/ServerMachine/MachineEntryProbe.php', 'app/Http/Controllers/V1/Client/ClientController.php', 'plugins-core/SubscriptionControl/Plugin.php', 'plugins-core/SubscriptionControl/Services/SubscriptionRiskAnalyzer.php', 'plugins-core/SubscriptionControl/config.json'] as $file) {
+        foreach (['app/Services/SubscriptionRiskAiSettings.php', 'app/Services/TicketAiProviderClient.php', 'app/Services/SubscriptionAiAutomationService.php', 'app/Services/SubscriptionAiBehaviorService.php', 'app/Services/SubscriptionAiBenchmarkService.php', 'app/Services/SubscriptionAiRuleKnowledgeService.php', 'app/Services/SubscriptionEntryProtectionService.php', 'app/Services/ServerMachine/MachineEntryProtection.php', 'app/Services/ServerMachine/MachineEntryProbe.php', 'app/Http/Controllers/V1/Client/ClientController.php', 'app/Services/RiskCenter/SubscriptionChecks.php', 'app/Services/RiskCenter/Rules/SubscriptionRiskAnalyzer.php', 'resources/risk-center/subscription-fields.json'] as $file) {
             $files[$file] = hash_file('sha256', base_path($file));
         }
         foreach (['SubscriptionRiskResponsePolicy', 'SubscriptionTrustedEgressResolver', 'SubscriptionClientIpResolver', 'ManagedNodeRouteService'] as $name) {
-            $file = 'plugins-core/SubscriptionControl/Services/' . $name . '.php';
+            $file = 'app/Services/RiskCenter/Rules/' . $name . '.php';
             $files[$file] = hash_file('sha256', base_path($file));
         }
         unset($settings['ai_auto_enabled'], $settings['ai_auto_mode']);
+        foreach (['SubscriptionPolicy', 'SubscriptionProtection'] as $name) {
+            $files[$name] = hash_file('sha256', app_path("Services/RiskCenter/{$name}.php"));
+        }
         $settings['ai_auto_max_seconds'] = min(120, $settings['ai_auto_max_seconds']);
         $settings['ai_auto_allow_reset_token'] = false; $settings['ai_auto_allow_suspend'] = false;
         return hash_hmac('sha256', json_encode([
             'protocol' => self::PROTOCOL, 'settings' => $settings, 'files' => $files,
             'entry_probe_revision' => app(\App\Services\ServerMachine\MachineEntryProbe::class)->configuration()['revision'],
             'provider' => array_intersect_key($provider, array_flip(['base_url', 'model', 'api_key', 'temperature', 'allow_private_provider', 'reasoning_effort', 'timeout', 'max_tokens', 'json_mode'])),
-            'rules' => DB::table('v2_plugins')->where('code', 'subscription_control')->value('config'),
+            'rules' => \App\Services\RiskCenter\SubscriptionPolicy::row()?->config,
         ], JSON_THROW_ON_ERROR), (string) config('app.key'));
     }
 

@@ -8,15 +8,58 @@ use App\Services\SubscriptionControlAiAdvisorService;
 use App\Services\SubscriptionControlCaseReviewService;
 use App\Services\SubscriptionAiAutomationService;
 use App\Services\SubscriptionAiBenchmarkService;
+use App\Services\RiskCenter\SubscriptionPolicy;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
-use Plugin\SubscriptionControl\Services\SubscriptionControlEventStore;
-use Plugin\SubscriptionControl\Services\SubscriptionSourceIpBlockService;
+use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
+use App\Services\RiskCenter\Rules\SubscriptionSourceIpBlockService;
 
 class SubscriptionControlController extends Controller
 {
     private const RECENT_EVENTS_KEY = 'subscription_control:recent_events';
+
+    public function policy(): JsonResponse
+    {
+        if (!SubscriptionPolicy::builtin()) return $this->success(['owner' => 'legacy']);
+        return $this->success($this->policyView(SubscriptionPolicy::row()));
+    }
+
+    public function savePolicy(Request $request): JsonResponse
+    {
+        if (!SubscriptionPolicy::builtin()) return $this->fail([409, 'subscription_policy_not_builtin']);
+        $input = $request->validate(['revision' => 'required|string|size:64', 'enabled' => 'sometimes|boolean', 'rules' => 'sometimes|array']);
+        $changes = $input['rules'] ?? [];
+        $fields = SubscriptionPolicy::fields();
+        foreach ($changes as $key => $value) {
+            if (!isset($fields[$key]) || !match ($fields[$key]['type']) {
+                'boolean' => is_bool($value),
+                'number' => is_int($value),
+                'text', 'string' => is_string($value),
+                default => false,
+            }) return $this->fail([422, 'invalid_subscription_rule']);
+        }
+        return DB::transaction(function () use ($input, $changes) {
+            $row = SubscriptionPolicy::row(true);
+            if (!hash_equals($this->policyRevision($row), $input['revision'])) return $this->fail([409, 'subscription_policy_changed']);
+            if (array_key_exists('enabled', $input)) $row->is_enabled = (bool) $input['enabled'];
+            if ($changes) $row->config = json_encode(array_replace(SubscriptionPolicy::decode($row->config), $changes), JSON_THROW_ON_ERROR);
+            $row->saveOrFail();
+            return $this->success($this->policyView($row));
+        });
+    }
+
+    private function policyRevision(\App\Models\SubscriptionRiskPolicy $row): string
+    {
+        return hash('sha256', (int) $row->is_enabled . ':' . $row->config);
+    }
+
+    private function policyView(\App\Models\SubscriptionRiskPolicy $row): array
+    {
+        return ['owner' => 'builtin', 'enabled' => $row->is_enabled, 'revision' => $this->policyRevision($row),
+            'rules' => SubscriptionPolicy::decode($row->config), 'fields' => SubscriptionPolicy::fields()];
+    }
 
     public function benchmark(Request $request, SubscriptionAiBenchmarkService $service): JsonResponse
     {

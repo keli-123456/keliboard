@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
   "component": "keli-admin",
-  "source_git_sha": "75980b38e99ca66c040bc4d82402294077c61eae",
-  "source_git_short_sha": "75980b3",
+  "source_git_sha": "513a9f2bb3db5ec09541f593722e2dc8e94b48a3",
+  "source_git_short_sha": "513a9f2",
   "source_dirty": false,
-  "generated_at": "2026-12-10T05:15:03.000Z",
+  "generated_at": "2026-12-10T11:13:36.000Z",
   "files": {
     "index.html": {
       "bytes": 6902,
-      "sha256": "17f06088e1b1117850fcd68e21373a8eb76e5ff1a40f1d9c17a0c417392083d0"
+      "sha256": "6598f41efe1ae8d663f1d52257cefa70c6384a8f98768df648d8e9cce4d12186"
     },
     "assets/index.js": {
-      "bytes": 4801847,
-      "sha256": "650cf29a6c428fec06fd7718f557693be03db5f8f3e5d14c1a953cae908e8293"
+      "bytes": 4801312,
+      "sha256": "04d94a0b299a7270c2defc1b35fcf2ad36ece2e4d4ee979d10d90df0c62213b5"
     },
     "assets/index.css": {
       "bytes": 580976,

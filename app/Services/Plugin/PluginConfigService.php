@@ -3,6 +3,7 @@
 namespace App\Services\Plugin;
 
 use App\Models\Plugin;
+use App\Services\RiskCenter\SubscriptionPolicy;
 use Illuminate\Support\Facades\File;
 
 class PluginConfigService
@@ -63,6 +64,10 @@ class PluginConfigService
             }
             $values[$key] = $value;
         }
+        if (SubscriptionPolicy::owns($pluginCode)) {
+            SubscriptionPolicy::change(fn (array $stored) => array_replace($stored, $values));
+            return true;
+        }
         Plugin::query()
             ->where('code', $pluginCode)
             ->update([
@@ -82,6 +87,7 @@ class PluginConfigService
      */
     protected function getDefaultConfig(string $pluginCode): array
     {
+        if (SubscriptionPolicy::owns($pluginCode)) return SubscriptionPolicy::fields();
         $configFile = $this->pluginManager->getPluginPath($pluginCode) . '/config.json';
         if (!File::exists($configFile)) {
             return [];
@@ -99,6 +105,7 @@ class PluginConfigService
      */
     public function getDbConfig(string $pluginCode): array
     {
+        if (SubscriptionPolicy::owns($pluginCode)) return SubscriptionPolicy::decode(SubscriptionPolicy::row()->config);
         $plugin = Plugin::query()
             ->where('code', $pluginCode)
             ->first();

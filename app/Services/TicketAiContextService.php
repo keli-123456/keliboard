@@ -8,7 +8,7 @@ use App\Models\SiteSetting;
 use App\Models\Ticket;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Builder;
-use Plugin\SubscriptionControl\Services\SubscriptionControlEventStore;
+use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
 
 class TicketAiContextService
 {
