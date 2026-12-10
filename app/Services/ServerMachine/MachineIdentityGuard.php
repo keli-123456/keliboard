@@ -10,7 +10,14 @@ class MachineIdentityGuard
 {
     public function observe(int $machineId, Request $request): bool
     {
-        return $this->observeInstallation($machineId, $request->header('X-Keli-Instance-Id'));
+        $id = $request->header('X-Keli-Instance-Id');
+        $conflict = $this->observeInstallation($machineId, $id);
+        try {
+            \App\Services\ServerMachine\Cloud\MachineFailoverOffline::heard($machineId, $id, now()->timestamp);
+        } catch (\Throwable $error) {
+            report($error);
+        }
+        return $conflict;
     }
     public function observeInstallation(int $machineId, mixed $installation): bool
     {

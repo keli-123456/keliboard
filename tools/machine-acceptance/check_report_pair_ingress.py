@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from operator_report_pair_overlay import patch_pair_controller, patch_pair_inventory, patch_pair_publisher
+from operator_report_pair_overlay import patch_pair_controller, patch_pair_inventory, patch_pair_publisher, patch_source_presence
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,7 +15,7 @@ FILES = {
     "app/Http/Controllers/V2/Server/MachineController.php": patch_pair_controller,
     SERVER + "MachineAddressInventory.php": patch_pair_inventory,
     SERVER + "Cloud/MachineFailoverDomainState.php": patch_pair_publisher,
-    SERVER + "MachineIdentityGuard.php": None,
+    SERVER + "MachineIdentityGuard.php": patch_source_presence,
     SERVER + "MachineFailoverSourceReports.php": None,
 }
 

@@ -8,7 +8,7 @@ import shutil
 import tempfile
 
 
-GUARDS = ("SourceCollector", "Observer", "AcceptedReports", "ReportPair", "Pool", "OperatorPermit")
+GUARDS = ("SourceCollector", "Observer", "Offline", "AcceptedReports", "ReportPair", "Pool", "OperatorPermit")
 REQUIRED = {"artisan", "composer.json", "composer.lock", "bootstrap/app.php", "routes/console.php",
             "vendor/autoload.php", "vendor/composer/autoload_real.php", "bootstrap/cache/packages.php",
             "scripts/start-failover-collector.sh",

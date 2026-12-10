@@ -151,7 +151,8 @@ class MachineFailoverServiceRegistry
         $summary = $this->withSourceEvidence(fn () => MachineFailoverAcceptedReports::forMonitoring($policy->id,
             fn () => app(MachineFailoverObserver::class)->summary($policy, $now, $id)));
         $probe = $summary['probe'] ?? [];
-        $live = in_array($probe['state'] ?? null, ['healthy','failed'], true) && ($probe['valid_until'] ?? 0) >= $now;
+        $offline = ($probe['reason'] ?? null) === MachineFailoverOffline::FAILED && $summary['evidence_current'];
+        $live = !$offline && in_array($probe['state'] ?? null, ['healthy','failed'], true) && ($probe['valid_until'] ?? 0) >= $now;
         $targets = $live ? collect($probe['targets'])->groupBy('target_ip') : collect();
         $current = $live && $summary['evidence_current'];
         // Never turn a last known observation into a live probe or carry a streak across an identity change.
@@ -159,7 +160,7 @@ class MachineFailoverServiceRegistry
         if ($summary['available'] && $source && $source->policy_revision === $policy->revision) {
             $last = MachineFailoverObservation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)
                 ->where('installation_id', $source->installation_id)->whereIn('state', ['healthy','failed'])
-                ->where('checked_at', '<=', $now)->latest('id')->first();
+                ->where('reason','!=',MachineFailoverOffline::FAILED)->where('checked_at', '<=', $now)->latest('id')->first();
         }
         $pending = !$current && $live && $summary['collecting'] && $last && $last->valid_until >= $now
             && $last->checked_at < $probe['checked_at'] && $last->installation_id === $probe['installation_id']
@@ -169,16 +170,16 @@ class MachineFailoverServiceRegistry
             ->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)
             ->whereBetween('observed_at', [$source->created_at ?? 0, $now])
             ->where(fn ($q) => $q->where('installation_id', $id)->orWhereNull('installation_id'))
-            ->latest('id')->limit(128)->get(['installation_id','context_key','state','checked_at','observed_at'])->all() : [];
+            ->latest('id')->limit(128)->get(['installation_id','context_key','state','reason','checked_at','observed_at'])->all() : [];
         return [
             'diagnostic' => MachineSamplingDiagnostics::present($summary, $id ?? '', $recent, $interval, $now),
             // Preserve the legacy last-seen timestamp, but never a validity window for historical evidence.
             'probe_at' => $live ? $probe['checked_at'] : $last?->checked_at, 'valid_until' => $live ? $probe['valid_until'] : null,
             'reachable' => $targets->filter(fn ($group) => $group->contains('status', 'reachable'))->count(),
             'targets' => $targets->count(), 'last_probe_at' => $last?->checked_at, 'collected_at' => $last?->observed_at,
-            'collection' => !$summary['collecting'] ? 'disabled' : ($current ? 'current' : ($pending || !$last && $live ? 'pending'
+            'collection' => !$summary['collecting'] ? 'disabled' : ($current || $offline ? 'current' : ($pending || !$last && $live ? 'pending'
                 : ($last ? 'interrupted' : 'waiting'))),
-            'failures' => $current ? $summary['observed_failures'] : null, 'threshold' => $policy->failure_threshold,
+            'failures' => $current || $offline ? $summary['observed_failures'] : null, 'threshold' => $policy->failure_threshold,
             'previous_failures' => $pending ? $last->consecutive_failures : null,
             'previous_valid_until' => $pending ? $last->valid_until : null,
         ];

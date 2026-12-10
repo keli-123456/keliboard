@@ -2186,6 +2186,173 @@ trait TestsHandoverDispatch
         } finally { Carbon::setTestNow(); }
     }
 
+    public function test_123_and_1231_offline_checks_are_independent_and_require_live_ingress(): void
+    {
+        [$source, $machine, , $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => $seed->evidence + ['initial_source_verified' => true]])->save();
+        foreach (['2026_12_03_000003_add_machine_failover_check_timing','2026_12_10_090000_track_failover_source_presence'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $base = time()+10;
+        $prefs = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$run->service_id);
+        $prefs->insert(['service_id'=>$run->service_id,'enabled'=>true,'generation'=>1,'service_revision'=>$run->service_revision,
+            'admin_id'=>$this->admin->id,'changed_at'=>$base-60,'check_interval_seconds'=>60]);
+        $at = fn ($s) => Carbon::setTestNow(Carbon::createFromTimestampUTC($base+$s));
+        $observer = app(MachineFailoverObserver::class);
+        $tick = fn () => self::assertSame([],app(MachineFailoverSourceCollector::class)->tick()['errors']);
+        $read = fn () => $observer->latestRegistered($peer->policy_id);
+        $hear = function ($id, $machineId = null) use ($machine) {
+            $request = \Illuminate\Http\Request::create('/');
+            $request->headers->set('X-Keli-Instance-Id',$id);
+            app(\App\Services\ServerMachine\MachineIdentityGuard::class)->observe($machineId ?? $machine->id,$request);
+        };
+        $sibling = function () use ($source,$seed,$hear) {
+            $hear($seed->installation_id);
+            $this->report($source,$seed,$source['sourceIp'],true,now()->timestamp,true);
+        };
+        try {
+            $at(0); $sibling(); $hear($peer->installation_id);
+            $this->report($source,Task::findOrFail($peer->task_id),$peer->ip,true,$base,true);
+            $tick();
+            $at(300); $tick();
+            self::assertFalse((bool)($read()['threshold_reached'] ?? false));
+            $at(310); $tick(); // No fresh corroborating ingress for either installation.
+            self::assertSame([], $read());
+            $at(312); $sibling(); $hear($peer->installation_id,$machine->id+100); $tick();
+            $first=$read();
+            self::assertSame('agent_report_missing',$first['reason']);
+            self::assertSame(1,$first['consecutive_failures']);
+            self::assertSame($peer->installation_id,$first['installation_id']);
+            self::assertSame('healthy',$observer->latestRegistered($source['policy']->id)['state']);
+            $at(371); $tick(); self::assertSame($first['id'],$read()['id']);
+            $at(372); $sibling(); $tick();
+            $qualified=$read(); self::assertTrue($qualified['threshold_reached']);
+            self::assertSame(2,$qualified['consecutive_failures']);
+            $policy=\App\Models\MachineFailoverPolicy::findOrFail($peer->policy_id);
+            $member=\App\Models\MachineFailoverMember::where('policy_id',$peer->policy_id)->sole();
+            $observation=\App\Models\MachineFailoverObservation::findOrFail($qualified['id']);
+            $admission = function () use ($peer,$policy,$member,$prefs,$observation) {
+                $engine = app(\App\Services\ServerMachine\Cloud\MachineFailoverChildReplacement::class);
+                (new \ReflectionMethod($engine,'requireFailure'))->invoke($engine,$policy,$member,$peer,$prefs->first(),
+                    ['context'=>$observation->context_key,'first_failure'=>$observation->first_failure_at]);
+            };
+            $admission();
+            $live=$observer->summary($policy,now()->timestamp,$peer->installation_id);
+            self::assertTrue($live['evidence_current']);
+            self::assertSame([], $live['probe']['targets']);
+            $view=collect(app(MachineFailoverServiceRegistry::class)->present(\App\Models\MachineFailoverService::findOrFail($run->service_id),true)['members'])
+                ->firstWhere('policy_id',$peer->policy_id)['check_evidence'];
+            self::assertSame('report_missing',$view['diagnostic']['state']);
+            self::assertSame($base,$view['diagnostic']['probe_at']);
+            self::assertSame($base+372,$view['diagnostic']['stored_at']);
+            $at(373); $hear($peer->installation_id);
+            self::assertSame([],$read()); // Revoke the missed-report proof even before another probe is available.
+            try { $admission(); self::fail('Heartbeat recovery did not revoke the dispatch proof'); }
+            catch (\App\Services\ServerMachine\Cloud\CloudException $e) { self::assertSame('replacement_evidence_changed',$e->getMessage()); }
+            $at(700); $sibling(); $tick(); self::assertSame(1,$read()['consecutive_failures']);
+            $at(820); $sibling(); $tick(); self::assertSame(1,$read()['consecutive_failures']);
+            $at(880); $prefs->update(['enabled'=>false]); $tick();
+            self::assertFalse((bool)($observer->summary(\App\Models\MachineFailoverPolicy::findOrFail($peer->policy_id),now()->timestamp)['threshold_reached']));
+
+            // A legacy installation has no heartbeat journal. Old cache entries must not backdate an outage.
+            $peer->newQuery()->whereKey($peer->id)->update(['agent_seen_at'=>null]);
+            $prefs->update(['enabled'=>true,'generation'=>2]);
+            $at(900); $sibling(); $tick(); self::assertEmpty($read()['threshold_reached'] ?? null);
+            $at(1199); $sibling(); $tick(); self::assertEmpty($read()['threshold_reached'] ?? null);
+            $at(1200); $tick(); self::assertSame(1,$read()['consecutive_failures']);
+            $at(1260); $sibling(); $tick(); self::assertTrue($read()['threshold_reached']);
+            $at(1580); $hear($peer->installation_id);
+            $this->report($source,Task::findOrFail($peer->task_id),$peer->ip,true,now()->timestamp,true);
+            $tick(); self::assertSame(1,$observer->latestRegistered($source['policy']->id)['consecutive_failures']);
+            $at(1640); $hear($peer->installation_id);
+            $this->report($source,Task::findOrFail($peer->task_id),$peer->ip,true,now()->timestamp,true);
+            $tick(); self::assertSame('healthy',$read()['state']);
+            self::assertTrue($observer->latestRegistered($source['policy']->id)['threshold_reached']);
+            $hear(str_repeat('7',32));
+            self::assertSame([],$observer->latestRegistered($source['policy']->id), 'Unknown installation must block an offline decision');
+        } finally { Carbon::setTestNow(); }
+    }
+
+    public function test_stopped_instance_without_another_reporting_agent_uses_original_instance_reads(): void
+    {
+        [$source, , , $run] = $this->plannedOverlapFixture();
+        $service = ['id'=>$run->service_id,'revision'=>$run->service_revision];
+        $this->priorSourceReceipt($source,$run);
+        $task = $source['source']->fresh();
+        $task->fill(['payload'=>$task->payload + ['initial_source'=>['policy_id'=>$source['policy']->id]],
+            'evidence'=>$task->evidence + ['initial_source_verified'=>true]])->save();
+        foreach (['2026_12_03_000001_create_machine_failover_service_auto','2026_12_03_000003_add_machine_failover_check_timing',
+            '2026_12_10_090000_track_failover_source_presence'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $base = time()+10;
+        $prefs = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service['id']);
+        $prefs->insert(['service_id'=>$service['id'],'enabled'=>true,'generation'=>1,'service_revision'=>$service['revision'],
+            'admin_id'=>$this->admin->id,'changed_at'=>$base-60,'check_interval_seconds'=>5]);
+        $owner = MachineOwnedInstance::where('task_id',$task->id)->sole();
+        $resource = \App\Models\MachineCloudResource::findOrFail($owner->resource_id);
+        $provider = $this->createMock(LinodeClient::class);
+        $state = 'offline'; $reads = 0;
+        $provider->method('instance')->willReturnCallback(function ($account,$id) use ($task,$resource,&$state,&$reads) {
+            $reads++;
+            self::assertSame($task->external_id,$id); self::assertSame($task->account_id,$account->id);
+            if ($state === 'denied') throw new CloudRequestFailure(app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)
+                ->response('linode','GET',403,[]));
+            if ($state === 'missing') throw new CloudRequestFailure(app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)
+                ->response('linode','GET',404,[]));
+            return ['external_id'=>$id,'provider_created_at'=>$state === 'wrong' ? '2000-01-01T00:00:00Z' : $task->provider_created_at,
+                'status'=>$state === 'wrong' ? 'offline' : $state,'public_ips'=>$resource->public_ips];
+        });
+        app()->instance(LinodeClient::class,$provider);
+        $at = fn ($s) => Carbon::setTestNow(Carbon::createFromTimestampUTC($base+$s));
+        $tick = fn () => self::assertSame([],app(MachineFailoverSourceCollector::class)->tick()['errors']);
+        $check = fn () => app(\App\Services\ServerMachine\Cloud\MachineFailoverPowerRead::class)->refresh((clone $prefs)->first());
+        $read = fn () => app(MachineFailoverObserver::class)->latestRegistered($source['policy']->id);
+        $count = Task::count();
+        try {
+            $at(0); \App\Services\ServerMachine\Cloud\MachineFailoverOffline::heard($task->machine_id,$task->installation_id,now()->timestamp);
+            $this->report($source,$task,$source['sourceIp'],true,now()->timestamp,true);
+            $tick(); $check(); self::assertSame(0,$reads);
+            $at(310); $tick();
+            $run->update(['status'=>'completed']);
+            $registry = app(MachineFailoverServiceRegistry::class);
+            $ticket = bin2hex(random_bytes(16));
+            (clone $prefs)->update(['context_hash'=>$registry->fingerprint($registry->latestSnapshot($service['id'])),
+                'scan_ticket'=>$ticket,'next_check_at'=>now()->timestamp+60]);
+            app(MachineFailoverServiceAuto::class)->check($service['id'],1,$ticket);
+            self::assertSame(1,$reads,'The authorized automatic scan must perform the first GET');
+            $check(); self::assertSame(1,$reads);
+            self::assertSame(1,$owner->fresh()->power_read_receipt['count']);
+            $at(339); $tick(); $check(); self::assertSame(1,$reads); self::assertSame([],$read());
+            $at(340); $check(); $tick(); self::assertSame(1,$read()['consecutive_failures']);
+            $at(345); $tick(); self::assertTrue($read()['threshold_reached']);
+            $policy = $source['policy']->fresh();
+            $signal = MachineFailoverAcceptedReports::forObservation($policy->id,
+                fn () => app(\App\Services\ServerMachine\Cloud\MachineFailoverReadOnlyAdapter::class)->read($policy,now()->timestamp)['source']);
+            self::assertTrue($signal['threshold_reached']); self::assertTrue($signal['evidence_current']);
+            self::assertSame(0,$signal['total_targets']);
+            $at(370); $state = 'running'; $check(); self::assertSame([],$read());
+            $at(400); $state = 'offline'; $check(); self::assertSame(1,$owner->fresh()->power_read_receipt['count']);
+            $at(430); $state = 'wrong'; $check(); self::assertSame([],$read());
+            $at(460); $state = 'offline'; $check(); self::assertSame(1,$owner->fresh()->power_read_receipt['count']);
+            $at(490); $state = 'denied'; $check(); self::assertSame(0,$owner->fresh()->power_read_receipt['count']);
+            $at(520); $check(); self::assertSame(7,$reads); self::assertSame([],$read());
+            (clone $prefs)->update(['enabled'=>false]); $at(2400); $check(); self::assertSame(7,$reads);
+            (clone $prefs)->update(['enabled'=>true,'generation'=>2,'changed_at'=>$base+2400,'check_interval_seconds'=>120]);
+            $at(2410); $state = 'missing'; $tick(); $check();
+            self::assertSame(8,$reads);
+            self::assertSame(0,$owner->fresh()->power_read_receipt['count']);
+            $at(2530); $state = 'offline'; $check(); $tick(); self::assertSame(1,$owner->fresh()->power_read_receipt['count']); self::assertSame([],$read());
+            $at(2650); $check(); $tick(); self::assertSame(2,$owner->fresh()->power_read_receipt['count']); self::assertSame(1,$read()['consecutive_failures']);
+            $at(2770); $tick(); self::assertSame([],$read(), 'Expired cloud evidence is never actionable');
+            $check(); $at(2771); $tick(); self::assertTrue($read()['threshold_reached']);
+            $at(2772); \App\Services\ServerMachine\Cloud\MachineFailoverOffline::heard($task->machine_id,$task->installation_id,now()->timestamp);
+            self::assertSame([],$read(), 'A recovered Agent revokes even a cloud-confirmed outage');
+            self::assertSame($count,Task::count());
+        } finally { Carbon::setTestNow(); }
+    }
+
     public function test_pinned_collector_keeps_both_members_sampling_across_worker_and_web_rollout(): void
     {
         $compose = \Symfony\Component\Yaml\Yaml::parseFile(base_path('docs/operations/compose.failover-collector.yaml'));

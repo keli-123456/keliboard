@@ -74,6 +74,7 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
     {
         $this->privateStore();
         [$source, $machine, $task, $run, , $release] = $this->plannedOverlapFixture();
+        (require base_path('database/migrations/2026_12_10_090000_track_failover_source_presence.php'))->up();
         config(['machine_failover.operator_private_state' => true]);
         $old = $source['source']->installation_id;
         $next = $task->installation_id;
@@ -102,6 +103,7 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
         self::assertSame('waiting_reports', $this->operatorTick(['id'=>$run->id])['members'][0]['phase']);
         $status($next, $ip, $now - 4);
         $status($old, $source['sourceIp'], $now);
+        self::assertSame($now,(int)\App\Models\MachineOwnedInstance::where('installation_id',$old)->value('agent_seen_at'));
         $rows = $workerRead();
         self::assertEqualsCanonicalizing([$old,$next], array_keys($rows));
         self::assertSame([$now-6,$now-5,$now-4], $rows[$next]['report_streak']['at']);

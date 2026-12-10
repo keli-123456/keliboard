@@ -118,6 +118,13 @@ class MachineFailoverObserver
         if (!$row || $row->valid_until < now()->timestamp || !MachineOwnedInstance::query()->useWritePdo()
             ->where('active_policy_id', $id)->where('policy_revision', $policy->revision)
             ->where('status', 'active')->where('installation_id', $row->installation_id)->exists()) return [];
+        if ($row->reason === MachineFailoverOffline::FAILED) {
+            $read = fn () => MachineFailoverAcceptedReports::forMonitoring($id, fn () => $this->summary($policy, now()->timestamp));
+            $current = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::withEvidence($read) : $read();
+            $probe = $current['probe'] ?? [];
+            if (!$current['evidence_current'] || ($probe['reason'] ?? null) !== MachineFailoverOffline::FAILED
+                || $probe['context_key'] !== $row->context_key || $probe['checked_at'] !== $row->checked_at) return [];
+        }
         return $this->present($row);
     }
 
@@ -126,10 +133,10 @@ class MachineFailoverObserver
     {
         MachineFailoverOperatorPermit::requireEnabled();
         if (DB::transactionLevel() < 1) throw new \LogicException('observation_transaction_required');
-        return $this->recordLocked($policy, true);
+        return $this->recordLocked($policy, true, true);
     }
 
-    private function recordLocked(Policy $policy, bool $operator): array
+    private function recordLocked(Policy $policy, bool $operator, bool $scheduled = false): array
     {
         $id = $policy->id;
         if ($operator && !$this->operatorSource($policy)) throw new CloudException('source_admission_not_pending');
@@ -138,6 +145,9 @@ class MachineFailoverObserver
             ? MachineFailoverAcceptedReports::forMonitoring($policy->id, fn () => $this->capture($policy, $now))
             : $this->capture($policy, $now);
         $previous = Observation::query()->where('policy_id', $id)->where('policy_revision', $policy->revision)->latest('id')->first();
+        if ($scheduled) $sample = MachineFailoverOffline::sample($policy, $sample, $previous, $now, true);
+        // A slow service may wake just before its worker's next GET. Do not count or replace the expired observation.
+        if (!empty($sample['awaiting_power_read'])) return $this->present($previous);
         $valid = in_array($sample['state'], ['healthy', 'failed'], true);
         $same = $previous && hash_equals($previous->context_key, $sample['context_key']);
         $key = $this->hash([$id, $policy->revision, $sample['context_key'], $valid ? $sample['checked_at']
@@ -151,12 +161,14 @@ class MachineFailoverObserver
         } elseif ($same && $previous->state === $sample['state'] && $previous->reason === $sample['reason']) {
             $this->prune($id, $now); return $this->present($previous);
         }
-        $baseline = $same ? $previous->baseline_at : null;
+        $baseline = $sample['offline_since'] ?? ($same ? $previous->baseline_at : null);
         $count = 0; $firstFailure = null;
         if ($sample['state'] === 'healthy') $baseline = $sample['checked_at'];
         if ($sample['state'] === 'failed') {
+            $maxGap = $sample['reason'] === MachineFailoverOffline::FAILED
+                ? $sample['interval'] + min(10, $sample['interval'] - 1) : $sample['interval'] * 2 + 10;
             $continuous = $same && $previous->state === 'failed' && $previous->checked_at < $sample['checked_at']
-                && $sample['checked_at'] - $previous->checked_at <= $sample['interval'] * 2 + 10;
+                && $sample['checked_at'] - $previous->checked_at <= $maxGap;
             // Only a sealed cleanup can split a continuing outage into a new automatic intent.
             if ($operator && $continuous) {
                 $cutoff = app(MachineCandidateRetry::class)->lastAutomatic($policy)['confirmed_at'] ?? 0;
@@ -197,9 +209,11 @@ class MachineFailoverObserver
             'observed_failures' => null, 'threshold_reached' => false, 'reason' => 'sample_not_collected', 'plan' => null, 'probe' => null];
         if (!$result['available']) return $result;
         $sample = $this->capture($policy, $now, $diagnosticInstallation);
+        $row = Observation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->latest('id')->first();
+        if ($row?->reason === MachineFailoverOffline::FAILED && $result['collecting'])
+            $sample = MachineFailoverOffline::sample($policy, $sample, $row, $now, false);
         if ($diagnosticInstallation !== null) $result['diagnostic_trace'] = $sample['diagnostic_trace'] ?? [];
         $result['probe'] = array_intersect_key($sample, array_flip(['context_key', 'state', 'reason', 'installation_id', 'checked_at', 'valid_until', 'ipv4', 'targets']));
-        $row = Observation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->latest('id')->first();
         $matches = $result['collecting'] && $row && in_array($sample['state'], ['healthy', 'failed'], true)
             && hash_equals($row->context_key, $sample['context_key']) && $row->checked_at === $sample['checked_at'] && $row->state === $sample['state'];
         $result['reason'] = !$result['collecting'] ? 'observation_disabled' : ($matches ? $row->reason
@@ -279,7 +293,12 @@ class MachineFailoverObserver
             }
         }
         $fresh = array_filter($rows, fn ($row) => is_int($row['at'] ?? null) && $row['at'] >= max((int) $policy->created_at, $now - $policy->stale_after_seconds) && $row['at'] <= $now);
-        if (!$fresh) return array_replace($result, ['reason' => $rows ? 'agent_stale' : 'initialization_required']);
+        if (!$fresh) {
+            $own = $active ? ($rows[$active->installation_id] ?? []) : [];
+            $lastSeen = max((int)($own['at'] ?? 0), (int)($own['sampling_reported_at'] ?? 0));
+            return array_replace($result, ['reason' => $rows ? 'agent_stale' : 'initialization_required',
+                'last_report_at' => $lastSeen, 'offline_watchable' => $config['enabled'] && $active !== null]);
+        }
         if (count($fresh) !== 1) return array_replace($result, ['reason' => 'ambiguous_instances']);
         $id = array_key_first($fresh); $row = $fresh[$id];
         if (NodeReportSource::installation($id) === null || ($row['installation_id'] ?? null) !== $id) return array_replace($result, ['reason' => 'source_unverified']);

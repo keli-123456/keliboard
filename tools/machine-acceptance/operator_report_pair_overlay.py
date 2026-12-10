@@ -26,7 +26,18 @@ def patch_guard(source: str) -> str:
             if ($conflicted) MachineFailoverDomainState::conflict($machineId, $legacy ? [] : array_keys($rows));
             return $conflicted;
         });"""
-    return once(source, start, end)
+    return patch_source_presence(once(source, start, end))
+
+
+def patch_source_presence(source: str) -> str:
+    """Keep the private conflict/Redis implementation; copy only the public HTTP hook."""
+    from pathlib import Path
+    guard = Path(__file__).resolve().parents[2] / "app/Services/ServerMachine/MachineIdentityGuard.php"
+    begin = "    public function observe(int $machineId, Request $request): bool\n"
+    end = "    public function observeInstallation("
+    public = guard.read_text(encoding="utf-8").split(begin, 1)[1].split(end, 1)[0]
+    original = "    {\n        return $this->observeInstallation($machineId, $request->header('X-Keli-Instance-Id'));\n    }\n"
+    return once(source, begin + original + end, begin + public + end)
 
 
 def patch_domain(source: str) -> str:

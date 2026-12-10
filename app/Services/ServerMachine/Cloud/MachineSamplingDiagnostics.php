@@ -49,11 +49,12 @@ final class MachineSamplingDiagnostics
         $probe = $summary['probe'] ?? [];
         $trace = $summary['diagnostic_trace'] ?? [];
         $own = ($probe['installation_id'] ?? null) === $installation;
-        $valid = $own && in_array($probe['state'] ?? null, ['healthy', 'failed'], true) && ($probe['valid_until'] ?? 0) >= $now;
+        $offline = $own && ($probe['reason'] ?? null) === MachineFailoverOffline::FAILED;
+        $valid = !$offline && $own && in_array($probe['state'] ?? null, ['healthy', 'failed'], true) && ($probe['valid_until'] ?? 0) >= $now;
         $saved = []; $last = $latestProbe = $historical = null;
         foreach ($rows as $row) {
             $last ??= $row; // Newest first; an unattributed diagnostic belongs to the member, not the Agent.
-            if ($row->installation_id !== $installation || !$row->checked_at || $row->checked_at > $now
+            if (($row->reason ?? null) === MachineFailoverOffline::FAILED || $row->installation_id !== $installation || !$row->checked_at || $row->checked_at > $now
                 || !in_array($row->state, ['healthy','failed'], true)) continue;
             $historical ??= $row->checked_at;
             if (!$own || $row->context_key !== $probe['context_key']) continue;
@@ -70,6 +71,7 @@ final class MachineSamplingDiagnostics
             if ($latestProbe !== null && $checked >= $latestProbe + $trace['probe_interval']) $firstPending ??= $received;
         }
         $reportAt = $trace['reported_at'] ?? null;
+        if ($offline && !empty($summary['evidence_current'])) $state = 'report_missing';
         if ($interval && $valid && isset($times[$at]) && $reportAt && ($summary['collecting'] ?? false)) {
             $current = ($summary['evidence_current'] ?? false) && isset($saved[$at]);
             if ($current && $probe['state'] === 'failed' && $summary['threshold_reached']) $state = 'unreachable';
@@ -81,6 +83,6 @@ final class MachineSamplingDiagnostics
             }
         }
         return ['state' => $state, 'reported_at' => $reportAt, 'probe_at' => $at ?? $historical,
-            'stored_at' => $last?->observed_at, 'valid_until' => $valid ? $probe['valid_until'] : null, 'samples' => $samples];
+            'stored_at' => $last?->observed_at, 'valid_until' => $valid || $state === 'report_missing' ? $probe['valid_until'] : null, 'samples' => $samples];
     }
 }

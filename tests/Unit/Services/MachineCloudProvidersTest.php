@@ -80,6 +80,37 @@ class MachineCloudProvidersTest extends TestCase
     }
     public static function providers(): array { return [['digitalocean'], ['vultr']]; }
 
+    #[\PHPUnit\Framework\Attributes\TestWith(['linode'])]
+    #[\PHPUnit\Framework\Attributes\TestWith(['digitalocean'])]
+    #[\PHPUnit\Framework\Attributes\TestWith(['vultr'])]
+    public function test_stop_corroboration_uses_exact_instance_get_and_not_a_transition(string $provider): void
+    {
+        $account = $this->account($provider);
+        $id = $provider === 'vultr' ? $this->vultrId : '123';
+        $url = match ($provider) {
+            'linode' => 'https://api.linode.com/v4/linode/instances/',
+            'digitalocean' => 'https://api.digitalocean.com/v2/droplets/',
+            'vultr' => 'https://api.vultr.com/v2/instances/',
+        };
+        Http::swap(new \Illuminate\Http\Client\Factory()); Http::preventStrayRequests();
+        $off = false;
+        Http::fake(function ($request) use ($provider,$id,$url,&$off) {
+            self::assertSame($url.$id,$request->url()); self::assertSame('GET',$request->method());
+            $payload = match ($provider) {
+                'linode' => ['id'=>123,'status'=>$off ? 'offline' : 'shutting_down','created'=>'2026-01-01T00:00:00Z','ipv4'=>['8.8.8.8']],
+                'digitalocean' => ['droplet'=>array_replace($this->remote($provider),['status'=>'off','locked'=>!$off])],
+                'vultr' => ['instance'=>array_replace($this->remote($provider),['power_status'=>'stopped','server_status'=>$off ? 'ok' : 'locked'])],
+            };
+            return Http::response($payload);
+        });
+        $client = $this->service->provider($account);
+        self::assertNotSame('offline',$client->instance($account,$id)['status']);
+        $off = true; $reply = $client->instance($account,$id);
+        self::assertSame('offline',$reply['status']); self::assertSame($id,$reply['external_id']);
+        self::assertContains('8.8.8.8',$reply['public_ips']);
+        Bus::assertNothingDispatched();
+    }
+
     #[DataProvider('providers')]
     public function test_inventory_is_read_only_normalized_and_hides_provider_private_fields(string $provider): void
     {

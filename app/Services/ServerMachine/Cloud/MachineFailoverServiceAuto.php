@@ -174,6 +174,8 @@ final class MachineFailoverServiceAuto
             $retries = [];
             $deferred = [];
             if ($scopeVerified) {
+                try { app(MachineFailoverPowerRead::class)->refresh($row); }
+                catch (\Exception $error) { report($error); $reason = 'source_power_unconfirmed'; }
                 try { app(MachineFailoverMemberDns::class)->syncTtls($snapshot,$row); }
                 catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
                     $reason = preg_match('/^[a-z0-9_]{1,64}$/D',$error->getMessage()) ? $error->getMessage() : 'member_dns_unconfirmed';

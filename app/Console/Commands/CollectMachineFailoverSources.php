@@ -19,7 +19,7 @@ final class CollectMachineFailoverSources extends Command
     private function samplingRevision(): array
     {
         $hashes = [];
-        foreach (['SourceCollector', 'Observer', 'AcceptedReports', 'ReportPair', 'Pool', 'OperatorPermit'] as $name) {
+        foreach (['SourceCollector', 'Observer', 'Offline', 'AcceptedReports', 'ReportPair', 'Pool', 'OperatorPermit'] as $name) {
             $path = app_path("Services/ServerMachine/Cloud/MachineFailover{$name}.php");
             clearstatcache(true, $path);
             $hash = hash_file('sha256', $path);
