@@ -38,7 +38,7 @@ class SubscriptionAiBenchmarkService
         foreach (['app/Services/SubscriptionRiskAiSettings.php', 'app/Services/TicketAiProviderClient.php', 'app/Services/SubscriptionAiAutomationService.php', 'app/Services/SubscriptionAiBehaviorService.php', 'app/Services/SubscriptionAiBenchmarkService.php', 'app/Services/SubscriptionAiRuleKnowledgeService.php', 'app/Services/SubscriptionEntryProtectionService.php', 'app/Services/ServerMachine/MachineEntryProtection.php', 'app/Services/ServerMachine/MachineEntryProbe.php', 'app/Http/Controllers/V1/Client/ClientController.php', 'app/Services/RiskCenter/SubscriptionChecks.php', 'app/Services/RiskCenter/Rules/SubscriptionRiskAnalyzer.php', 'resources/risk-center/subscription-fields.json'] as $file) {
             $files[$file] = hash_file('sha256', base_path($file));
         }
-        foreach (['SubscriptionRiskResponsePolicy', 'SubscriptionTrustedEgressResolver', 'SubscriptionClientIpResolver', 'ManagedNodeRouteService'] as $name) {
+        foreach (['SubscriptionRiskResponsePolicy', 'SubscriptionTrustedEgressResolver', 'SubscriptionClientIpResolver', 'ManagedNodeRouteService', 'SubscriptionUsageQuota'] as $name) {
             $file = 'app/Services/RiskCenter/Rules/' . $name . '.php';
             $files[$file] = hash_file('sha256', base_path($file));
         }

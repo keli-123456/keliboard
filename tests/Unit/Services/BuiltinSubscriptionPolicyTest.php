@@ -307,18 +307,66 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         }
     }
 
+    public function test_builtin_bad_ua_does_not_change_rule_revision_or_the_next_request_from_that_ip(): void
+    {
+        $this->runImport($this->stage(['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-bad',
+            'enable_source_ip_denylist' => false, 'source_ip_deny_cidrs' => '192.0.2.19/32',
+            'enable_auto_trusted_node_ips' => false, 'enable_ip_intelligence' => false, 'enable_email_notice' => false,
+            'enable_telegram_notice' => false]));
+        config(['risk_center.builtin_subscription' => true]);
+        $this->createUserTable();
+        $user = User::create(['uuid' => 'keep', 'token' => 'synthetic']);
+        $before = (array) SubscriptionPolicy::row();
+        $engine = SubscriptionPolicy::engine();
+        $request = fn ($ua) => Request::create('/subscribe', 'GET', [], [], [],
+            ['REMOTE_ADDR' => '8.8.8.8', 'HTTP_USER_AGENT' => $ua]);
+        try {
+            $engine->checkSubscribeAccess([1], $user, $request('synthetic-bad'));
+            self::fail('Bad UA must be denied');
+        } catch (InterceptResponseException $e) {
+            self::assertSame(403, $e->getResponse()->getStatusCode());
+        }
+        self::assertSame([1], $engine->checkSubscribeAccess([1], $user, $request('sing-box/1.0')));
+        self::assertSame($before, (array) SubscriptionPolicy::row());
+        self::assertSame(['keep', 'synthetic'], [$user->refresh()->uuid, $user->token]);
+    }
+
+    public function test_quota_changes_reuse_live_counters_expire_old_entries_and_keep_accounts_independent(): void
+    {
+        $this->createUserTable();
+        $first = User::create(['uuid' => 'first', 'token' => 'synthetic-first']);
+        $other = User::create(['uuid' => 'other', 'token' => 'synthetic-other']);
+        $q = new \App\Services\RiskCenter\Rules\SubscriptionUsageQuota();
+        $key = 'subscription_control:ip_limit:' . $first->id;
+        Cache::put($key, ['192.0.2.1' => time(), '192.0.2.2' => time() - 301], 300);
+        self::assertTrue($q->admitIp($first->id, '192.0.2.3', 2, 300));
+        self::assertFalse($q->admitIp($first->id, '192.0.2.4', 2, 300));
+        self::assertTrue($q->admitIp($other->id, '192.0.2.4', 2, 300));
+        self::assertSame(['192.0.2.1', '192.0.2.3'], array_keys(Cache::get($key)));
+        $usage = "subscription_control:usage:{$first->id}:synthetic-first";
+        $created = time() - 100;
+        Cache::put($usage, ['uses' => 3, 'created_at' => $created, 'last_used' => time()], 300);
+        self::assertSame($q::ADMITTED, $q->consumeLink($first->id, $first->token, 4, 300));
+        self::assertSame(4, Cache::get($usage)['uses']);
+        self::assertSame($created, Cache::get($usage)['created_at']);
+        Cache::put($usage, ['uses' => 4, 'created_at' => time() - 301, 'last_used' => time()], 300);
+        self::assertSame($q::ADMITTED, $q->consumeLink($first->id, $first->token, 4, 300));
+        self::assertSame(1, Cache::get($usage)['uses']);
+        self::assertSame('first', $first->fresh()->uuid);
+    }
+
     public function test_two_quota_decisions_for_the_same_credential_cannot_rotate_it_twice(): void
     {
         $this->runImport($this->stage(['enable_one_time' => true]));
         config(['risk_center.builtin_subscription' => true]);
         $this->createUserTable();
         $user = User::create(['uuid' => 'old', 'token' => 'synthetic-epoch']);
-        $engine = SubscriptionPolicy::engine();
-        $rotate = new \ReflectionMethod($engine, 'resetSubscriptionCredentials');
-        self::assertTrue($rotate->invoke($engine, $user->id, 'synthetic-epoch'));
+        $quota = app(\App\Services\RiskCenter\Rules\SubscriptionUsageQuota::class);
+        self::assertSame($quota::ADMITTED, $quota->consumeLink($user->id, 'synthetic-epoch', 1, 60));
+        self::assertSame($quota::ROTATED, $quota->consumeLink($user->id, 'synthetic-epoch', 1, 60));
         $first = $user->fresh();
         self::assertNotSame('old', $first->uuid);
-        self::assertFalse($rotate->invoke($engine, $user->id, 'synthetic-epoch'));
+        self::assertSame($quota::STALE, $quota->consumeLink($user->id, 'synthetic-epoch', 1, 60));
         self::assertSame([$first->uuid, $first->token], [$user->refresh()->uuid, $user->token]);
     }
 

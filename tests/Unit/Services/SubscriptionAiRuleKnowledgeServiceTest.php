@@ -32,6 +32,7 @@ final class SubscriptionAiRuleKnowledgeServiceTest extends TestCase
         $this->assertCount(15, $pack['rules']); $this->assertTrue($pack['plugin_enabled']);
         $this->assertLessThan(16384, strlen(json_encode($pack, JSON_THROW_ON_ERROR)));
         $rules = array_column($pack['rules'], null, 'id');
+        $this->assertFalse($rules['ua_blacklist']['source_denylist_may_be_extended']);
         $this->assertSame(80, $rules['subscription_leak_guard']['configured_parameters']['leak_guard_score_threshold']);
         $this->assertSame(3, $rules['source_batch_pull']['configured_parameters']['source_batch_user_threshold']);
         $this->assertSame('observe', $rules['multi_ua_pull']['effective_response']);

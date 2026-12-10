@@ -228,163 +228,37 @@ final class SubscriptionControlPluginTest extends TestCase
         }
     }
 
-    public function test_malicious_ua_persists_public_client_ip_to_source_denylist(): void
+    #[\PHPUnit\Framework\Attributes\DataProvider('denylistStates')]
+    public function test_bad_ua_only_denies_one_request_and_preserves_manual_policy(bool $enabled): void
     {
-        $this->setUpInMemoryDatabase();
-        $this->createPluginTable();
-
-        PluginModel::create([
-            'code' => 'subscription_control',
-            'name' => '订阅风控',
-            'description' => '',
-            'version' => '1.5.24',
-            'author' => '',
-            'url' => '',
-            'email' => '',
-            'config' => json_encode([
-                'enable_source_ip_denylist' => false,
-                'source_ip_deny_cidrs' => "9.9.9.9",
-            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-        ]);
-
-        $plugin = new Plugin('subscription_control');
-        $plugin->setConfig([
-            'enable_source_ip_denylist' => false,
-            'source_ip_deny_cidrs' => "9.9.9.9",
-        ]);
-
-        $persist = new ReflectionMethod($plugin, 'persistPermanentSourceIpDeny');
-        $persist->setAccessible(true);
-        $meta = [];
-
-        $this->assertTrue($persist->invokeArgs($plugin, ['8.8.8.8', false, &$meta]));
-        $this->assertTrue($meta['permanent_source_ip_blocked']);
-        $this->assertSame('added', $meta['permanent_source_ip_block_status']);
-
-        $config = json_decode((string) PluginModel::query()->where('code', 'subscription_control')->value('config'), true);
-        $this->assertTrue((bool) $config['enable_source_ip_denylist']);
-        $this->assertSame("9.9.9.9\n8.8.8.8", $config['source_ip_deny_cidrs']);
-
-        $this->assertTrue($persist->invokeArgs($plugin, ['8.8.8.8', false, &$meta]));
-        $config = json_decode((string) PluginModel::query()->where('code', 'subscription_control')->value('config'), true);
-        $this->assertSame("9.9.9.9\n8.8.8.8", $config['source_ip_deny_cidrs']);
+        $this->setUpInMemoryDatabase(); $this->bindJsonResponseFactory();
+        $this->createPluginTable(); $this->createUserTable();
+        $rules = ['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-bad',
+            'enable_source_ip_denylist' => $enabled, 'source_ip_deny_cidrs' => '9.9.9.9/32',
+            'enable_ip_intelligence' => false, 'enable_auto_trusted_node_ips' => false,
+            'enable_email_notice' => false, 'enable_telegram_notice' => false];
+        $saved = json_encode($rules);
+        PluginModel::create(['code' => 'subscription_control', 'name' => 'test', 'description' => '',
+            'version' => '1', 'author' => '', 'url' => '', 'email' => '', 'config' => $saved]);
+        $plugin = new Plugin('subscription_control'); $plugin->setConfig($rules);
+        $user = User::create(['email' => 'unit@example.test', 'uuid' => 'old-uuid', 'token' => 'old-token']);
+        $pull = function ($ua, $ip) use ($plugin, $user): int {
+            $r = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => $ip, 'HTTP_USER_AGENT' => $ua]);
+            try { $plugin->checkSubscribeAccess([], $user, $r); return 200; }
+            catch (InterceptResponseException $e) { return $e->getResponse()->getStatusCode(); }
+        };
+        $this->assertSame(403, $pull('synthetic-bad', '8.8.8.8'));
+        $this->assertSame('ua_blacklist', Cache::get('subscription_control:last_event:' . $user->id)['code']);
+        $this->assertSame(200, $pull('sing-box/1.0', '8.8.8.8'));
+        $this->assertSame($enabled ? 403 : 200, $pull('sing-box/1.0', '9.9.9.9'));
+        $this->assertSame($saved, PluginModel::where('code', 'subscription_control')->value('config'));
+        $this->assertSame(['old-token', 'old-uuid'], [$user->refresh()->token, $user->uuid]);
     }
 
-    public function test_malicious_ua_does_not_persist_trusted_or_non_public_client_ip(): void
+    public static function denylistStates(): array
     {
-        $this->setUpInMemoryDatabase();
-        $this->createPluginTable();
-
-        PluginModel::create([
-            'code' => 'subscription_control',
-            'name' => '订阅风控',
-            'description' => '',
-            'version' => '1.5.24',
-            'author' => '',
-            'url' => '',
-            'email' => '',
-            'config' => json_encode([
-                'enable_source_ip_denylist' => true,
-                'source_ip_deny_cidrs' => "9.9.9.9",
-            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-        ]);
-
-        $plugin = new Plugin('subscription_control');
-        $plugin->setConfig([
-            'enable_source_ip_denylist' => true,
-            'source_ip_deny_cidrs' => "9.9.9.9",
-        ]);
-
-        $persist = new ReflectionMethod($plugin, 'persistPermanentSourceIpDeny');
-        $persist->setAccessible(true);
-
-        $trustedMeta = [];
-        $privateMeta = [];
-
-        $this->assertFalse($persist->invokeArgs($plugin, ['8.8.4.4', true, &$trustedMeta]));
-        $this->assertSame('trusted_egress', $trustedMeta['permanent_source_ip_block_status']);
-
-        $this->assertFalse($persist->invokeArgs($plugin, ['127.0.0.1', false, &$privateMeta]));
-        $this->assertSame('non_public_ip', $privateMeta['permanent_source_ip_block_status']);
-
-        $config = json_decode((string) PluginModel::query()->where('code', 'subscription_control')->value('config'), true);
-        $this->assertSame("9.9.9.9", $config['source_ip_deny_cidrs']);
+        return [[false], [true]];
     }
-
-    public function test_malicious_ua_blacklist_runs_before_client_whitelist_and_persists_source_ip(): void
-    {
-        $this->setUpInMemoryDatabase();
-        $this->bindJsonResponseFactory();
-        $this->createPluginTable();
-        $this->createUserTable();
-
-        PluginModel::create([
-            'code' => 'subscription_control',
-            'name' => '订阅风控',
-            'description' => '',
-            'version' => '1.5.24',
-            'author' => '',
-            'url' => '',
-            'email' => '',
-            'config' => json_encode([
-                'enable_ua_blacklist' => true,
-                'ua_blacklist' => "Censys\nNone",
-                'enable_client_ua_whitelist' => true,
-                'client_ua_unknown_action' => 'reset_token_uuid',
-                'enable_auto_trusted_node_ips' => false,
-                'enable_source_ip_denylist' => false,
-                'source_ip_deny_cidrs' => '',
-                'enable_email_notice' => false,
-                'enable_telegram_notice' => false,
-            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-        ]);
-
-        $user = User::query()->create([
-            'email' => 'risk@example.test',
-            'token' => 'old-token',
-            'uuid' => 'old-uuid',
-            'u' => 0,
-            'd' => 0,
-        ]);
-
-        $plugin = new Plugin('subscription_control');
-        $plugin->setConfig([
-            'enable_ua_blacklist' => true,
-            'ua_blacklist' => "Censys\nNone",
-            'enable_client_ua_whitelist' => true,
-            'client_ua_unknown_action' => 'reset_token_uuid',
-            'enable_auto_trusted_node_ips' => false,
-            'enable_source_ip_denylist' => false,
-            'source_ip_deny_cidrs' => '',
-            'enable_email_notice' => false,
-            'enable_telegram_notice' => false,
-        ]);
-
-        $request = Request::create('/api/v1/client/subscribe', 'GET', [], [], [], [
-            'REMOTE_ADDR' => '8.8.8.8',
-            'HTTP_USER_AGENT' => 'CensysInspect/1.1',
-        ]);
-
-        try {
-            $plugin->checkSubscribeAccess([], $user, $request);
-            $this->fail('Expected subscription request to be intercepted.');
-        } catch (InterceptResponseException $exception) {
-            $this->assertSame(403, $exception->getResponse()->getStatusCode());
-        }
-
-        $user->refresh();
-        $this->assertSame('old-token', $user->token);
-        $this->assertSame('old-uuid', $user->uuid);
-
-        $config = json_decode((string) PluginModel::query()->where('code', 'subscription_control')->value('config'), true);
-        $this->assertTrue((bool) $config['enable_source_ip_denylist']);
-        $this->assertSame('8.8.8.8', $config['source_ip_deny_cidrs']);
-
-        $event = Cache::get("subscription_control:last_event:{$user->id}");
-        $this->assertSame('ua_blacklist', $event['code']);
-        $this->assertSame('block', $event['action']);
-    }
-
     public function test_browser_ua_block_only_runs_before_client_whitelist_without_resetting_credentials(): void
     {
         $this->setUpInMemoryDatabase();

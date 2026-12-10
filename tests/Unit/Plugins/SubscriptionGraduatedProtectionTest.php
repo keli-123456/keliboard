@@ -100,6 +100,13 @@ final class SubscriptionGraduatedProtectionTest extends TestCase
         $this->assertNotSame('synthetic-private-uuid', $fresh->uuid);
         $logs = json_encode($this->logger->records);
         foreach (['synthetic-private-token', 'synthetic-private-uuid', $fresh->token, $fresh->uuid, 'old_token', 'new_token'] as $secret) $this->assertStringNotContainsString($secret, $logs);
+        $events = Cache::get('subscription_control:recent_events');
+        $this->assertCount(1, array_filter($events, fn ($e) => $e['action'] === 'reset_token_uuid'));
+        try { $plugin->checkSubscribeAccess([], $this->user, $this->request()); $this->fail('Stale credential admitted'); }
+        catch (InterceptResponseException $error) { $this->assertSame(403, $error->getResponse()->getStatusCode()); }
+        $this->assertSame($events, Cache::get('subscription_control:recent_events'));
+        $this->assertSame([$fresh->uuid, $fresh->token], [$this->user->refresh()->uuid, $this->user->token]);
+        $this->assertSame([], $plugin->checkSubscribeAccess([], $fresh, $this->request()));
     }
 
     public function test_failed_rotation_is_not_reported_as_success_and_sql_exception_bindings_are_not_logged(): void
@@ -114,6 +121,7 @@ final class SubscriptionGraduatedProtectionTest extends TestCase
         }
         $this->assertSame('synthetic-private-token', $this->user->fresh()->token);
         $logs = json_encode($this->logger->records);
+        $this->assertSame('credential_rotation_failed', Cache::get('subscription_control:last_event:' . $this->user->id)['code']);
         $this->assertStringNotContainsString('synthetic-private-token', $logs);
         $this->assertStringNotContainsString('SQLSTATE', $logs);
         $this->assertStringNotContainsString('用户订阅凭证已重置', json_encode($this->logger->records, JSON_UNESCAPED_UNICODE));

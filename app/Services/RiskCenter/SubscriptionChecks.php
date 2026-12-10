@@ -5,11 +5,11 @@ namespace App\Services\RiskCenter;
 use App\Jobs\SendEmailJob;
 use App\Jobs\SendTelegramJob;
 use App\Services\Plugin\InterceptResponseException;
-use App\Services\Plugin\PluginManager;
+use App\Services\RiskCenter\Rules\SubscriptionUsageQuota;
+use App\Services\RiskCenter\Rules\SubscriptionRotationFailed;
 use App\Services\NotificationSiteContextService;
 use App\Services\UserOnlineService;
 use App\Models\User;
-use App\Utils\Helper;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
@@ -108,20 +108,11 @@ trait SubscriptionChecks
             );
             $trustedEgress = $riskAnalyzer->isTrustedEgressIp($ip);
 
-            // 明确恶意 UA 优先于通用白名单策略：直接拒绝并尽量永久封禁真实来源 IP，不重置用户凭证。
             if ($this->getConfig('enable_ua_blacklist', false) && $this->isBlacklistedUA($userAgentLower)) {
-                $meta = [
-                    'client_ip' => $ip,
-                    'user_agent' => $userAgent,
-                    'action' => 'block',
-                ] + $ipMeta;
-                $blocked = $this->persistPermanentSourceIpDeny($ip, $trustedEgress, $meta);
-                $reason = $blocked
-                    ? '恶意 UA 命中，已永久封禁订阅来源 IP'
-                    : '恶意 UA 命中，订阅请求已拒绝';
-                $this->interceptRiskDecision('ua_blacklist', $reason, 403, $user, $meta);
+                $this->interceptRiskDecision('ua_blacklist', '恶意 UA 命中，本次订阅请求已拒绝', 403, $user, [
+                    'client_ip' => $ip, 'user_agent' => $userAgent, 'action' => 'block',
+                ] + $ipMeta);
             }
-
             // 浏览器等非客户端 UA 只拒绝订阅访问，不封禁来源 IP，也不重置用户凭证。
             if ($this->getConfig('enable_ua_block_only', false) && $this->isBlockOnlyUA($userAgentLower)) {
                 $this->interceptRiskDecision('ua_block_only', '当前客户端不允许直接访问订阅', 403, $user, [
@@ -187,7 +178,10 @@ trait SubscriptionChecks
 
             // 2. 检查IP限制（时间窗口内不同IP数量）
             if (!$trustedEgress && $this->getConfig('enable_ip_limit', false)) {
-                if (!$this->checkIpLimit($user->id, $ip)) {
+                $admitted = $this->quotaDecision($user, fn () => app(SubscriptionUsageQuota::class)->admitIp(
+                    (int) $user->id, $ip, (int) $this->getConfig('ip_limit_count', 3), (int) $this->getConfig('ip_limit_window', 600)
+                ));
+                if (!$admitted) {
                     $this->respondToBehaviorRisk('ip_limit', '订阅请求来源数量超限，本次请求已限流', $user, [
                         'client_ip' => $ip,
                         'user_agent' => $userAgent,
@@ -207,15 +201,18 @@ trait SubscriptionChecks
 
             // 4. 检查阅后即焚（直接限制订阅链接的使用次数）
             if ($this->getConfig('enable_one_time', false)) {
-                if (!$this->checkSubscriptionUsage($user->id, $user->token)) {
-                    $this->blockAccess('one_time', '订阅链接使用次数已达上限', $user->id, [
-                        'action' => 'reset_token_uuid',
-                        'client_ip' => $ip,
-                        'user_agent' => $userAgent,
+                $use = $this->quotaDecision($user, fn () => app(SubscriptionUsageQuota::class)->consumeLink(
+                    (int) $user->id, (string) $user->token, (int) $this->getConfig('one_time_max_uses', 10), (int) $this->getConfig('one_time_duration', 3600)
+                ));
+                if ($use === SubscriptionUsageQuota::STALE) {
+                    $this->intercept(response('订阅链接已失效。', 403, ['Cache-Control' => 'no-store']));
+                }
+                if ($use === SubscriptionUsageQuota::ROTATED) {
+                    $this->interceptRiskDecision('one_time', '订阅链接使用次数已达上限', 403, $user, [
+                        'action' => 'reset_token_uuid', 'client_ip' => $ip, 'user_agent' => $userAgent,
                     ] + $ipMeta);
                 }
             }
-
             $this->recordPullTelemetry('allowed');
 
         } catch (InterceptResponseException $e) {
@@ -373,36 +370,16 @@ trait SubscriptionChecks
         return false;
     }
 
-    /**
-     * 检查IP限制（时间窗口内不同IP数量）
-     */
-    private function checkIpLimit(int $userId, string $ip): bool
+    private function quotaDecision(User $user, \Closure $check): mixed
     {
-        $limit = $this->getConfig('ip_limit_count', 3);
-        $window = $this->getConfig('ip_limit_window', 600);
-
-        $cacheKey = "subscription_control:ip_limit:{$userId}";
-        $ips = Cache::get($cacheKey, []);
-
-        // 清理过期的IP记录
-        $now = time();
-        $ips = array_filter($ips, function($timestamp) use ($now, $window) {
-            return ($now - $timestamp) < $window;
-        });
-
-        // 检查是否超过限制
-        if (!isset($ips[$ip])) {
-            if (count($ips) >= $limit) {
-                return false;
-            }
-            $ips[$ip] = $now;
-        } else {
-            // 更新已存在IP的时间戳
-            $ips[$ip] = $now;
+        try {
+            return $check();
+        } catch (SubscriptionRotationFailed) {
+            $this->interceptRiskDecision('credential_rotation_failed', '未确认凭据更新，请稍后重试', 503, $user, ['action' => 'block']);
+        } catch (\Throwable $e) {
+            rescue(static fn () => Log::warning('[SubscriptionControl] Quota decision unavailable', ['error_type' => get_class($e)]), null, false);
+            $this->intercept(response('未确认订阅配额或凭据状态，请稍后重试。', 503, ['Cache-Control' => 'no-store']));
         }
-
-        Cache::put($cacheKey, $ips, $window);
-        return true;
     }
 
     /**
@@ -412,111 +389,6 @@ trait SubscriptionChecks
     {
         return app(SubscriptionRateLimiter::class)->admit($userId, (int) $this->getConfig('rate_limit_requests', 10),
             (int) $this->getConfig('rate_limit_window', 86400));
-    }
-
-    /**
-     * 检查订阅使用次数（阅后即焚）
-     */
-    private function checkSubscriptionUsage(int $userId, string $token): bool
-    {
-        $maxUses = $this->getConfig('one_time_max_uses', 10);
-        $duration = $this->getConfig('one_time_duration', 3600);
-
-        $cacheKey = "subscription_control:usage:{$userId}:{$token}";
-        $data = Cache::get($cacheKey);
-
-        if (!$data) {
-            // 首次使用，创建记录
-            $data = [
-                'uses' => 1,
-                'created_at' => time(),
-                'last_used' => time()
-            ];
-            Cache::put($cacheKey, $data, $duration);
-
-            Log::info('[SubscriptionControl] 订阅首次使用', [
-                'user_id' => $userId,
-                'uses' => 1,
-                'max_uses' => $maxUses
-            ]);
-
-            return true;
-        }
-
-        // 检查是否过期
-        if ((time() - $data['created_at']) > $duration) {
-            // 过期后重置计数
-            Cache::forget($cacheKey);
-            $data = [
-                'uses' => 1,
-                'created_at' => time(),
-                'last_used' => time()
-            ];
-            Cache::put($cacheKey, $data, $duration);
-
-            Log::info('[SubscriptionControl] 订阅过期重置', [
-                'user_id' => $userId
-            ]);
-
-            return true;
-        }
-
-        // 检查使用次数
-        if ($data['uses'] >= $maxUses) {
-            if (!$this->resetSubscriptionCredentials($userId, $token)) {
-                $this->blockAccess('credential_rotation_failed', '订阅凭据更新未完成，请稍后重试或联系管理员', $userId,
-                    ['action' => 'block', 'http_status' => 503]);
-            }
-
-            Log::warning('[SubscriptionControl] 订阅使用次数超限，已重置订阅凭证', [
-                'user_id' => $userId,
-                'uses' => $data['uses'],
-                'max_uses' => $maxUses
-            ]);
-
-            return false;
-        }
-
-        // 更新使用次数
-        $data['uses']++;
-        $data['last_used'] = time();
-        Cache::put($cacheKey, $data, $duration);
-
-        Log::info('[SubscriptionControl] 订阅使用计数', [
-            'user_id' => $userId,
-            'uses' => $data['uses'],
-            'max_uses' => $maxUses
-        ]);
-
-        return true;
-    }
-
-    /**
-     * 重置用户的订阅凭证：订阅 token 与节点 uuid 作为同一个泄露面处理。
-     */
-    private function resetSubscriptionCredentials(int $userId, string $oldToken): bool
-    {
-        try {
-            $changed = \Illuminate\Support\Facades\DB::transaction(function () use ($userId, $oldToken) {
-                $user = User::query()->lockForUpdate()->find($userId);
-                if (!$user || $oldToken === '' || !hash_equals((string) $user->token, $oldToken)) return false;
-                $user->uuid = Helper::guid(true);
-                $user->token = Helper::guid();
-                return $user->save();
-            });
-            if (!$changed) return false;
-        } catch (\Throwable $e) {
-            Log::error('[SubscriptionControl] 重置订阅凭证失败', [
-                'user_id' => $userId, 'error_type' => get_class($e)
-            ]);
-            return false;
-        }
-        // Optional cache/log failures cannot undo an already persisted credential change.
-        try { Cache::forget("subscription_control:usage:{$userId}:{$oldToken}"); }
-        catch (\Throwable) {}
-        try { Log::info('[SubscriptionControl] 用户订阅凭证已重置', ['user_id' => $userId]); }
-        catch (\Throwable) {}
-        return true;
     }
 
     private function riskAnalyzerConfig(): array
@@ -561,128 +433,6 @@ trait SubscriptionChecks
             'trusted_proxy' => (bool) ($ipInfo['trusted_proxy'] ?? false),
             'cf_ray' => $ipInfo['cf_ray'] ?? null,
         ];
-    }
-
-    private function persistPermanentSourceIpDeny(string $ip, bool $trustedEgress, array &$meta = []): bool
-    {
-        $ip = trim($ip);
-        $meta['permanent_source_ip_blocked'] = false;
-        $meta['permanent_source_ip_block_ip'] = $ip !== '' ? $ip : null;
-
-        if ($trustedEgress) {
-            $meta['permanent_source_ip_block_status'] = 'trusted_egress';
-            return false;
-        }
-
-        if (!$this->isPublicIpForPermanentDeny($ip)) {
-            $meta['permanent_source_ip_block_status'] = 'non_public_ip';
-            return false;
-        }
-
-        try {
-            $added = false;
-            $values = SubscriptionPolicy::change(function (array $rules) use ($ip, &$added) {
-                $cidrs = $this->parseKeywordList((string) ($rules['source_ip_deny_cidrs'] ?? $this->getConfig('source_ip_deny_cidrs', '')));
-                if (!$this->sourceIpDenyListAlreadyCovers($ip, $cidrs)) {
-                    $cidrs[] = $ip;
-                    $rules['source_ip_deny_cidrs'] = implode("\n", array_unique($cidrs));
-                    $rules['enable_source_ip_denylist'] = true;
-                    $added = true;
-                }
-                return $rules;
-            });
-            if (!$added) {
-                $meta['permanent_source_ip_blocked'] = true;
-                $meta['permanent_source_ip_block_status'] = 'already_blocked';
-                return true;
-            }
-
-            $this->config['source_ip_deny_cidrs'] = $values['source_ip_deny_cidrs'];
-            $this->config['enable_source_ip_denylist'] = true;
-            if (!SubscriptionPolicy::builtin()) {
-                Cache::forget('plugin_config_' . SubscriptionPolicy::CODE);
-                app(PluginManager::class)->flushEnabledPluginsCache();
-            }
-
-            $meta['permanent_source_ip_blocked'] = true;
-            $meta['permanent_source_ip_block_status'] = 'added';
-
-            Log::warning('[SubscriptionControl] 恶意 UA 来源 IP 已加入永久订阅黑名单', [
-                'client_ip' => $ip,
-                'client_ip_source' => $meta['client_ip_source'] ?? null,
-                'proxy_ip' => $meta['proxy_ip'] ?? null,
-                'ua' => $meta['user_agent'] ?? null,
-            ]);
-
-            return true;
-        } catch (\Throwable $e) {
-            $meta['permanent_source_ip_block_status'] = 'persist_failed';
-            $meta['permanent_source_ip_block_error'] = $e->getMessage();
-            Log::warning('[SubscriptionControl] 恶意 UA 来源 IP 写入永久黑名单失败', [
-                'client_ip' => $ip,
-                'error' => $e->getMessage(),
-            ]);
-            return false;
-        }
-    }
-
-    private function isPublicIpForPermanentDeny(string $ip): bool
-    {
-        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
-    }
-
-    private function sourceIpDenyListAlreadyCovers(string $ip, array $cidrs): bool
-    {
-        foreach ($cidrs as $cidr) {
-            if ($this->ipMatchesCidr($ip, $cidr)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private function ipMatchesCidr(string $ip, string $cidr): bool
-    {
-        $cidr = trim($cidr);
-        if ($cidr === '') {
-            return false;
-        }
-
-        if (!str_contains($cidr, '/')) {
-            return trim($cidr) === $ip;
-        }
-
-        [$network, $prefixText] = explode('/', $cidr, 2);
-        $network = trim($network);
-        $prefixText = trim($prefixText);
-        if ($network === '' || !ctype_digit($prefixText)) {
-            return false;
-        }
-
-        $ipBytes = @inet_pton($ip);
-        $networkBytes = @inet_pton($network);
-        if ($ipBytes === false || $networkBytes === false || strlen($ipBytes) !== strlen($networkBytes)) {
-            return false;
-        }
-
-        $maxPrefix = strlen($ipBytes) * 8;
-        $prefix = min($maxPrefix, max(0, (int) $prefixText));
-        $fullBytes = intdiv($prefix, 8);
-        $remainingBits = $prefix % 8;
-
-        for ($i = 0; $i < $fullBytes; $i++) {
-            if ($ipBytes[$i] !== $networkBytes[$i]) {
-                return false;
-            }
-        }
-
-        if ($remainingBits === 0) {
-            return true;
-        }
-
-        $mask = (0xff << (8 - $remainingBits)) & 0xff;
-        return (ord($ipBytes[$fullBytes]) & $mask) === (ord($networkBytes[$fullBytes]) & $mask);
     }
 
     private function collectOnlineIpsForRisk(int $userId): array
@@ -811,23 +561,6 @@ trait SubscriptionChecks
 
     }
 
-    /**
-     * 阻止访问
-     */
-    private function blockAccess(string $code, string $reason, int $userId = null, array $meta = []): never
-    {
-        $meta['action'] = $this->normalizeRiskAction((string) ($meta['action'] ?? 'reset_token_uuid'), $code);
-        $this->recordRiskEvent($code, $reason, $userId, null, $meta);
-
-        // 返回403错误（部分客户端会展示响应体，帮助用户自查/自救）
-        $status = (int) ($meta['http_status'] ?? 403);
-        $message = $this->buildBlockMessage($code, $reason, $meta);
-        $this->intercept(response($message, $status, [
-            'Content-Type' => 'text/plain; charset=UTF-8',
-            'Cache-Control' => 'no-store',
-        ]));
-    }
-
     private function respondToBehaviorRisk(string $code, string $reason, User $user, array $meta = []): void
     {
         $meta['action'] = $this->normalizeRiskAction('', $code);
@@ -849,9 +582,8 @@ trait SubscriptionChecks
         try {
             $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch);
         } catch (\Throwable $e) {
-            if ($code !== 'rate_limit' || $status !== 429) throw $e;
-            // Neither accounting nor its diagnostic sink can reverse a quota decision.
-            rescue(static fn () => Log::warning('[SubscriptionControl] Rate-limit audit failed; HTTP 429 retained'), null, false);
+            if (!in_array($code, ['rate_limit', 'ip_limit', 'ua_blacklist', 'one_time', 'credential_rotation_failed'], true)) throw $e;
+            rescue(static fn () => Log::warning('[SubscriptionControl] Audit failed; denial retained', ['code' => $code]), null, false);
         }
         $headers = ['Content-Type' => 'text/plain; charset=UTF-8', 'Cache-Control' => 'no-store'];
         if ($status === 429) $headers['Retry-After'] = '60';
@@ -942,9 +674,9 @@ trait SubscriptionChecks
             $lines[] = '系统未确认凭据更新成功，请稍后重试；不要按已重置处理。';
         } elseif ($action === 'reset_token_uuid') {
             $lines[] = '订阅凭据已更新，请登录面板重新导入。旧节点凭据需等待节点应用更新后失效；已有连接是否断开取决于节点和协议。';
-        } elseif (in_array($code, ['source_ip_denylist', 'ua_blacklist'], true)) {
+        } elseif ($code === 'source_ip_denylist') {
             $lines[] = '当前订阅来源网络被限制，订阅请求已拒绝；系统不会重置您的订阅链接和节点凭据。';
-        } elseif (in_array($code, ['ua_block_only', 'client_ua_not_allowed'], true)) {
+        } elseif (in_array($code, ['ua_blacklist', 'ua_block_only', 'client_ua_not_allowed'], true)) {
             $lines[] = '当前客户端不允许直接访问订阅；系统不会封禁您的来源 IP，也不会重置您的订阅链接和节点凭据。';
         } else {
             $lines[] = '请检查客户端/网络环境后重试，或登录面板查看提示信息。';

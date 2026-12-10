@@ -11,7 +11,7 @@ final class SubscriptionAiRuleKnowledgeService
 {
     public const VERSION = 'legacy-rule-reference-v1';
     private const RULES = [
-        'ua_blacklist' => ['enable_ua_blacklist', 'A configured UA keyword matches the request.', 'Protect against known harvesting signatures.', 'UA can be forged or misclassified. Request refusal or a source ban does not prove account abuse.'],
+        'ua_blacklist' => ['enable_ua_blacklist', 'A configured UA keyword matches the request.', 'Refuse this subscription request only.', 'UA can be forged or misclassified. A match does not ban an IP or prove account abuse.'],
         'ua_block_only' => ['enable_ua_block_only', 'A configured browser or in-app UA keyword matches.', 'Do not expose subscription contents through unsuitable clients.', 'A user opening a link in a browser is not proof of leakage.'],
         'client_ua_not_allowed' => ['enable_client_ua_whitelist', 'The client is outside the configured allowlist.', 'Support an explicitly restricted client policy.', 'Unknown and old clients can be legitimate. Client category is not device count.'],
         'source_ip_denylist' => ['enable_source_ip_denylist', 'The resolved source matches a configured IP, ASN or organization policy.', 'Apply the administrator-defined source access policy.', 'Hosting and shared egress do not identify an abusive subscriber. List contents are withheld.'],
@@ -59,11 +59,11 @@ final class SubscriptionAiRuleKnowledgeService
                 }
             }
             if ($id === 'client_ua_not_allowed') $rule['effective_response'] = 'observe_or_request_block_by_category';
-            if ($id === 'ua_blacklist') $rule['source_denylist_may_be_extended'] = true;
+            if ($id === 'ua_blacklist') $rule['source_denylist_may_be_extended'] = false;
             $rules[] = $rule;
         }
         $sources = [];
-        foreach (['SubscriptionChecks.php', 'Rules/SubscriptionRiskAnalyzer.php', 'Rules/SubscriptionRiskResponsePolicy.php'] as $file) {
+        foreach (['SubscriptionChecks.php', 'Rules/SubscriptionRiskAnalyzer.php', 'Rules/SubscriptionRiskResponsePolicy.php', 'Rules/SubscriptionUsageQuota.php'] as $file) {
             $sources[$file] = hash_file('sha256', app_path('Services/RiskCenter/' . $file));
         }
         $pack = ['protocol' => self::VERSION, 'available' => $fields !== [], 'plugin_enabled' => (bool) $plugin?->is_enabled,
