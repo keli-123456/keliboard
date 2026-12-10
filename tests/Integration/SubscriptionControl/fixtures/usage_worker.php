@@ -40,6 +40,17 @@ while (!is_file($dir . '/start')) {
     usleep(5000);
 }
 $q = new SubscriptionUsageQuota();
+if ($cfg['driver'] === 'mysql') {
+    $app->instance('db', $db->getDatabaseManager());
+    $app['config']['risk_center'] = ['builtin_subscription' => true];
+    $engine = new \App\Services\RiskCenter\SubscriptionProtection([]);
+    $deny = new ReflectionMethod($engine, 'denyMaliciousSource');
+    $shared = $deny->invoke($engine, '8.8.8.8');
+    $own = $deny->invoke($engine, '8.8.4.' . (1 + (int) $index));
+    if (!in_array($shared, ['added', 'already_blocked'], true) || $own !== 'added') {
+        throw new RuntimeException("Unexpected source deny results: $shared, $own");
+    }
+}
 $common = $q->admitIp(1, '192.0.2.1', 4, 300);
 $ip = '192.0.2.' . (10 + (int) $index);
 $first = $q->admitIp(1, $ip, 4, 300);

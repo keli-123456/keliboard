@@ -12,13 +12,13 @@
             "type": "boolean",
             "default": true,
             "label": "启用UA黑名单",
-            "description": "命中恶意 User-Agent 时仅拒绝本次订阅请求，不更改来源 IP 黑名单或账号凭证"
+            "description": "命中恶意 UA 时拒绝订阅访问，并永久封禁已核实的公网来源 IP，直到管理员解封。不会封号或重置凭证。"
         },
         "ua_blacklist": {
             "type": "text",
             "default": "Censys\nNone\nMozilla/5.0 (bang2013@atomicmail.io)\nJava-http-client\nApache-HttpClient\nShodan\nzgrab\nzmap\nmasscan\nnuclei\nsqlmap\nNikto\ndaed/v0.4.0rc1 (like v2rayA/1.0 WebRequestHelper) (like v2rayN/1.0 WebRequestHelper)\ndaed\ndaed/v0.4.0rc1\nMatsuri\n${sub_ua}\nscan\nASUS\nChrome/2\nChrome/3\nChrome/4\nChrome/5\nChrome/6\nChrome/16.0.912.77\nZTE\nAndroid 9\npython-requests/2.9.1\npython-requests/2.22.0\nGo-http-client\nsubconverter\nWebRequestHelper",
             "label": "恶意 UA 黑名单（逗号或换行分隔，模糊匹配）",
-            "description": "命中这些 UA 时本次订阅返回 403；同一出口的其他请求仍按各自的规则判断"
+            "description": "首次命中即返回 403；封禁后更换 UA 仍不能从该 IP 订阅。不把可信代理或受信出口加入名单。"
         },
         "enable_ua_block_only": {
             "type": "boolean",

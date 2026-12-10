@@ -579,7 +579,8 @@ TEXT;
         }
 
         if (!str_contains($cidr, '/')) {
-            return hash_equals(strtolower($cidr), strtolower($ip));
+            $address = @inet_pton($ip);
+            return $address !== false && $address === @inet_pton($cidr);
         }
 
         [$network, $prefix] = array_map('trim', explode('/', $cidr, 2));

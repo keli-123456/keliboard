@@ -96,7 +96,8 @@ trait SubscriptionChecks
             }
 
             $riskConfig = $this->riskAnalyzerConfig();
-            $ipInfo = (new SubscriptionClientIpResolver($riskConfig))->resolve($request);
+            $resolver = new SubscriptionClientIpResolver($riskConfig);
+            $ipInfo = $resolver->resolve($request);
             $ip = (string) $ipInfo['client_ip'];
             $ipMeta = $this->clientIpMeta($ipInfo);
             $userAgent = $request->header('User-Agent', '');
@@ -109,9 +110,16 @@ trait SubscriptionChecks
             $trustedEgress = $riskAnalyzer->isTrustedEgressIp($ip);
 
             if ($this->getConfig('enable_ua_blacklist', false) && $this->isBlacklistedUA($userAgentLower)) {
-                $this->interceptRiskDecision('ua_blacklist', '恶意 UA 命中，本次订阅请求已拒绝', 403, $user, [
-                    'client_ip' => $ip, 'user_agent' => $userAgent, 'action' => 'block',
-                ] + $ipMeta);
+                $meta = ['client_ip' => $ip, 'user_agent' => $userAgent, 'action' => 'block'] + $ipMeta;
+                $verifiedPeer = filter_var($request->server('REMOTE_ADDR'), FILTER_VALIDATE_IP) !== false;
+                $status = !$verifiedPeer || $trustedEgress || $resolver->isTrustedProxy($ip)
+                    ? 'unverified_or_trusted' : $this->denyMaliciousSource($ip);
+                $meta['permanent_source_ip_block_status'] = $status;
+                $meta['permanent_source_ip_block_ip'] = $ip;
+                $meta['permanent_source_ip_blocked'] = in_array($status, ['added', 'already_blocked'], true);
+                $reason = $meta['permanent_source_ip_blocked']
+                    ? '恶意 UA 命中，订阅来源 IP 已永久封禁' : '恶意 UA 命中，本次订阅请求已拒绝';
+                $this->interceptRiskDecision('ua_blacklist', $reason, 403, $user, $meta);
             }
             // 浏览器等非客户端 UA 只拒绝订阅访问，不封禁来源 IP，也不重置用户凭证。
             if ($this->getConfig('enable_ua_block_only', false) && $this->isBlockOnlyUA($userAgentLower)) {
@@ -380,6 +388,38 @@ trait SubscriptionChecks
             rescue(static fn () => Log::warning('[SubscriptionControl] Quota decision unavailable', ['error_type' => get_class($e)]), null, false);
             $this->intercept(response('未确认订阅配额或凭据状态，请稍后重试。', 503, ['Cache-Control' => 'no-store']));
         }
+    }
+
+    private function denyMaliciousSource(string $ip): string
+    {
+        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)) return 'non_public_ip';
+        try {
+            $added = false;
+            $enabled = false;
+            $values = SubscriptionPolicy::change(static function (array $rules) use ($ip, &$added, &$enabled) {
+                $text = (string) ($rules['source_ip_deny_cidrs'] ?? '');
+                $entries = array_map('trim', preg_split('/[\r\n,，]+/u', $text, -1, PREG_SPLIT_NO_EMPTY));
+                if (!\Symfony\Component\HttpFoundation\IpUtils::checkIp($ip, $entries)) {
+                    $rules['source_ip_deny_cidrs'] = $text === '' ? $ip : rtrim($text, "\r\n") . "\n" . $ip;
+                    $added = true;
+                }
+                $enabled = !($rules['enable_source_ip_denylist'] ?? false);
+                $rules['enable_source_ip_denylist'] = true;
+                return $rules;
+            });
+        } catch (\Throwable $e) {
+            rescue(static fn () => Log::warning('[SubscriptionControl] Source deny not persisted', ['error_type' => get_class($e)]), null, false);
+            return 'persist_failed';
+        }
+        $this->config['source_ip_deny_cidrs'] = $values['source_ip_deny_cidrs'];
+        $this->config['enable_source_ip_denylist'] = true;
+        if (!SubscriptionPolicy::builtin() && ($added || $enabled)) {
+            rescue(static function () {
+                Cache::forget('plugin_config_' . SubscriptionPolicy::CODE);
+                app(\App\Services\Plugin\PluginManager::class)->flushEnabledPluginsCache();
+            }, null, false);
+        }
+        return $added ? 'added' : 'already_blocked';
     }
 
     /**
@@ -674,9 +714,11 @@ trait SubscriptionChecks
             $lines[] = '系统未确认凭据更新成功，请稍后重试；不要按已重置处理。';
         } elseif ($action === 'reset_token_uuid') {
             $lines[] = '订阅凭据已更新，请登录面板重新导入。旧节点凭据需等待节点应用更新后失效；已有连接是否断开取决于节点和协议。';
-        } elseif ($code === 'source_ip_denylist') {
+        } elseif ($code === 'source_ip_denylist' || ($code === 'ua_blacklist' && ($meta['permanent_source_ip_blocked'] ?? false))) {
             $lines[] = '当前订阅来源网络被限制，订阅请求已拒绝；系统不会重置您的订阅链接和节点凭据。';
-        } elseif (in_array($code, ['ua_blacklist', 'ua_block_only', 'client_ua_not_allowed'], true)) {
+        } elseif ($code === 'ua_blacklist') {
+            $lines[] = '当前订阅请求已拒绝；未确认永久封禁来源 IP。您的订阅链接和节点凭据保持不变。';
+        } elseif (in_array($code, ['ua_block_only', 'client_ua_not_allowed'], true)) {
             $lines[] = '当前客户端不允许直接访问订阅；系统不会封禁您的来源 IP，也不会重置您的订阅链接和节点凭据。';
         } else {
             $lines[] = '请检查客户端/网络环境后重试，或登录面板查看提示信息。';

@@ -53,6 +53,12 @@ final class SubscriptionUsageQuotaConcurrencyTest extends TestCase
                 . ($driver === 'mysql' ? ' ENGINE=InnoDB' : ''));
             $pdo->exec("INSERT INTO v2_user VALUES (1,'synthetic-old','synthetic-uuid',NULL)");
             $pdo->exec('CREATE TABLE rotations (user_id INTEGER)');
+            if ($driver === 'mysql') {
+                $pdo->exec('CREATE TABLE v2_subscription_risk_policy (id INTEGER PRIMARY KEY, config TEXT, updated_at TIMESTAMP NULL) ENGINE=InnoDB');
+                $pdo->prepare('INSERT INTO v2_subscription_risk_policy (id,config) VALUES (1,?)')->execute([
+                    json_encode(['enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '9.9.9.9/32']),
+                ]);
+            }
             $pdo->exec($driver === 'mysql'
                 ? 'CREATE TRIGGER quota_rotation AFTER UPDATE ON v2_user FOR EACH ROW INSERT INTO rotations VALUES (NEW.id)'
                 : 'CREATE TRIGGER quota_rotation AFTER UPDATE ON v2_user BEGIN INSERT INTO rotations VALUES (NEW.id); END');
@@ -84,6 +90,12 @@ final class SubscriptionUsageQuotaConcurrencyTest extends TestCase
             $counts = array_count_values($uses); ksort($counts);
             self::assertSame(['admitted' => 7, 'rotated' => 1, 'stale' => 24], $counts);
             self::assertSame(1, (int) $pdo->query('SELECT COUNT(*) FROM rotations')->fetchColumn());
+            if ($driver === 'mysql') {
+                $rules = json_decode($pdo->query('SELECT config FROM v2_subscription_risk_policy WHERE id=1')->fetchColumn(), true);
+                $entries = explode("\n", $rules['source_ip_deny_cidrs']);
+                self::assertCount(10, $entries);
+                self::assertEqualsCanonicalizing(['9.9.9.9/32', '8.8.8.8', ...array_map(fn ($i) => "8.8.4.$i", range(1, 8))], $entries);
+            }
             $row = $pdo->query('SELECT token,uuid FROM v2_user WHERE id=1')->fetch(PDO::FETCH_ASSOC);
             self::assertNotSame('synthetic-old', $row['token']);
             self::assertNotSame('synthetic-uuid', $row['uuid']);

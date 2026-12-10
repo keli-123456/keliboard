@@ -127,7 +127,7 @@ TEXT;
         return null;
     }
 
-    private function isTrustedProxy(string $ip): bool
+    public function isTrustedProxy(string $ip): bool
     {
         foreach ($this->trustedProxyCidrs() as $cidr) {
             if ($this->ipMatchesCidr($ip, $cidr)) {

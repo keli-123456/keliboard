@@ -307,7 +307,7 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         }
     }
 
-    public function test_builtin_bad_ua_does_not_change_rule_revision_or_the_next_request_from_that_ip(): void
+    public function test_builtin_bad_ua_denies_future_requests_until_manual_unblock(): void
     {
         $this->runImport($this->stage(['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-bad',
             'enable_source_ip_denylist' => false, 'source_ip_deny_cidrs' => '192.0.2.19/32',
@@ -316,7 +316,6 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         config(['risk_center.builtin_subscription' => true]);
         $this->createUserTable();
         $user = User::create(['uuid' => 'keep', 'token' => 'synthetic']);
-        $before = (array) SubscriptionPolicy::row();
         $engine = SubscriptionPolicy::engine();
         $request = fn ($ua) => Request::create('/subscribe', 'GET', [], [], [],
             ['REMOTE_ADDR' => '8.8.8.8', 'HTTP_USER_AGENT' => $ua]);
@@ -326,8 +325,39 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         } catch (InterceptResponseException $e) {
             self::assertSame(403, $e->getResponse()->getStatusCode());
         }
-        self::assertSame([1], $engine->checkSubscribeAccess([1], $user, $request('sing-box/1.0')));
-        self::assertSame($before, (array) SubscriptionPolicy::row());
+        $rules = SubscriptionPolicy::decode(SubscriptionPolicy::row()->config);
+        self::assertSame("192.0.2.19/32\n8.8.8.8", $rules['source_ip_deny_cidrs']);
+        try {
+            SubscriptionPolicy::engine()->checkSubscribeAccess([1], $user, $request('sing-box/1.0'));
+            self::fail('Changing UA must not bypass the persisted IP ban');
+        } catch (InterceptResponseException $e) {
+            self::assertSame(403, $e->getResponse()->getStatusCode());
+        }
+        $service = new \App\Services\RiskCenter\Rules\SubscriptionSourceIpBlockService();
+        self::assertTrue($service->unblock('8.8.8.8')['removed']);
+        self::assertSame('192.0.2.19/32', SubscriptionPolicy::decode(SubscriptionPolicy::row()->config)['source_ip_deny_cidrs']);
+        self::assertSame([1], SubscriptionPolicy::engine()->checkSubscribeAccess([1], $user, $request('sing-box/1.0')));
+        self::assertSame(['keep', 'synthetic'], [$user->refresh()->uuid, $user->token]);
+    }
+
+    public function test_bad_ua_remains_forbidden_if_the_permanent_ban_cannot_be_written(): void
+    {
+        $this->runImport($this->stage(['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-bad',
+            'enable_auto_trusted_node_ips' => false, 'enable_email_notice' => false, 'enable_telegram_notice' => false]));
+        config(['risk_center.builtin_subscription' => true]);
+        $this->createUserTable();
+        $user = User::create(['uuid' => 'keep', 'token' => 'synthetic']);
+        $before = SubscriptionPolicy::row()->config;
+        \Illuminate\Support\Facades\DB::statement("CREATE TRIGGER reject_source_write BEFORE UPDATE ON v2_subscription_risk_policy BEGIN SELECT RAISE(ABORT,'test'); END");
+        $r = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => '8.8.8.8', 'HTTP_USER_AGENT' => 'synthetic-bad']);
+        try {
+            SubscriptionPolicy::engine()->checkSubscribeAccess([], $user, $r);
+            self::fail('A failed policy write must not admit a malicious UA');
+        } catch (InterceptResponseException $e) {
+            self::assertSame(403, $e->getResponse()->getStatusCode());
+            self::assertStringContainsString('未确认永久封禁', $e->getResponse()->getContent());
+        }
+        self::assertSame($before, SubscriptionPolicy::row()->config);
         self::assertSame(['keep', 'synthetic'], [$user->refresh()->uuid, $user->token]);
     }
 

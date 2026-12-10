@@ -229,7 +229,7 @@ final class SubscriptionControlPluginTest extends TestCase
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('denylistStates')]
-    public function test_bad_ua_only_denies_one_request_and_preserves_manual_policy(bool $enabled): void
+    public function test_bad_ua_persists_one_ban_without_rewriting_manual_entries_or_credentials(bool $enabled): void
     {
         $this->setUpInMemoryDatabase(); $this->bindJsonResponseFactory();
         $this->createPluginTable(); $this->createUserTable();
@@ -242,16 +242,25 @@ final class SubscriptionControlPluginTest extends TestCase
             'version' => '1', 'author' => '', 'url' => '', 'email' => '', 'config' => $saved]);
         $plugin = new Plugin('subscription_control'); $plugin->setConfig($rules);
         $user = User::create(['email' => 'unit@example.test', 'uuid' => 'old-uuid', 'token' => 'old-token']);
-        $pull = function ($ua, $ip) use ($plugin, $user): int {
-            $r = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => $ip, 'HTTP_USER_AGENT' => $ua]);
+        $pull = function ($ua, $ip, array $headers = []) use ($plugin, $user): int {
+            $r = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => $ip, 'HTTP_USER_AGENT' => $ua] + $headers);
             try { $plugin->checkSubscribeAccess([], $user, $r); return 200; }
             catch (InterceptResponseException $e) { return $e->getResponse()->getStatusCode(); }
         };
-        $this->assertSame(403, $pull('synthetic-bad', '8.8.8.8'));
-        $this->assertSame('ua_blacklist', Cache::get('subscription_control:last_event:' . $user->id)['code']);
-        $this->assertSame(200, $pull('sing-box/1.0', '8.8.8.8'));
-        $this->assertSame($enabled ? 403 : 200, $pull('sing-box/1.0', '9.9.9.9'));
+        $this->assertSame(403, $pull('synthetic-bad', '104.16.0.2'));
+        $this->assertSame(403, $pull('synthetic-bad', '127.0.0.1'));
         $this->assertSame($saved, PluginModel::where('code', 'subscription_control')->value('config'));
+        $this->assertSame(403, $pull('synthetic-bad', '8.8.8.8', ['HTTP_X_FORWARDED_FOR' => '8.8.4.4']));
+        $this->assertSame('ua_blacklist', Cache::get('subscription_control:last_event:' . $user->id)['code']);
+        $this->assertSame(403, $pull('sing-box/1.0', '8.8.8.8'));
+        $this->assertSame(403, $pull('synthetic-bad', '8.8.8.8'));
+        $this->assertSame(403, $pull('sing-box/1.0', '9.9.9.9'));
+        $this->assertSame(200, $pull('sing-box/1.0', '8.8.4.4'));
+        $config = json_decode(PluginModel::where('code', 'subscription_control')->value('config'), true);
+        $this->assertTrue($config['enable_source_ip_denylist']);
+        $this->assertSame("9.9.9.9/32\n8.8.8.8", $config['source_ip_deny_cidrs']);
+        $this->assertSame(403, $pull('synthetic-bad', '104.16.0.2', ['HTTP_CF_CONNECTING_IP' => '2001:4860:4860::8888']));
+        $this->assertSame(403, $pull('sing-box/1.0', '2001:4860:4860:0:0:0:0:8888'));
         $this->assertSame(['old-token', 'old-uuid'], [$user->refresh()->token, $user->uuid]);
     }
 
