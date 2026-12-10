@@ -104,6 +104,7 @@ class MachineProvisionService
             if (!MachineFailoverChildReplacement::is($pin) || !Str::isUuid($retryOf)) throw new CloudException('original_intent_only');
             $identity .= ':after:'.$retryOf;
         }
+        if (isset($pin['credential_resume_after'])) $identity .= ':resume:'.$pin['credential_resume_after'];
         return $this->enqueue($input, substr(hash('sha256', $identity), 0, 32), $pin['admin'], pending: $pin, retryOf: $retryOf);
     }
 
@@ -206,6 +207,8 @@ class MachineProvisionService
                     'payload' => ['plan' => $plan, 'request' => $request] + ($isolated === null ? [] : ['isolated_acceptance' => $isolated])
                         + ($initial === null ? [] : ['initial_source' => $initial])
                         + ($pending === null ? [] : ['pending_source' => $pending])
+                        + (($pending['operation'] ?? null) === MachineFailoverChildReplacement::MODE
+                            ? ['credential_fingerprint'=>app(MachineCloudCredentialHealth::class)->credentialKey($account)] : [])
                         + ($release === null ? [] : ['agent_release' => $release])
                         + ($release !== null && ($attempt !== null || MachineFailoverChildReplacement::is($pending ?? []))
                             ? ['candidate_probe' => true] : [])

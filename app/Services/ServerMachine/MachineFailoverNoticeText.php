@@ -16,6 +16,7 @@ final class MachineFailoverNoticeText
         'shared_monthly_budget' => '共享月费预算不足', 'monthly_budget' => '月费预算不足',
         'cost_baseline_required' => '成本基线尚未核验', 'receipt_unverified' => '回执缺失、已过期或身份不匹配',
         'credential_group_exhausted' => '凭证组没有可用成员', 'original_intent_only' => '结果未确认，只允许核对原意图',
+        'waiting_for_credential' => '等待同组可用凭证，故障仍持续时自动接续',
         'native_context_changed' => '编排配置已变化', 'native_lineage_changed' => '任务衔接身份已变化',
         'native_intent_expired' => '编排意图已过期', 'review_claimed' => '候选资源已认领，仍需复核',
         'review_hold' => '已转入人工核查', 'unknown' => '请核对面板中的本地证据'];

@@ -264,7 +264,7 @@ final class MachineFailoverServiceAuto
                     $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
                     // Do not try a different member after ambiguous dispatch or cleanup.
                     if (!in_array($error->getMessage(), ['daily_budget_reached','credential_group_daily_budget',
-                        'credential_capacity_full','cooldown_active','replacement_cooldown'], true)) break;
+                        'credential_capacity_full','cooldown_active','replacement_cooldown','waiting_for_credential'], true)) break;
                 }
             }
         } catch (CloudException $error) {

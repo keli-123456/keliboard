@@ -38,7 +38,8 @@ class MachineFailoverCredentials
         return $this->grouped($policy) ? $this->pool($policy->credential_group_id, $policy->provider)['accounts']->pluck('id')->all() : [$policy->account_id];
     }
 
-    public function selection(Policy $policy, bool $manualPreview = false, bool $operatorPreview = false): array
+    public function selection(Policy $policy, bool $manualPreview = false, bool $operatorPreview = false, ?string $excludeCredential = null,
+        bool $describeCredentialWait = false): array
     {
         if (!$this->grouped($policy)) return ['account_id' => $policy->account_id];
         if (!Schema::hasTable('v2_machine_provision_task') || !Schema::hasTable('v2_machine_cloud_task')) throw new CloudException('budget_history_unavailable');
@@ -46,10 +47,18 @@ class MachineFailoverCredentials
         if ($limits->memberDailyLimitBlocksReplacement($policy, operatorPreview: $manualPreview || $operatorPreview)) throw new CloudException('credential_group_daily_budget');
         $pool = $this->pool($policy->credential_group_id, $policy->provider);
         $candidates = [];
+        $allDenied = $describeCredentialWait;
         $health = app(MachineCloudCredentialHealth::class);
         foreach ($pool['accounts'] as $account) {
             $full = Account::query()->findOrFail($account->id);
-            if (!$health->status($full, $policy->only(['region', 'size', 'image']))['eligible']) continue;
+            if ($excludeCredential !== null && hash_equals($excludeCredential, $health->credentialKey($full))) continue;
+            $status = $health->status($full, $policy->only(['region', 'size', 'image']));
+            if (!$status['eligible']) {
+                $reasons = array_column(array_filter($status['reasons'], fn ($r) => $r['pending']), 'kind');
+                if (!$reasons || array_diff($reasons, ['auth_invalid','permission_denied'])) $allDenied = false;
+                continue;
+            }
+            $allDenied = false;
             $ids = $health->sameAccountIds($full);
             $history = Task::query()->creationAttempts()->whereIn('account_id', $ids);
             $attempts = (clone $history)->where('created_at', '>=', time() - 86400)->count();
@@ -63,7 +72,7 @@ class MachineFailoverCredentials
         }
         usort($candidates, fn ($a, $b) => [$a['attempts'], $a['last'], $a['account']->id] <=> [$b['attempts'], $b['last'], $b['account']->id]);
         $chosen = $candidates[0]['account'] ?? null;
-        if (!$chosen) throw new CloudException('credential_group_exhausted');
+        if (!$chosen) throw new CloudException($allDenied ? 'waiting_for_credential' : 'credential_group_exhausted');
         return ['account_id' => $chosen->id, 'provider' => $policy->provider, 'credential_pool' => ['group_id' => $pool['id'],
             'provider' => $policy->provider, 'fingerprint' => $pool['fingerprint'], 'account_revision' => $chosen->revision]]
             + ($policy->provider !== 'linode' && $policy->create_ipv6 === false ? ['create_ipv6'=>false] : []);

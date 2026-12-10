@@ -45,6 +45,7 @@ class MachineProviderGroupsTest extends TestCase
     private ServerMachine $machine;
     private ?string $fault = null;
     private bool $childCredentialRetry = false;
+    private bool $replenishCredential = false;
     private bool $unreachableChild = false;
     private bool $stopDuringCleanup = false;
 
@@ -371,6 +372,7 @@ class MachineProviderGroupsTest extends TestCase
         'planned child from healthy source with service automation disabled'=>['member_a_set',false,false,false,true],
         'planned child retries a proven absent droplet'=>['member_a_set',false,false,false,true,'aliyun',true],
         'automatic child retries a proven absent droplet with one candidate slot'=>['member_a_set',false,false,false,false,'aliyun',true],
+        'automatic child sleeps then resumes with a replenished group'=>['member_a_set',false,false,false,false,'aliyun',true,false,false,true],
         'planned child with automation enabled and inherited DNS slots'=>['member_a_set',false,false,true,true],
         'rotate inherited member with explicit dual-stack slots'=>['member_a_set',true],
         'first publication into existing dual-stack layout'=>['member_a_set',false,true],
@@ -378,7 +380,7 @@ class MachineProviderGroupsTest extends TestCase
         'first publication with only the enrolled anchor'=>['member_a_set',false,true,true]]; }
 
     #[DataProvider('firstScans')]
-    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun',bool $retryCredential=false,bool $cleanup=false,bool $stopDuringCleanup=false): void
+    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun',bool $retryCredential=false,bool $cleanup=false,bool $stopDuringCleanup=false,bool $replenish=false): void
     {
         $this->unreachableChild = $cleanup;
         $this->stopDuringCleanup = $stopDuringCleanup;
@@ -392,7 +394,8 @@ class MachineProviderGroupsTest extends TestCase
         }
         if ($cleanup) config(['app.key'=>str_repeat('a',32)]);
         $this->childCredentialRetry = $retryCredential;
-        if ($retryCredential) $this->account('digitalocean')->update(['credentials'=>['api_token'=>'child-fixture-backup']]);
+        $this->replenishCredential = $replenish;
+        if ($retryCredential && !$replenish) $this->account('digitalocean')->update(['credentials'=>['api_token'=>'child-fixture-backup']]);
         if ($scenario === 'member_a_set')
             (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
         foreach (['2026_11_07_140000_create_machine_failover_services', '2026_12_03_230000_scope_failover_members_to_independent_policies',
@@ -1034,6 +1037,8 @@ class MachineProviderGroupsTest extends TestCase
         $remote=['external_id'=>'790','provider_created_at'=>'2026-01-03T00:00:00Z','public_ips'=>['8.8.8.9'],'status'=>'running'];
         if ($manual) $remote['public_ips'][]='2606:4700::1115';
         $creates=0; $credentials=[];
+        $preflights=0;
+        $provider->method('preflight')->willReturnCallback(function () use (&$preflights) { $preflights++; });
         $provider->method('create')->willReturnCallback(function ($account,$request,$since) use (&$creates,&$credentials) {
             self::assertTrue(MachineFailoverOperatorPermit::allowsCreate($account,$request,$since));
             self::assertFalse(MachineFailoverOperatorPermit::allowsCreate($account,$request,$since));
@@ -1178,6 +1183,8 @@ class MachineProviderGroupsTest extends TestCase
         $expectedCreates=$this->childCredentialRetry ? 2 : 1;
         if ($this->childCredentialRetry) {
             $old=$task;
+            if ($this->replenishCredential)
+                (require base_path('database/migrations/2026_12_10_120000_add_failover_member_credential_wait.php'))->up();
             self::assertTrue(\App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::proven($old));
             if (!$manual) {
                 // A proved refusal can be retired on fresh recovery, never on a stale or invented healthy sample.
@@ -1194,11 +1201,48 @@ class MachineProviderGroupsTest extends TestCase
                     self::assertSame(1,$creates);
                 } finally { DB::rollBack(); $private=$saved; }
             }
+            if ($this->replenishCredential) {
+                $scan();
+                self::assertNull($member->fresh()->auto_task_id,json_encode([DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->value('blocker'),$old->evidence['credential_failure']['kind'],Task::count()]));
+                self::assertSame($old->id,$member->fresh()->credential_wait_task_id);
+                $this->account('digitalocean'); // Alias for the same rejected token.
+                $n = Task::count();
+                $checks = $preflights;
+                $scan(); $scan();
+                self::assertSame('waiting_for_credential',DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->value('blocker'));
+                self::assertSame($n,Task::count());
+                self::assertSame($checks,$preflights);
+                self::assertSame(1,$creates);
+                $newAccount = $this->account('digitalocean');
+                $newAccount->update(['credentials'=>['api_token'=>'replenished-test-credential']]);
+                DB::table('v2_machine_cloud_identity')->insert(['account_id'=>$newAccount->id,'provider'=>'digitalocean',
+                    'credential_key'=>app(\App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth::class)->credentialKey($newAccount),
+                    'identity_key'=>hash('sha256','fixture-account-'.$newAccount->id),'verified_at'=>time(),'checked_at'=>time()]);
+                $saved=$private;
+                DB::beginTransaction();
+                try {
+                    $autoState=DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service);
+                    $autoState->update(['enabled'=>false]);
+                    $execute();
+                    self::assertSame($n,Task::count());
+                    $autoState->update(['enabled'=>true]);
+                    $publish($packet($source->installation_id,$source->ip,$now-2,true));
+                    $scan();
+                    self::assertSame($checks,$preflights);
+                    self::assertSame($n,Task::count());
+                    self::assertNull($member->fresh()->credential_wait_task_id);
+                } finally { DB::rollBack(); $private=$saved; }
+            }
             $scan();
             $task=Task::query()->findOrFail($member->fresh()->auto_task_id);
             self::assertCount(2,$credentials,json_encode([$manual ? \App\Models\MachineFailoverExecutionMember::where('execution_id',$runId)->value('reason') : DB::table(MachineFailoverServiceAuto::TABLE)->value('blocker'),$task->reason]));
             self::assertNotSame($credentials[0],$credentials[1]);
-            self::assertSame($old->id,$task->payload[$manual ? 'manual_child_previous' : 'auto_child_previous']);
+            self::assertSame($old->id,$this->replenishCredential ? $task->payload['pending_source']['credential_resume_after']
+                : $task->payload[$manual ? 'manual_child_previous' : 'auto_child_previous']);
+            if ($this->replenishCredential) {
+                self::assertNull($member->fresh()->credential_wait_task_id);
+                self::assertSame($newAccount->id,$task->account_id);
+            }
         }
         if ($manual) {
             if ($settings['enabled']) {
@@ -1574,6 +1618,29 @@ class MachineProviderGroupsTest extends TestCase
     {
         $row = app(MachineFailoverPolicyService::class)->save($this->input($this->catalog()), $this->admin->id);
         return Policy::query()->findOrFail($row['id']);
+    }
+
+    public static function credentialWaitReasons(): array
+    {
+        return [
+            'revoked token'=>[401,'waiting_for_credential'],
+            'insufficient token permissions'=>[403,'waiting_for_credential'],
+            'unclassified preflight refusal'=>[422,'credential_group_exhausted'],
+            'rate limit'=>[429,'credential_group_exhausted'],
+            'provider outage'=>[503,'credential_group_exhausted'],
+        ];
+    }
+
+    #[DataProvider('credentialWaitReasons')]
+    public function test_only_confirmed_credential_refusals_are_reported_as_waiting_for_a_token(int $status,string $expected): void
+    {
+        $policy = $this->policy();
+        (require base_path('database/migrations/2026_11_07_160000_create_machine_credential_health.php'))->up();
+        $decision = app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('linode','GET',$status);
+        app(\App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth::class)->record($this->linode,
+            new \App\Services\ServerMachine\Cloud\CloudRequestFailure($decision),'preflight','fixture',$policy->only(['region','size','image']));
+        $this->code($expected,fn () => app(MachineFailoverCredentials::class)->selection($policy,describeCredentialWait:true));
+        self::assertSame(0,Task::count());
     }
     private function code(string $expected, callable $work): void
     {
