@@ -190,13 +190,14 @@ class MachineFailoverObserver
             'plans' => Plan::query()->where('policy_id', $id)->latest('id')->limit(20)->get()->map(fn ($row) => $this->presentPlan($row))];
     }
 
-    public function summary(Policy $policy, int $now): array
+    public function summary(Policy $policy, int $now, ?string $diagnosticInstallation = null): array
     {
         $result = ['available' => $this->available(), 'collecting' => config('machine_failover.observe_enabled') === true || $this->operatorSource($policy),
             'evidence_current' => false, 'collection_pending' => false, 'pending_plan' => null,
             'observed_failures' => null, 'threshold_reached' => false, 'reason' => 'sample_not_collected', 'plan' => null, 'probe' => null];
         if (!$result['available']) return $result;
-        $sample = $this->capture($policy, $now);
+        $sample = $this->capture($policy, $now, $diagnosticInstallation);
+        if ($diagnosticInstallation !== null) $result['diagnostic_trace'] = $sample['diagnostic_trace'] ?? [];
         $result['probe'] = array_intersect_key($sample, array_flip(['context_key', 'state', 'reason', 'installation_id', 'checked_at', 'valid_until', 'ipv4', 'targets']));
         $row = Observation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)->latest('id')->first();
         $matches = $result['collecting'] && $row && in_array($sample['state'], ['healthy', 'failed'], true)
@@ -245,7 +246,7 @@ class MachineFailoverObserver
             && ($seed->evidence['initial_source_verified'] ?? null) === true;
     }
 
-    private function capture(Policy $policy, int $now): array
+    private function capture(Policy $policy, int $now, ?string $diagnosticInstallation = null): array
     {
         $config = $this->probe->configuration();
         $result = ['context_key' => $this->hash([$policy->revision, $config['revision'], 'missing']), 'installation_id' => null,
@@ -264,6 +265,17 @@ class MachineFailoverObserver
                 ->where('policy_id', '!=', $policy->id)->exists()) {
                 // A lone fresh heartbeat can be the sibling's, not this member's source.
                 return array_replace($result, ['reason' => 'source_unverified']);
+            }
+        }
+        if ($diagnosticInstallation !== null && $active?->installation_id === $diagnosticInstallation) {
+            $record = $rows[$diagnosticInstallation] ?? [];
+            if (($record['installation_id'] ?? null) === $diagnosticInstallation) {
+                $at = max($record['at'] ?? 0, $record['sampling_reported_at'] ?? 0);
+                $trace = $record['sampling_trace'] ?? [];
+                $scope = MachineSamplingDiagnostics::scope($record, $record['entry_probe'] ?? []);
+                $result['diagnostic_trace'] = ['probe_interval' => $config['interval_seconds'],
+                    'reported_at' => is_int($at) && $at > 0 && $at <= $now ? $at : null,
+                    'times' => $scope !== null && $scope === ($trace['scope'] ?? null) ? MachineSamplingDiagnostics::recent($trace, $now) : []];
             }
         }
         $fresh = array_filter($rows, fn ($row) => is_int($row['at'] ?? null) && $row['at'] >= max((int) $policy->created_at, $now - $policy->stale_after_seconds) && $row['at'] <= $now);

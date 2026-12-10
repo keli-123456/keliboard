@@ -4,6 +4,7 @@ namespace App\Services\ServerMachine;
 
 use App\Models\ServerMachine;
 use App\Services\ServerMachine\Cloud\MachineCandidateProbe;
+use App\Services\ServerMachine\Cloud\MachineSamplingDiagnostics;
 use App\Services\Node\NodeReportSource;
 use Illuminate\Support\Facades\Cache;
 
@@ -39,11 +40,16 @@ class MachineAddressInventory
                     $next['fast_network'] = array_replace($this->network($net, $now, true) ?? $fast, $tick);
                 }
                 $oldProbe = $previous['entry_probe'] ?? null;
+                $next['sampling_reported_at'] = $now;
+                if (isset($next['sampling_trace']['times'])) {
+                    $next['sampling_trace']['times'] = MachineSamplingDiagnostics::recent($next['sampling_trace'], $now);
+                }
                 $next = MachineCandidateProbe::failureBoundary($previous, $probe) + $next;
                 if ($probe !== null && ($oldProbe === null || $probe['revision'] !== $oldProbe['revision']
                     || ($probe['state'] === 'ready' && $probe['checked_at'] > $oldProbe['checked_at']))) {
                     $next['entry_probe'] = $probe;
                     $next['entry_probe_updated_at'] = $now;
+                    $next['sampling_trace'] = MachineSamplingDiagnostics::append($next, $probe, $now);
                 }
                 $rows[$installation] = $next;
                 uasort($rows, fn ($a, $b) => $b['at'] <=> $a['at']);

@@ -2123,6 +2123,69 @@ trait TestsHandoverDispatch
         }
     }
 
+    public function test_123_and_1231_diagnostics_join_reports_to_only_their_own_observations(): void
+    {
+        [$source, , , $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        $peerTask = Task::findOrFail($peer->task_id);
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => $seed->evidence + ['initial_source_verified' => true]])->save();
+        (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
+        $base = time()+10;
+        $service = \App\Models\MachineFailoverService::findOrFail($run->service_id);
+        foreach ([$source['policy']->id => '123', $peer->policy_id => '1231'] as $policy => $name) {
+            \App\Models\MachineFailoverMember::where('policy_id', $policy)->update(['name' => $name]);
+        }
+        DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id' => $service->id, 'enabled' => true,
+            'generation' => 1, 'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id,
+            'changed_at' => $base-60, 'check_interval_seconds' => 5]);
+        $at = fn ($s) => Carbon::setTestNow(Carbon::createFromTimestampUTC($base+$s));
+        $view = fn () => collect(app(MachineFailoverServiceRegistry::class)->present($service, true)['members'])
+            ->pluck('check_evidence.diagnostic', 'name')->all();
+        $tick = fn () => self::assertSame([], app(MachineFailoverSourceCollector::class)->tick()['errors']);
+        try {
+            $at(0);
+            $this->report($source, $seed, $source['sourceIp'], true, $base, true);
+            $this->report($source, $peerTask, $peer->ip, true, $base, true);
+            $tick();
+            $at(5);
+            self::assertSame('waiting_sample', $view()['123']['state']);
+            $at(6);
+            $this->report($source, $seed, $source['sourceIp'], false, $base+6, true);
+            self::assertSame('pending', $view()['123']['state']);
+            $at(9);
+            $both = $view();
+            self::assertSame('delayed', $both['123']['state']);
+            self::assertSame([$base+6,$base+6,$base], array_values(array_intersect_key($both['123'],
+                array_flip(['reported_at','probe_at','stored_at']))));
+            self::assertSame('waiting_sample', $both['1231']['state']);
+            self::assertSame([$base], array_column($both['1231']['samples'], 'probe_at'));
+            self::assertNull(collect($both['123']['samples'])->firstWhere('probe_at', $base+6)['stored_at']);
+            self::assertSame($both, $view()); // Reading does not collect or advance either member.
+            $at(10);
+            $this->report($source, $peerTask, $peer->ip, true, $base+10, true);
+            $tick();
+            self::assertSame('unknown', $view()['123']['state']); // Only one confirmed failed probe.
+            self::assertSame('current', $view()['1231']['state']);
+            $at(16);
+            $this->report($source, $seed, $source['sourceIp'], false, $base+16, true);
+            $tick();
+            $both = $view();
+            self::assertSame('unreachable', $both['123']['state']);
+            self::assertSame([$base,$base+10,$base+16], collect($both['123']['samples'])
+                ->where('probe_at', '>=', $base)->pluck('stored_at')->values()->all());
+            self::assertSame([$base,$base+10], array_column($both['1231']['samples'], 'stored_at'));
+            $at(300);
+            $tick();
+            $both = $view();
+            self::assertSame('unknown', $both['123']['state']);
+            self::assertSame([], $both['123']['samples']);
+            self::assertSame($base+16, $both['123']['probe_at']);
+            self::assertSame($base+300, $both['123']['stored_at']);
+        } finally { Carbon::setTestNow(); }
+    }
+
     public function test_pinned_collector_keeps_both_members_sampling_across_worker_and_web_rollout(): void
     {
         $compose = \Symfony\Component\Yaml\Yaml::parseFile(base_path('docs/operations/compose.failover-collector.yaml'));

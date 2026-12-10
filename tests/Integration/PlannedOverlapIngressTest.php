@@ -121,6 +121,7 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
         self::assertSame(true, $res->getData(true)['identity_conflict'] ?? null);
         $rows = $workerRead();
         self::assertSame($now-2, $rows[$next]['entry_probe']['checked_at']);
+        self::assertSame([$now-2], array_keys($rows[$next]['sampling_trace']['times']));
         self::assertSame('reachable', app(MachineAddressInventory::class)->probes($rows, $now)[$next]['status']);
         $tick['entry_probe']['checked_at']--;
         $controller->telemetry($request($next, $tick));
@@ -129,6 +130,9 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
         unset($tick['entry_probe']['candidate_session'], $tick['entry_probe']['candidate_elapsed_seconds']);
         foreach ($tick['entry_probe']['targets'] as $i => $target) $tick['entry_probe']['targets'][$i]['source_ip'] = $source['sourceIp'];
         self::assertSame(200, $controller->telemetry($request($old, $tick))->getStatusCode());
+        $both = $workerRead();
+        self::assertArrayHasKey($now, $both[$old]['sampling_trace']['times']);
+        self::assertArrayNotHasKey($now, $both[$next]['sampling_trace']['times']);
         $advanced = $this->operatorTick(['id'=>$run->id])['members'][0];
         self::assertSame('awaiting_dns', $advanced['phase'], ($advanced['reason'] ?? '-') . ':' . $task->fresh()->status . ':' . $task->fresh()->reason);
         $key = 'state:machine:' . $machine->id . ':' . hash('sha256', $machine->token);

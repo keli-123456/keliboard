@@ -86,7 +86,22 @@ def patch_pair_publisher(source: str) -> str:
                   "use ($machine, $merge, $requiredReporter): array {\n                if ($requiredReporter === null && !self::conflicted((int) $machine->id))")
     source = once(source, "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge);",
                   "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge, $requiredReporter);")
-    return patch_candidate_window(source)
+    return patch_sampling_diagnostics(patch_candidate_window(source))
+
+
+def patch_sampling_diagnostics(source: str) -> str:
+    """Keep the bounded trace inside the existing, identity-checked Redis row."""
+    source = once(source, "'fast_session','candidate_failure_break_at']",
+                  "'fast_session','candidate_failure_break_at','sampling_reported_at','sampling_trace']")
+    anchor = "        $next['runtime']['observation_uptime'] ="
+    source = once(source, anchor, """        if (isset($next['sampling_trace']['times'])) {
+            $next['sampling_trace']['times'] = MachineSamplingDiagnostics::recent($next['sampling_trace'], $now);
+        }
+""" + anchor)
+    anchor = "            if (($prior['checked_at'] ?? 0) >= $checked) return $rows;"
+    source = once(source, anchor, anchor + "\n            $row['sampling_reported_at'] = $now;")
+    return once(source, "'fast_session' => $session]);",
+                "'fast_session' => $session, 'sampling_trace' => MachineSamplingDiagnostics::append($row, $probe, $now)]);")
 
 
 def patch_candidate_window(source: str) -> str:

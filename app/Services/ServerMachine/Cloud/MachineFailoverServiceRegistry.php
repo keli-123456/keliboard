@@ -110,7 +110,10 @@ class MachineFailoverServiceRegistry
         $lookup = $monitor ? $policies : $managed;
         $registered = $lookup->isNotEmpty() && Schema::hasTable('v2_machine_owned_instance')
             ? MachineOwnedInstance::query()->whereIn('active_policy_id', $lookup->keys())->where('status', 'active')
-                ->get(['active_policy_id', 'policy_revision', 'installation_id'])->groupBy('active_policy_id') : collect();
+                ->get(['active_policy_id', 'policy_revision', 'installation_id', 'created_at'])->groupBy('active_policy_id') : collect();
+        $interval = $monitor && app(MachineFailoverServiceAuto::class)->timingAvailable()
+            ? DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $service->id)->where('enabled', true)
+                ->value('check_interval_seconds') : null;
         $run = Run::query()->where('service_id', $service->id)->latest('created_at')->latest('id')->first();
         $view = $service->toArray();
         $firstIds = array_column($service->pending_members ?? [], 'first_task_id');
@@ -125,7 +128,7 @@ class MachineFailoverServiceRegistry
         }
         return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => Schema::hasTable('v2_machine_failover_dns_set') ? \App\Models\MachineFailoverDnsSet::query()->where('service_id', $service->id)->count() : 0,
-            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor) {
+            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval) {
                 $policy = $policies->get($member->policy_id);
                 $current = $policy?->revision === $member->policy_revision;
                 $sources = $registered->get($member->policy_id, collect());
@@ -134,18 +137,19 @@ class MachineFailoverServiceRegistry
                     && $sources->first()->policy_revision === $member->policy_revision ? 'registered' : 'unverified';
                 $info = null;
                 if ($monitor && $current && $member->enabled && $policy->machine_id === $member->machine_id) {
-                    $info = $this->monitorEvidence($policy, $sources->count() === 1 ? $sources->first() : null);
+                    $info = $this->monitorEvidence($policy, $sources->count() === 1 ? $sources->first() : null, $interval);
                 }
                 return $member->toArray() + ['policy_name' => $policy?->name, 'policy_current' => $current,
                     'source_monitoring' => $monitoring] + ($monitor ? ['check_evidence' => $info] : []);
             })->all(),
             'latest_run' => $run?->only(['id', 'status', 'reason', 'service_revision', 'created_at', 'finished_at'])];
     }
-    private function monitorEvidence(Policy $policy, ?MachineOwnedInstance $source): array
+    private function monitorEvidence(Policy $policy, ?MachineOwnedInstance $source, ?int $interval): array
     {
         $now = now()->timestamp;
+        $id = $source?->policy_revision === $policy->revision ? $source->installation_id : null;
         $summary = $this->withSourceEvidence(fn () => MachineFailoverAcceptedReports::forMonitoring($policy->id,
-            fn () => app(MachineFailoverObserver::class)->summary($policy, $now)));
+            fn () => app(MachineFailoverObserver::class)->summary($policy, $now, $id)));
         $probe = $summary['probe'] ?? [];
         $live = in_array($probe['state'] ?? null, ['healthy','failed'], true) && ($probe['valid_until'] ?? 0) >= $now;
         $targets = $live ? collect($probe['targets'])->groupBy('target_ip') : collect();
@@ -161,7 +165,13 @@ class MachineFailoverServiceRegistry
             && $last->checked_at < $probe['checked_at'] && $last->installation_id === $probe['installation_id']
             && hash_equals($last->context_key, $probe['context_key'])
             && !MachineFailoverObservation::query()->where('policy_id', $policy->id)->where('id', '>', $last->id)->exists();
+        $recent = $summary['available'] && $id ? MachineFailoverObservation::query()
+            ->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)
+            ->whereBetween('observed_at', [$source->created_at ?? 0, $now])
+            ->where(fn ($q) => $q->where('installation_id', $id)->orWhereNull('installation_id'))
+            ->latest('id')->limit(128)->get(['installation_id','context_key','state','checked_at','observed_at'])->all() : [];
         return [
+            'diagnostic' => MachineSamplingDiagnostics::present($summary, $id ?? '', $recent, $interval, $now),
             // Preserve the legacy last-seen timestamp, but never a validity window for historical evidence.
             'probe_at' => $live ? $probe['checked_at'] : $last?->checked_at, 'valid_until' => $live ? $probe['valid_until'] : null,
             'reachable' => $targets->filter(fn ($group) => $group->contains('status', 'reachable'))->count(),
