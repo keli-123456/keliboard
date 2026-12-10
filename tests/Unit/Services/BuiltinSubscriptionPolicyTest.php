@@ -143,6 +143,48 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         self::assertSame('synthetic', $user->token);
     }
 
+    public function test_account_limit_still_returns_429_when_block_audit_writes_fail(): void
+    {
+        $this->runImport($this->stage(['enable_rate_limit' => true, 'rate_limit_requests' => 30, 'rate_limit_window' => 300,
+            'enable_ip_intelligence' => false, 'enable_auto_trusted_node_ips' => false, 'enable_auto_trusted_machine_ips' => false,
+            'enable_auto_trusted_node_dns' => false, 'enable_email_notice' => false, 'enable_telegram_notice' => false]));
+        config(['risk_center.builtin_subscription' => true]);
+        $this->createUserTable();
+        $user = User::create(['uuid' => 'unchanged', 'token' => 'synthetic', 'transfer_enable' => 100]);
+        $request = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => '127.0.0.1', 'HTTP_USER_AGENT' => 'Unit']);
+        $request->setUserResolver(fn () => $user);
+        $client = new class extends ClientController {
+            public function doSubscribe(Request $request, $user, $servers = null) { return response('ok'); }
+        };
+        $cache = new class(Cache::getFacadeRoot()) {
+            public string $fault = '';
+            public int $failures = 0;
+            public function __construct(private object $inner) {}
+            public function __call(string $method, array $args) {
+                if ($this->fault !== '' && is_string($args[0] ?? null) && str_starts_with($args[0], $this->fault)) {
+                    $this->failures++;
+                    throw new \RuntimeException('synthetic audit write failure');
+                }
+                return $this->inner->{$method}(...$args);
+            }
+        };
+        Cache::swap($cache);
+        for ($i = 1; $i <= 30; $i++) self::assertSame(200, $client->subscribe($request)->getStatusCode());
+        foreach (['subscription_control:blocked_count:', 'subscription_control:last_event:'] as $fault) {
+            $cache->fault = $fault;
+            try {
+                $client->subscribe($request);
+                self::fail('An audit failure must not admit an over-quota subscription');
+            } catch (InterceptResponseException $e) {
+                self::assertSame(429, $e->getResponse()->getStatusCode());
+                self::assertTrue($e->getResponse()->headers->hasCacheControlDirective('no-store'));
+            }
+        }
+        self::assertSame(2, $cache->failures);
+        self::assertCount(30, Cache::get('subscription_control:rate_limit:' . $user->id));
+        self::assertSame(['unchanged', 'synthetic', false], [$user->refresh()->uuid, $user->token, (bool) $user->banned]);
+    }
+
     public function test_native_admin_write_requires_current_revision_and_retains_unedited_rules(): void
     {
         $this->runImport($this->stage(['enable_rate_limit' => false, 'rate_limit_requests' => 10]));

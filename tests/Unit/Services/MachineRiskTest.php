@@ -483,6 +483,18 @@ final class MachineRiskTest extends TestCase
         SubscriptionControlCaseReview::query()->create(['user_id' => $user->id, 'status' => 'confirmed_leak', 'admin_id' => 1,
             'reviewed_at' => $event->detected_at, 'note' => 'Synthetic independent evidence', 'evidence_snapshot' => ['confirmed_credential_epoch' => $epoch,
                 'confirmed_credential_event' => ['id' => 101, 'created_at' => $event->detected_at - 30]]]);
+        $activity = app(MachineRiskActivity::class);
+        $at = (int) $event->detected_at;
+        $rows = array_map(fn ($offset) => ['at' => $at + $offset, 'received_at' => $at + $offset,
+            'verified_source' => true, 'capped' => false, 'users' => [$user->id => 1]], [-295, -225, -10]);
+        Cache::put($activity->key($this->machine->id, $this->node->id), json_encode(['samples' => $rows]), 300);
+        $gap = $activity->forMachine($this->machine->id, $at, failureAt: $at);
+        $missing = $this->copyEvent($event);
+        $missing->forceFill(['evidence' => array_replace($evidence, ['activity' => $gap + ['users_capped' => false]])])->save();
+        $service->reconcilePending();
+        $this->assertSame('incomplete_coverage', $missing->fresh()->evidence['credential_action']['state']);
+        $this->assertFalse(DB::table('v2_machine_risk_credential_action')->where('event_id', $missing->id)->exists());
+        $this->assertSame([$user->uuid, $user->token], [$user->fresh()->uuid, $user->fresh()->token]);
         $event->forceFill(['evidence' => $evidence])->save();
         $service->reconcilePending();
         $this->assertSame('applied', $event->fresh()->evidence['credential_action']['state']);
@@ -564,6 +576,78 @@ final class MachineRiskTest extends TestCase
         $this->assertLessThanOrEqual(131072, strlen(Cache::get($key)));
         $this->node->forceFill(['machine_id' => 99])->save();
         $this->assertSame(0, $activity->forMachine($this->machine->id, $at)['sample_count']);
+    }
+
+    public function test_only_loss_in_the_incident_window_blocks_activity_coverage(): void
+    {
+        $this->enable();
+        $activity = app(MachineRiskActivity::class);
+        $key = $activity->key($this->machine->id, $this->node->id);
+        $at = time();
+        $source = 'machine:' . $this->machine->id . ':' . str_repeat('a', 32);
+        $record = fn ($offset, $user, $capped = false) => $activity->record('hysteria', $this->node->id,
+            ['users' => [$user => 1], 'capped' => $capped], $at + $offset, $this->machine->id, true, $source);
+        $read = fn ($seconds) => $activity->forMachine($this->machine->id, $at, failureAt: $at, failureWindow: $seconds);
+        for ($i = -90; $i <= -31; $i++) $record($i, 1, true);
+        $record(-30, 2);
+        $record(-1, 2);
+        $record(0, 3, true); // The onset itself is outside the pre-failure interval.
+        // Replay the stored samples as received on time, independent of the test runner's speed.
+        $state = json_decode(Cache::get($key), true);
+        foreach (array_keys($state['samples']) as $i) $state['samples'][$i]['received_at'] = $state['samples'][$i]['at'];
+        Cache::put($key, json_encode($state), 300);
+        $recent = $read(30);
+        $this->assertSame([2], array_keys($recent['users']));
+        $this->assertFalse($recent['capped']);
+        $this->assertTrue($recent['action_coverage']);
+        $this->assertFalse($read(31)['action_coverage']); // Includes a capped row, but no lost row.
+        $state = json_decode(Cache::get($key), true);
+        $this->assertSame($at - 88, $state['truncated_through']);
+        $this->assertTrue($read(88)['capped']); // Loss at the inclusive start.
+        // Old writers dropped only a prefix, but recorded no exact loss timestamp.
+        unset($state['truncated_through']);
+        Cache::put($key, json_encode($state), 300);
+        $this->assertTrue($read(30)['action_coverage']);
+        $this->assertFalse($read(88)['action_coverage']);
+        $record(1, 3);
+        $this->assertSame($at - 87, json_decode(Cache::get($key), true)['truncated_through']);
+    }
+
+    public function test_a_fresh_last_sample_does_not_cover_missing_start_middle_or_tail_of_window(): void
+    {
+        $activity = app(MachineRiskActivity::class);
+        $key = $activity->key($this->machine->id, $this->node->id);
+        $at = time();
+        foreach ([
+            [[-300, -200, -100, -1], true],
+            [[-119, -1], false],
+            [[-300, -250, -20], false],
+            [[-300, -220, -121], false],
+            [[], false],
+        ] as [$offsets, $covered]) {
+            $rows = array_map(fn ($offset) => ['at' => $at + $offset, 'received_at' => $at + $offset,
+                'verified_source' => true, 'capped' => false, 'users' => [1 => 1]], $offsets);
+            Cache::put($key, json_encode(['samples' => $rows]), 300);
+            $activityEvidence = $activity->forMachine($this->machine->id, $at, failureAt: $at);
+            $this->assertSame($covered, $activityEvidence['action_coverage'], json_encode($offsets));
+        }
+    }
+
+    public function test_size_eviction_marks_loss_even_without_hitting_the_sample_count_limit(): void
+    {
+        $this->enable();
+        $at = time();
+        $activity = app(MachineRiskActivity::class);
+        $key = $activity->key($this->machine->id, $this->node->id);
+        // A wide retained sample forces eviction by byte budget, not by row count.
+        $wide = ['at' => $at - 15, 'users' => [], 'padding' => str_repeat('x', 131072)];
+        Cache::put($key, json_encode(['samples' => [$wide], 'latest_at' => $wide['at']]), 300);
+        $this->sample([], $at);
+        $state = json_decode(Cache::get($key), true);
+        $this->assertCount(1, $state['samples']);
+        $this->assertSame($wide['at'], $state['truncated_through']);
+        $this->assertTrue($activity->forMachine($this->machine->id, $at, failureAt: $at, failureWindow: 15)['capped']);
+        $this->assertFalse($activity->forMachine($this->machine->id, $at, failureAt: $at, failureWindow: 14)['capped']);
     }
 
     public function test_confirmed_failure_is_deduplicated_and_recovery_cannot_be_reopened_by_late_jobs(): void

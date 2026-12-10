@@ -846,7 +846,13 @@ trait SubscriptionChecks
     private function interceptRiskDecision(string $code, string $reason, int $status, User $user, array $meta = [], ?string $epoch = null): never
     {
         $meta['http_status'] = $status;
-        $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch);
+        try {
+            $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch);
+        } catch (\Throwable $e) {
+            if ($code !== 'rate_limit' || $status !== 429) throw $e;
+            // Neither accounting nor its diagnostic sink can reverse a quota decision.
+            rescue(static fn () => Log::warning('[SubscriptionControl] Rate-limit audit failed; HTTP 429 retained'), null, false);
+        }
         $headers = ['Content-Type' => 'text/plain; charset=UTF-8', 'Cache-Control' => 'no-store'];
         if ($status === 429) $headers['Retry-After'] = '60';
         $this->intercept(response($this->buildBlockMessage($code, $reason, $meta), $status, $headers));
