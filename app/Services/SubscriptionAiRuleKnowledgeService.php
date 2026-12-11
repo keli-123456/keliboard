@@ -25,8 +25,8 @@ final class SubscriptionAiRuleKnowledgeService
         'ip_limit' => ['enable_ip_limit', 'Distinct subscription source addresses exceed the count in the window.', 'Bound subscription distribution per request.', 'Address changes and shared exits can be legitimate. Partial samples cannot reproduce exact cache counts.'],
         'rate_limit' => ['enable_rate_limit', 'Subscription requests exceed the configured count within the window.', 'Bound repeated fetching.', 'Client retries, migrations and import attempts can cause bursts. Rule rate and snapshot count are different measurements.'],
         'one_time' => ['enable_one_time', 'A token reaches the use cap within its configured lifetime; duration expiry resets the counter.', 'Enforce an explicitly enabled limited-use link.', 'A use cap is an access policy, not proof of abuse. Never infer permission to rotate credentials from this reference.'],
-        'ua_reset' => ['enable_ua_reset_token', 'An old-client keyword matches without an exclusion.', 'Record client compatibility leads.', 'The legacy name does not authorize credential resets. This signal is observation-only.'],
-        'behavior_baseline_observation' => ['enable_behavior_baseline_observation', 'Enough historical observations exist and the deviation score reaches the threshold.', 'Observe deviations from a personal baseline.', 'Allowed historical requests are not independently verified benign. This rule never authorizes enforcement.'],
+        'ua_reset' => ['enable_ua_reset_token', 'An old-client keyword matches without an exclusion.', 'Record client compatibility leads.', 'The legacy name does not authorize credential resets. The default is observation.'],
+        'behavior_baseline_observation' => ['enable_behavior_baseline_observation', 'Enough historical observations exist and the deviation score reaches the threshold.', 'Observe deviations from a personal baseline.', 'Allowed historical requests are not independently verified benign. The default is observation; an explicit per-rule action is separate from AI permissions.'],
     ];
     private const PARAMETERS = [
         'source_batch_pull' => ['source_batch_user_threshold', 'source_batch_window_seconds'],
@@ -60,8 +60,10 @@ final class SubscriptionAiRuleKnowledgeService
                     $rule[$name] = filter_var($fields[$key]['value'] ?? false, FILTER_VALIDATE_BOOL);
                 }
             }
-            if ($id === 'client_ua_not_allowed') $rule['effective_response'] = 'observe_or_request_block_by_category';
-            if ($id === 'ua_blacklist') $rule['source_denylist_may_be_extended'] = ($config['response_malicious_ua'] ?? null) !== 'block';
+            if ($id === 'client_ua_not_allowed' && SubscriptionRiskResponsePolicy::rotation($id, $config) === null) {
+                $rule['effective_response'] = 'observe_or_request_block_by_category';
+            }
+            if ($id === 'ua_blacklist') $rule['source_denylist_may_be_extended'] = ($config['response_malicious_ua'] ?? 'block_and_ban_ip') === 'block_and_ban_ip';
             $rules[] = $rule;
         }
         $sources = [];

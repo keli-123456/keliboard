@@ -76,13 +76,18 @@ final class SubscriptionPolicy
         if (!self::builtin()) return null;
         $row = self::row();
         if (!$row->is_enabled) return null;
-        $values = self::decode($row->config);
+        return new SubscriptionProtection(self::engineValues($row->config));
+    }
+
+    public static function engineValues(string $config): array
+    {
+        $values = self::decode($config);
         foreach (self::fields() as $key => $field) {
             if ($field['type'] === 'json' && is_string($values[$key] ?? null) && $values[$key] !== '') {
                 $parsed = json_decode($values[$key], true);
                 if (json_last_error() === JSON_ERROR_NONE) $values[$key] = $parsed;
             }
         }
-        return new SubscriptionProtection($values);
+        return $values;
     }
 }

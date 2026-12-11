@@ -155,7 +155,7 @@ class SubscriptionControlController extends Controller
         }
 
         $blockedToday = (int) Cache::get('subscription_control:blocked_count:' . date('Y-m-d'), 0);
-        $resetCount = count(array_filter($events, fn(array $event) => in_array((string) ($event['action'] ?? ''), ['reset_token', 'reset_token_uuid'], true)));
+        $resetCount = count(array_filter($events, fn(array $event) => in_array((string) ($event['action'] ?? ''), ['reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid'], true)));
         $ipIntelligenceStats = $this->ipIntelligenceStats($events);
 
         return $this->success([

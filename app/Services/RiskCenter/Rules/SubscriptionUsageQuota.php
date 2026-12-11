@@ -30,10 +30,10 @@ final class SubscriptionUsageQuota
         });
     }
 
-    public function consumeLink(int $id, string $token, int $limit, int $window): string
+    public function consumeLink(int $id, string $token, int $limit, int $window, bool $explicitAction = false): string|int
     {
         $key = "subscription_control:usage:{$id}:{$token}";
-        $result = $this->underAccountLock($id, ['*'], function (?User $user) use ($key, $token, $limit, $window) {
+        $result = $this->underAccountLock($id, ['*'], function (?User $user) use ($key, $token, $limit, $window, $explicitAction) {
             if (!$user || $token === '' || !hash_equals((string) $user->token, $token)) return self::STALE;
             $now = time();
             $state = Cache::get($key);
@@ -41,6 +41,7 @@ final class SubscriptionUsageQuota
                 $state = ['created_at' => $now, 'uses' => 0];
             }
             if ($state['uses'] >= $limit) {
+                if ($explicitAction) return (int) $state['created_at'];
                 $user->uuid = Helper::guid(true);
                 $user->token = Helper::guid();
                 try {

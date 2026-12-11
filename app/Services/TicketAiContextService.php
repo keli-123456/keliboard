@@ -373,7 +373,7 @@ class TicketAiContextService
         $maxScore = max(array_map(fn (array $event): int => (int) ($event['risk_score'] ?? 0), $events));
         $resets = count(array_filter(
             $events,
-            fn (array $event): bool => in_array((string) ($event['action'] ?? ''), ['reset_token', 'reset_token_uuid'], true)
+            fn (array $event): bool => in_array((string) ($event['action'] ?? ''), ['reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid'], true)
         ));
 
         return [
@@ -526,6 +526,8 @@ class TicketAiContextService
     {
         return match ($action) {
             'block' => '已拦截本次请求',
+            'reset_subscription' => '已重置订阅链接',
+            'reset_uuid' => '已重置节点 UUID',
             'reset_token', 'reset_token_uuid' => '已重置订阅凭证',
             'notify' => '已发送风险通知',
             'observe', 'empty', 'none', '' => '仅记录观察',

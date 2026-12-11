@@ -52,13 +52,16 @@ final class SubscriptionUsageQuotaConcurrencyTest extends TestCase
             $pdo->exec('CREATE TABLE v2_user (id INTEGER PRIMARY KEY, token VARCHAR(100), uuid VARCHAR(100), updated_at VARCHAR(30))'
                 . ($driver === 'mysql' ? ' ENGINE=InnoDB' : ''));
             $pdo->exec("INSERT INTO v2_user VALUES (1,'synthetic-old','synthetic-uuid',NULL)");
+            $pdo->exec("INSERT INTO v2_user VALUES (2,'rule-link','rule-uuid',NULL)");
             $pdo->exec('CREATE TABLE rotations (user_id INTEGER)');
-            if ($driver === 'mysql') {
-                $pdo->exec('CREATE TABLE v2_subscription_risk_policy (id INTEGER PRIMARY KEY, config TEXT, updated_at TIMESTAMP NULL) ENGINE=InnoDB');
-                $pdo->prepare('INSERT INTO v2_subscription_risk_policy (id,config) VALUES (1,?)')->execute([
-                    json_encode(['enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '9.9.9.9/32']),
-                ]);
-            }
+            $pdo->exec('CREATE TABLE v2_subscription_risk_policy (id INTEGER PRIMARY KEY, is_enabled INTEGER, config TEXT, updated_at TIMESTAMP NULL)');
+            $pdo->prepare('INSERT INTO v2_subscription_risk_policy (id,is_enabled,config) VALUES (1,1,?)')->execute([
+                json_encode(['enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '9.9.9.9/32',
+                    'enable_ua_reset_token' => true, 'response_legacy_ua' => 'reset_subscription']),
+            ]);
+            $idType = $driver === 'mysql' ? 'INTEGER PRIMARY KEY AUTO_INCREMENT' : 'INTEGER PRIMARY KEY';
+            $pdo->exec("CREATE TABLE v2_subscription_rule_rotation (id $idType, user_id INTEGER, rule_code VARCHAR(48),
+                action VARCHAR(24), hit_scope CHAR(64), applied_at INTEGER, expires_at INTEGER)");
             $pdo->exec($driver === 'mysql'
                 ? 'CREATE TRIGGER quota_rotation AFTER UPDATE ON v2_user FOR EACH ROW INSERT INTO rotations VALUES (NEW.id)'
                 : 'CREATE TRIGGER quota_rotation AFTER UPDATE ON v2_user BEGIN INSERT INTO rotations VALUES (NEW.id); END');
@@ -89,7 +92,10 @@ final class SubscriptionUsageQuotaConcurrencyTest extends TestCase
             self::assertSame(3, $ips, 'Four distinct IPs including the common IP');
             $counts = array_count_values($uses); ksort($counts);
             self::assertSame(['admitted' => 7, 'rotated' => 1, 'stale' => 24], $counts);
-            self::assertSame(1, (int) $pdo->query('SELECT COUNT(*) FROM rotations')->fetchColumn());
+            foreach ([1, 2] as $user) self::assertSame(1, (int) $pdo->query("SELECT COUNT(*) FROM rotations WHERE user_id=$user")->fetchColumn());
+            self::assertSame(['reset_subscription'], $pdo->query('SELECT action FROM v2_subscription_rule_rotation WHERE user_id=2')->fetchAll(PDO::FETCH_COLUMN));
+            self::assertSame('rule-uuid', $pdo->query('SELECT uuid FROM v2_user WHERE id=2')->fetchColumn());
+            self::assertNotSame('rule-link', $pdo->query('SELECT token FROM v2_user WHERE id=2')->fetchColumn());
             if ($driver === 'mysql') {
                 $rules = json_decode($pdo->query('SELECT config FROM v2_subscription_risk_policy WHERE id=1')->fetchColumn(), true);
                 $entries = explode("\n", $rules['source_ip_deny_cidrs']);

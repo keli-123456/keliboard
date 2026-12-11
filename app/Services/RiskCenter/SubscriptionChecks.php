@@ -6,6 +6,7 @@ use App\Jobs\SendEmailJob;
 use App\Jobs\SendTelegramJob;
 use App\Services\Plugin\InterceptResponseException;
 use App\Services\RiskCenter\Rules\SubscriptionUsageQuota;
+use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
 use App\Services\RiskCenter\Rules\SubscriptionRotationFailed;
 use App\Services\NotificationSiteContextService;
 use App\Services\UserOnlineService;
@@ -32,6 +33,10 @@ trait SubscriptionChecks
         $schedule
             ->call(function (): void {
                 (new SubscriptionControlEventStore())->prune($this->eventRetentionDays());
+                if (SubscriptionPolicy::builtin() && \Illuminate\Support\Facades\Schema::hasTable(SubscriptionRuleRotation::TABLE)) {
+                    \Illuminate\Support\Facades\DB::table(SubscriptionRuleRotation::TABLE)
+                        ->where('expires_at', '<', time() - 86400 * $this->eventRetentionDays())->delete();
+                }
             })
             ->name('plugin:subscription_control:prune_events')
             ->daily()
@@ -109,10 +114,19 @@ trait SubscriptionChecks
             );
             $trustedEgress = $riskAnalyzer->isTrustedEgressIp($ip);
 
+            // These UA rules run before the analyzer. A denied source must not rotate an account.
+            if ($this->getConfig('enable_source_ip_denylist') && !$trustedEgress &&
+                (SubscriptionRiskResponsePolicy::rotation('ua_blacklist', $riskConfig) || SubscriptionRiskResponsePolicy::rotation('ua_block_only', $riskConfig))) {
+                $intel = null;
+                $deny = $riskAnalyzer->inspectSourceIpDenylist($ip, false, $intel);
+                if ($deny) $this->interceptRiskDecision('source_ip_denylist', $deny['reason'], 403, $user,
+                    $deny['meta'] + ['action' => 'block', 'client_ip' => $ip, 'user_agent' => $userAgent] + $ipMeta);
+            }
+
             if ($this->getConfig('enable_ua_blacklist', false) && $this->isBlacklistedUA($userAgentLower)) {
                 $meta = ['client_ip' => $ip, 'user_agent' => $userAgent, 'action' => 'block'] + $ipMeta;
                 $verifiedPeer = filter_var($request->server('REMOTE_ADDR'), FILTER_VALIDATE_IP) !== false;
-                $status = $this->getConfig('response_malicious_ua') === 'block' ? 'not_requested'
+                $status = $this->getConfig('response_malicious_ua') === 'block' || SubscriptionRiskResponsePolicy::rotation('ua_blacklist', $riskConfig) ? 'not_requested'
                     : (!$verifiedPeer || $trustedEgress || $resolver->isTrustedProxy($ip)
                         ? 'unverified_or_trusted' : $this->denyMaliciousSource($ip));
                 $meta['permanent_source_ip_block_status'] = $status;
@@ -122,7 +136,7 @@ trait SubscriptionChecks
                     ? '恶意 UA 命中，订阅来源 IP 已永久封禁' : '恶意 UA 命中，本次订阅请求已拒绝';
                 $this->interceptRiskDecision('ua_blacklist', $reason, 403, $user, $meta);
             }
-            // 浏览器等非客户端 UA 只拒绝订阅访问，不封禁来源 IP，也不重置用户凭证。
+            // Browser UA rules never add the source to the IP denylist.
             if ($this->getConfig('enable_ua_block_only', false) && $this->isBlockOnlyUA($userAgentLower)) {
                 $this->interceptRiskDecision('ua_block_only', '当前客户端不允许直接访问订阅', 403, $user, [
                     'client_ip' => $ip,
@@ -158,7 +172,7 @@ trait SubscriptionChecks
                 return $servers;
             }
 
-            // A UA mismatch alone is an observation, never evidence of credential leakage.
+            // A UA match alone is not proof of leakage; only the configured rule action applies.
             if ($this->getConfig('enable_ua_reset_token', false) && $this->isResetUA($userAgentLower)) {
                 $this->respondToBehaviorRisk('ua_reset', '客户端标识异常', $user, [
                     'client_ip' => $ip,
@@ -166,7 +180,7 @@ trait SubscriptionChecks
                 ] + $ipMeta);
             }
 
-            // Online address counts alone are observation-only.
+            // The request and scheduled scan share one account/rule receipt.
             if ($this->getConfig('enable_online_ip_threshold', false)) {
                 $onlineIpThreshold = max(1, (int) $this->getConfig('online_ip_threshold', 10));
                 $onlineIpCount = app(UserOnlineService::class)->getOnlineCount((int) $user->id);
@@ -210,15 +224,16 @@ trait SubscriptionChecks
 
             // 4. 检查阅后即焚（直接限制订阅链接的使用次数）
             if ($this->getConfig('enable_one_time', false)) {
+                $explicitAction = SubscriptionRiskResponsePolicy::rotation('one_time', $riskConfig);
                 $use = $this->quotaDecision($user, fn () => app(SubscriptionUsageQuota::class)->consumeLink(
-                    (int) $user->id, (string) $user->token, (int) $this->getConfig('one_time_max_uses', 10), (int) $this->getConfig('one_time_duration', 3600)
+                    (int) $user->id, (string) $user->token, (int) $this->getConfig('one_time_max_uses', 10), (int) $this->getConfig('one_time_duration', 3600), $explicitAction !== null
                 ));
                 if ($use === SubscriptionUsageQuota::STALE) {
                     $this->intercept(response('订阅链接已失效。', 403, ['Cache-Control' => 'no-store']));
                 }
-                if ($use === SubscriptionUsageQuota::ROTATED) {
+                if ($use === SubscriptionUsageQuota::ROTATED || is_int($use)) {
                     $this->interceptRiskDecision('one_time', '订阅链接使用次数已达上限', 403, $user, [
-                        'action' => 'reset_token_uuid', 'client_ip' => $ip, 'user_agent' => $userAgent,
+                        'action' => $explicitAction ?? 'reset_token_uuid', 'quota_start' => is_int($use) ? $use : null, 'client_ip' => $ip, 'user_agent' => $userAgent,
                     ] + $ipMeta);
                 }
             }
@@ -548,8 +563,12 @@ trait SubscriptionChecks
             return;
         }
 
+        $columns = ['id', 'email', 'telegram_id'];
+        if (SubscriptionRiskResponsePolicy::rotation('online_ip_threshold', $this->getConfig())) {
+            array_push($columns, 'uuid', 'token');
+        }
         $users = User::query()
-            ->select(['id', 'email', 'telegram_id'])
+            ->select($columns)
             ->whereIn('id', array_keys($exceededUsers))
             ->get()
             ->keyBy('id');
@@ -573,6 +592,21 @@ trait SubscriptionChecks
     private function handleOnlineIpThreshold(User $user, int $onlineIpCount, int $threshold, array $meta = [], bool $intercept = true): void
     {
         $reason = '在线地址数超阈值';
+        $action = $this->normalizeRiskAction('', 'online_ip_threshold');
+        if (!$intercept && in_array($action, SubscriptionRiskResponsePolicy::ROTATIONS, true)) {
+            try {
+                $applied = app(SubscriptionRuleRotation::class)->apply($user, 'online_ip_threshold', $action, $this->getConfig());
+            } catch (\Throwable) {
+                Log::warning('[SubscriptionControl] Scheduled rotation not confirmed', ['user_id' => $user->id]);
+                return;
+            }
+            if ($applied) {
+                $this->recordRiskEvent('online_ip_threshold', $reason, (int) $user->id, $user, $meta + [
+                    'action' => $action, 'online_ip_count' => $onlineIpCount, 'threshold' => $threshold,
+                ]);
+            }
+            return;
+        }
         if ($intercept && $this->normalizeRiskAction('', 'online_ip_threshold') !== 'observe') {
             $this->respondToBehaviorRisk('online_ip_threshold', $reason, $user, $meta + [
                 'online_ip_count' => $onlineIpCount, 'threshold' => $threshold,
@@ -635,18 +669,28 @@ trait SubscriptionChecks
     private function recordedAction(string $code, array $meta): string
     {
         // Background scans have no subscription request to deny.
-        return ($meta['source'] ?? null) === 'scheduled_scan' && $code === 'online_ip_threshold'
+        return ($meta['source'] ?? null) === 'scheduled_scan' && $code === 'online_ip_threshold' && !in_array($meta['action'] ?? '', SubscriptionRiskResponsePolicy::ROTATIONS, true)
             ? 'observe' : $this->normalizeRiskAction((string) ($meta['action'] ?? ''), $code);
     }
 
     private function interceptRiskDecision(string $code, string $reason, int $status, User $user, array $meta = [], ?string $epoch = null): never
     {
+        $desired = SubscriptionRiskResponsePolicy::rotation($code, $this->getConfig());
+        $meta['action'] = $this->normalizeRiskAction((string) ($meta['action'] ?? ''), $code);
+        if ($desired !== null && $meta['action'] === $desired) {
+            try {
+                $applied = app(SubscriptionRuleRotation::class)->apply($user, $code, $desired, $this->getConfig(), $meta['quota_start'] ?? null);
+            } catch (\Throwable) {
+                $this->intercept(response('未确认凭据更新，请稍后重试。', 503, ['Cache-Control' => 'no-store']));
+            }
+            if (!$applied) $this->intercept(response('订阅请求已拒绝；未再次更新凭据。', 403, ['Cache-Control' => 'no-store']));
+        }
         $meta['http_status'] = $status;
         try {
             $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch);
         } catch (\Throwable $e) {
             if (!in_array($code, ['rate_limit', 'ip_limit', 'ua_blacklist', 'source_ip_denylist', 'one_time', 'credential_rotation_failed'], true)
-                && !SubscriptionRiskResponsePolicy::hasRequestOverride($code, (array) $this->getConfig())) throw $e;
+                && $desired === null && !SubscriptionRiskResponsePolicy::hasRequestOverride($code, (array) $this->getConfig())) throw $e;
             rescue(static fn () => Log::warning('[SubscriptionControl] Audit failed; denial retained', ['code' => $code]), null, false);
         }
         $headers = ['Content-Type' => 'text/plain; charset=UTF-8', 'Cache-Control' => 'no-store'];
@@ -736,6 +780,8 @@ trait SubscriptionChecks
             $lines[] = '本次订阅请求已限流，请至少等待 60 秒后重试；若仍超出所设时间窗口的额度，请等待窗口恢复。现有节点凭据未被重置。';
         } elseif ($code === 'credential_rotation_failed') {
             $lines[] = '系统未确认凭据更新成功，请稍后重试；不要按已重置处理。';
+        } elseif (in_array($action, ['reset_subscription','reset_uuid'], true)) {
+            $lines[] = $this->buildActionText($code, $meta);
         } elseif ($action === 'reset_token_uuid') {
             $lines[] = '订阅凭据已更新，请登录面板重新导入。旧节点凭据需等待节点应用更新后失效；已有连接是否断开取决于节点和协议。';
         } elseif ($code === 'source_ip_denylist' || ($code === 'ua_blacklist' && ($meta['permanent_source_ip_blocked'] ?? false))) {
@@ -931,6 +977,8 @@ trait SubscriptionChecks
         $action = $this->recordedAction($code, $meta);
 
         return match ($action) {
+            'reset_subscription' => '仅订阅链接已重置，请重新获取链接；节点 UUID 未改变。',
+            'reset_uuid' => '仅节点 UUID 已重置，节点同步后旧 UUID 失效；请用原订阅链接更新客户端。',
             'reset_token_uuid' => '订阅凭据已更新，请重新获取并导入。节点凭据需等待节点应用更新后失效，不能据此确认已有连接已断开。',
             'throttle' => '本次订阅请求已限流；请等待检测窗口额度恢复后重试，订阅链接和节点凭据未重置。',
             'observe' => '已记录观察，未拦截订阅、未重置凭据。',

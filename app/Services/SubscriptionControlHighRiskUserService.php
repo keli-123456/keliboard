@@ -14,8 +14,8 @@ final class SubscriptionControlHighRiskUserService
     private const USER_TABLE = 'v2_user';
     private const SITE_TABLE = 'v2_site';
     private const CASE_MODEL_VERSION = '1.2.0';
-    private const BLOCKING_ACTIONS = ['block', 'empty', 'throttle', 'reset_token', 'reset_token_uuid'];
-    private const RESET_ACTIONS = ['reset_token', 'reset_token_uuid'];
+    private const BLOCKING_ACTIONS = ['block', 'empty', 'throttle', 'reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid'];
+    private const RESET_ACTIONS = ['reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid'];
     private const STRONG_EVENT_CODES = [
         'subscription_leak_guard',
         'source_batch_pull',

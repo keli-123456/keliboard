@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Services\RiskCenter\Rules;
 
-/** Behavioral suspicion cannot authorize account-wide credential rotation. */
 final class SubscriptionRiskResponsePolicy
 {
     // Separate from the legacy *_action fields: importing an old value must not activate it.
@@ -15,6 +14,19 @@ final class SubscriptionRiskResponsePolicy
         'online_ip_threshold' => 'online_ip', 'subscription_leak_guard' => 'leak_guard',
     ];
     private const REQUEST_ACTIONS = ['observe', 'throttle', 'block'];
+    public const ROTATIONS = ['reset_subscription', 'reset_uuid', 'reset_token_uuid'];
+    private const EXTRA_RULES = [
+        'ua_blacklist' => 'malicious_ua', 'ua_block_only' => 'browser_ua',
+        'client_ua_not_allowed' => 'client_ua_whitelist', 'behavior_baseline_observation' => 'behavior_baseline',
+        'one_time' => 'one_time',
+    ];
+
+    public static function rotation(string $code, array $config): ?string
+    {
+        $rule = (self::REQUEST_RULES + self::EXTRA_RULES)[$code] ?? null;
+        $value = $rule === null ? null : ($config['response_'.$rule] ?? null);
+        return in_array($value, self::ROTATIONS, true) ? $value : null;
+    }
 
     public static function fields(): array
     {
@@ -22,12 +34,20 @@ final class SubscriptionRiskResponsePolicy
         foreach (self::REQUEST_RULES as $code => $rule) {
             $fields['response_'.$rule] = ['type' => 'action', 'options' => self::REQUEST_ACTIONS, 'default' => self::forEvent($code)];
         }
-        $fields['response_malicious_ua'] = ['type' => 'action', 'options' => ['block', 'block_and_ban_ip'], 'default' => 'block_and_ban_ip'];
+        foreach (['malicious_ua' => ['block_and_ban_ip','block'], 'browser_ua' => ['block'],
+            'client_ua_whitelist' => ['by_client'], 'behavior_baseline' => ['observe'], 'one_time' => ['reset_token_uuid']] as $rule => $options) {
+            $fields['response_'.$rule] = ['type' => 'action', 'options' => $options, 'default' => $options[0]];
+        }
+        foreach ($fields as &$field) $field['options'] = array_values(array_unique(array_merge($field['options'], self::ROTATIONS)));
         return $fields;
     }
 
     public static function configured(string $code, string $requested, array $config): string
     {
+        if ($code !== 'subscription_leak_guard' || $requested !== 'observe') {
+            $rotation = self::rotation($code, $config);
+            if ($rotation !== null) return $rotation;
+        }
         $key = self::REQUEST_RULES[$code] ?? null;
         $override = $key === null ? null : ($config['response_'.$key] ?? null);
         if (!in_array($override, self::REQUEST_ACTIONS, true) || ($code === 'subscription_leak_guard' && $requested === 'observe')) {

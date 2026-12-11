@@ -43,7 +43,7 @@ final class SubscriptionRiskContextService
         $riskLevel = $maxScore >= 60 ? 'high' : ($maxScore >= 20 ? 'medium' : 'low');
         $resetCount = count(array_filter($events, static fn (array $event): bool => in_array(
             (string) ($event['action'] ?? ''),
-            ['reset_token', 'reset_token_uuid'],
+            ['reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid'],
             true
         )));
 

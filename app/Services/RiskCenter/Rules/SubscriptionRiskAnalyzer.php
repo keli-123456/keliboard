@@ -700,7 +700,7 @@ TEXT;
         ];
     }
 
-    private function inspectSourceIpDenylist(string $clientIp, bool $trustedEgress, ?array &$ipIntelligence): ?array
+    public function inspectSourceIpDenylist(string $clientIp, bool $trustedEgress, ?array &$ipIntelligence): ?array
     {
         if ($trustedEgress) {
             return null;

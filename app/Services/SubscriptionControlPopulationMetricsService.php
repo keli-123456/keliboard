@@ -100,8 +100,8 @@ final class SubscriptionControlPopulationMetricsService
         $row = (clone $events)->selectRaw(
             "COUNT(*) AS total_event_count, "
             . "COUNT(DISTINCT user_id) AS unique_affected_users, "
-            . "SUM(CASE WHEN action IN ('reset_token', 'reset_token_uuid', 'block', 'empty', 'throttle') THEN 1 ELSE 0 END) AS enforcement_event_count, "
-            . "COUNT(DISTINCT CASE WHEN action IN ('reset_token', 'reset_token_uuid') THEN user_id END) AS credential_reset_users, "
+            . "SUM(CASE WHEN action IN ('reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid', 'block', 'empty', 'throttle') THEN 1 ELSE 0 END) AS enforcement_event_count, "
+            . "COUNT(DISTINCT CASE WHEN action IN ('reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid') THEN user_id END) AS credential_reset_users, "
             . "SUM(CASE WHEN risk_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_event_count, "
             . "AVG(risk_score) AS average_risk_score, "
             . "MAX(risk_score) AS maximum_risk_score, "
@@ -330,8 +330,8 @@ final class SubscriptionControlPopulationMetricsService
             ->selectRaw(
                 "code, COUNT(*) AS event_count, "
                 . "COUNT(DISTINCT user_id) AS affected_users, "
-                . "SUM(CASE WHEN action IN ('reset_token', 'reset_token_uuid', 'block', 'empty', 'throttle') THEN 1 ELSE 0 END) AS enforcement_event_count, "
-                . "SUM(CASE WHEN action IN ('reset_token', 'reset_token_uuid') THEN 1 ELSE 0 END) AS credential_reset_event_count, "
+                . "SUM(CASE WHEN action IN ('reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid', 'block', 'empty', 'throttle') THEN 1 ELSE 0 END) AS enforcement_event_count, "
+                . "SUM(CASE WHEN action IN ('reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid') THEN 1 ELSE 0 END) AS credential_reset_event_count, "
                 . "SUM(CASE WHEN risk_score IS NOT NULL THEN 1 ELSE 0 END) AS risk_score_event_count, "
                 . "AVG(risk_score) AS average_risk_score, "
                 . "MAX(risk_score) AS maximum_risk_score, "

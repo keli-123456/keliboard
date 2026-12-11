@@ -10,6 +10,8 @@ use App\Services\Plugin\HookManager;
 use App\Services\Plugin\InterceptResponseException;
 use App\Services\RiskCenter\SubscriptionPolicy;
 use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
+use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
+use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
 use App\Services\ServerMachine\MachineRiskCredentialActions;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Request;
@@ -306,7 +308,7 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
             catch (InterceptResponseException $e) { return $e->getResponse()->getStatusCode(); }
         };
         self::assertSame(200, $pull());
-        foreach (['reset_token_uuid', 'block_and_ban_ip', ['block']] as $invalid) {
+        foreach (['reset_all', 'block_and_ban_ip', ['block']] as $invalid) {
             self::assertSame(422, $patch(['response_legacy_ua' => $invalid]));
         }
         self::assertSame(422, $patch(['response_rate' => 'observe']));
@@ -317,6 +319,109 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
             self::assertSame($before + ['response_legacy_ua' => $action], SubscriptionPolicy::decode(SubscriptionPolicy::row()->config));
             self::assertSame(['unchanged', 'synthetic'], [$user->refresh()->uuid, $user->token]);
         }
+    }
+
+    private function installRotationFixture(array $rules): User
+    {
+        DB::connection()->setTransactionManager(new \Illuminate\Database\DatabaseTransactionsManager());
+        $actions = array_intersect_key($rules, SubscriptionRiskResponsePolicy::fields());
+        $this->runImport($this->stage(array_diff_key($rules, $actions) + ['enable_email_notice' => false, 'enable_telegram_notice' => false,
+            'enable_ip_intelligence' => false, 'enable_auto_trusted_node_ips' => false, 'enable_auto_trusted_machine_ips' => false,
+            'enable_auto_trusted_node_dns' => false]));
+        config(['risk_center.builtin_subscription' => true]);
+        if ($actions) SubscriptionPolicy::change(fn ($old) => array_replace($old, $actions));
+        (require database_path('migrations/2026_12_11_130000_create_subscription_rule_rotation_receipts.php'))->up();
+        (require database_path('migrations/2025_12_30_000001_create_user_sync_tables.php'))->up();
+        $this->createUserTable();
+        return User::create(['uuid' => 'original-uuid', 'token' => 'original-link', 'transfer_enable' => 100]);
+    }
+
+    private function pullAs(User $user, string $address = '127.0.0.1'): int
+    {
+        $r = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => $address, 'HTTP_USER_AGENT' => 'Synthetic-Probe']);
+        $r->setUserResolver(fn () => $user);
+        $client = new class extends ClientController {
+            public function doSubscribe(Request $request, $user, $servers = null) { return response('ok'); }
+        };
+        try { return $client->subscribe($r)->getStatusCode(); }
+        catch (InterceptResponseException $e) { return $e->getResponse()->getStatusCode(); }
+    }
+
+    public static function rotations(): array
+    {
+        return [['reset_subscription', true, false], ['reset_uuid', false, true], ['reset_token_uuid', true, true]];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('rotations')]
+    public function test_explicit_rule_hit_rotates_only_selected_credentials_without_leak_confirmation(string $action, bool $link, bool $uuid): void
+    {
+        $account = $this->installRotationFixture(['enable_ua_reset_token' => true, 'ua_reset_keywords' => 'synthetic-probe']);
+        $admin = new SubscriptionControlController();
+        $rev = $admin->policy()->getData(true)['data']['revision'];
+        self::assertSame(200, $admin->savePolicy(Request::create('/', 'POST', ['revision' => $rev,
+            'rules' => ['response_legacy_ua' => $action]]))->getStatusCode());
+        self::assertSame(403, $this->pullAs($account));
+        $current = $account->fresh();
+        self::assertSame($link, $current->token !== $account->token);
+        self::assertSame($uuid, $current->uuid !== $account->uuid);
+        self::assertSame(403, $this->pullAs($account)); // Earlier authenticated request being replayed.
+        self::assertSame(403, $this->pullAs($current));
+        self::assertSame([$current->token,$current->uuid], [$account->refresh()->token,$account->uuid]);
+        self::assertSame([$action], DB::table(SubscriptionRuleRotation::TABLE)->pluck('action')->all());
+        self::assertSame($uuid ? 1 : 0, DB::table('user_sync_events')->where('old_uuid', 'original-uuid')->count());
+    }
+
+    public function test_all_account_rules_expose_distinct_rotations_but_reserved_rules_never_do(): void
+    {
+        $fields = SubscriptionRiskResponsePolicy::fields();
+        $rules = explode(' ', 'source_batch multi_ua multi_region region_online ip_limit legacy_ua online_ip leak_guard malicious_ua browser_ua client_ua_whitelist behavior_baseline one_time');
+        self::assertEqualsCanonicalizing(array_map(fn ($id) => 'response_'.$id, $rules), array_keys($fields));
+        foreach ($fields as $f) self::assertSame([], array_diff(SubscriptionRiskResponsePolicy::ROTATIONS, $f['options']));
+        foreach (['rate_limit','source_ip_denylist','node'] as $code) {
+            self::assertNull(SubscriptionRiskResponsePolicy::rotation($code, ['response_'.$code => 'reset_uuid']));
+        }
+    }
+
+    public function test_denied_source_cannot_trigger_ua_rotation_and_failed_receipt_rolls_back_both_secrets(): void
+    {
+        $user = $this->installRotationFixture(['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-probe',
+            'response_malicious_ua' => 'reset_token_uuid', 'enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '198.51.100.5']);
+        self::assertSame(403, $this->pullAs($user, '198.51.100.5'));
+        self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+        DB::statement("CREATE TRIGGER reject_receipt BEFORE INSERT ON v2_subscription_rule_rotation BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+        self::assertSame(503, $this->pullAs($user));
+        self::assertSame(['original-link','original-uuid'], [$user->refresh()->token, $user->uuid]);
+        self::assertSame(0, DB::table('user_sync_events')->where('old_uuid', 'original-uuid')->count());
+    }
+
+    public function test_online_scan_and_subscription_request_share_one_receipt(): void
+    {
+        $user = $this->installRotationFixture(['enable_online_ip_threshold' => true, 'response_online_ip' => 'reset_uuid']);
+        $engine = SubscriptionPolicy::engine();
+        $hit = new \ReflectionMethod($engine, 'handleOnlineIpThreshold');
+        $hit->invoke($engine, $user, 12, 10, ['source' => 'scheduled_scan'], false);
+        try {
+            $hit->invoke($engine, $user->fresh(), 12, 10, ['source' => 'subscribe_request'], true);
+            self::fail('Request must be denied');
+        } catch (InterceptResponseException $e) { self::assertSame(403, $e->getResponse()->getStatusCode()); }
+        self::assertSame(1, DB::table(SubscriptionRuleRotation::TABLE)->count());
+        self::assertSame('original-link', $user->refresh()->token);
+        self::assertNotSame('original-uuid', $user->uuid);
+        DB::table(SubscriptionRuleRotation::TABLE)->update(['expires_at' => time()-1]);
+        $hit->invoke($engine, $user, 12, 10, ['source' => 'scheduled_scan'], false);
+        self::assertSame(2, DB::table(SubscriptionRuleRotation::TABLE)->count());
+    }
+
+    public function test_explicit_uuid_only_link_quota_never_rotates_subscription_on_replay(): void
+    {
+        $user = $this->installRotationFixture(['enable_one_time' => true, 'one_time_max_uses' => 1,
+            'response_one_time' => 'reset_uuid']);
+        self::assertSame(200, $this->pullAs($user));
+        self::assertSame(403, $this->pullAs($user));
+        self::assertSame(403, $this->pullAs($user->fresh()));
+        self::assertSame('original-link', $user->refresh()->token);
+        self::assertNotSame('original-uuid', $user->uuid);
+        self::assertSame(1, DB::table(SubscriptionRuleRotation::TABLE)->count());
     }
 
     public function test_confirmed_30_per_300_rolls_per_account_without_waking_shadow_ai(): void

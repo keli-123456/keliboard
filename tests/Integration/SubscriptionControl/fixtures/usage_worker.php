@@ -3,6 +3,9 @@
 declare(strict_types=1);
 
 use App\Services\RiskCenter\Rules\SubscriptionUsageQuota;
+use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
+use App\Services\RiskCenter\SubscriptionPolicy;
+use App\Models\User;
 use Illuminate\Cache\FileStore;
 use Illuminate\Cache\Repository;
 use Illuminate\Database\Capsule\Manager;
@@ -33,6 +36,10 @@ $store = new class(new Filesystem(), $dir . '/cache') extends FileStore {
     }
 };
 Cache::swap(new Repository($store));
+$app->instance('db', $db->getDatabaseManager());
+$app['config']['risk_center'] = ['builtin_subscription' => true];
+$account = User::findOrFail(2);
+$snapshot = SubscriptionPolicy::engineValues(SubscriptionPolicy::row()->config);
 touch($dir . '/ready-' . $index);
 $until = microtime(true) + 25;
 while (!is_file($dir . '/start')) {
@@ -40,9 +47,10 @@ while (!is_file($dir . '/start')) {
     usleep(5000);
 }
 $q = new SubscriptionUsageQuota();
+$rotator = new SubscriptionRuleRotation();
+$rotator->apply($account, 'ua_reset', 'reset_subscription', $snapshot);
+$rotator->apply($account->fresh(), 'ua_reset', 'reset_subscription', $snapshot);
 if ($cfg['driver'] === 'mysql') {
-    $app->instance('db', $db->getDatabaseManager());
-    $app['config']['risk_center'] = ['builtin_subscription' => true];
     $engine = new \App\Services\RiskCenter\SubscriptionProtection([]);
     $deny = new ReflectionMethod($engine, 'denyMaliciousSource');
     $shared = $deny->invoke($engine, '8.8.8.8');

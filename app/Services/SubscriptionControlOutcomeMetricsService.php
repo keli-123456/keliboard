@@ -15,7 +15,7 @@ final class SubscriptionControlOutcomeMetricsService
     private const TICKET_MESSAGE_TABLE = 'v2_ticket_message';
     private const DISTRIBUTION_SAMPLE_LIMIT = 50000;
     private const OUTCOME_HORIZON_SECONDS = 86400;
-    private const ENFORCEMENT_ACTIONS = ['reset_token', 'reset_token_uuid', 'block', 'empty', 'throttle'];
+    private const ENFORCEMENT_ACTIONS = ['reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid', 'block', 'empty', 'throttle'];
 
 
     private const FIELD_SPECS = [

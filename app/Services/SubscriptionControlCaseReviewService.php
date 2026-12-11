@@ -18,7 +18,7 @@ final class SubscriptionControlCaseReviewService
     private const PROOF_TTL = 900;
     private const EVIDENCE_MAX_AGE = 7 * 86400;
     private const CREDENTIAL_EVENT_CODES = ['subscription_leak_guard', 'source_batch_pull'];
-    private const BLOCKING_ACTIONS = ['block', 'empty', 'throttle', 'reset_token', 'reset_token_uuid'];
+    private const BLOCKING_ACTIONS = ['block', 'empty', 'throttle', 'reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid'];
     private const CALIBRATION_VERSION = '1.0.0';
     private const MIN_CALIBRATION_SAMPLES = 5;
     private const MAX_TOTAL_ADJUSTMENT = 12;
