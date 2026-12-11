@@ -9,6 +9,7 @@ use App\Services\SubscriptionControlCaseReviewService;
 use App\Services\SubscriptionAiAutomationService;
 use App\Services\SubscriptionAiBenchmarkService;
 use App\Services\RiskCenter\SubscriptionPolicy;
+use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -31,11 +32,12 @@ class SubscriptionControlController extends Controller
         if (!SubscriptionPolicy::builtin()) return $this->fail([409, 'subscription_policy_not_builtin']);
         $input = $request->validate(['revision' => 'required|string|size:64', 'enabled' => 'sometimes|boolean', 'rules' => 'sometimes|array']);
         $changes = $input['rules'] ?? [];
-        $fields = SubscriptionPolicy::fields();
+        $fields = SubscriptionPolicy::fields() + SubscriptionRiskResponsePolicy::fields();
         foreach ($changes as $key => $value) {
             if (!isset($fields[$key]) || !match ($fields[$key]['type']) {
                 'boolean' => is_bool($value),
                 'number' => is_int($value),
+                'action' => in_array($value, $fields[$key]['options'], true),
                 'text', 'string' => is_string($value),
                 default => false,
             }) return $this->fail([422, 'invalid_subscription_rule']);
@@ -58,7 +60,7 @@ class SubscriptionControlController extends Controller
     private function policyView(\App\Models\SubscriptionRiskPolicy $row): array
     {
         return ['owner' => 'builtin', 'enabled' => $row->is_enabled, 'revision' => $this->policyRevision($row),
-            'rules' => SubscriptionPolicy::decode($row->config), 'fields' => SubscriptionPolicy::fields()];
+            'rules' => SubscriptionPolicy::decode($row->config), 'fields' => SubscriptionPolicy::fields() + SubscriptionRiskResponsePolicy::fields()];
     }
 
     public function benchmark(Request $request, SubscriptionAiBenchmarkService $service): JsonResponse

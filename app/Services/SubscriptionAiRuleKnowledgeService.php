@@ -5,13 +5,14 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Services\Plugin\PluginConfigService;
+use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
 use RuntimeException;
 
 final class SubscriptionAiRuleKnowledgeService
 {
     public const VERSION = 'legacy-rule-reference-v1';
     private const RULES = [
-        'ua_blacklist' => ['enable_ua_blacklist', 'A configured UA keyword matches the request.', 'Refuse the request and permanently deny a verified public source IP until manually removed.', 'UA can be forged or misclassified. A source ban does not prove account abuse.'],
+        'ua_blacklist' => ['enable_ua_blacklist', 'A configured UA keyword matches the request.', 'Refuse the request; only the permanent-ban action extends the verified source denylist.', 'UA can be forged or misclassified. A source ban does not prove account abuse.'],
         'ua_block_only' => ['enable_ua_block_only', 'A configured browser or in-app UA keyword matches.', 'Do not expose subscription contents through unsuitable clients.', 'A user opening a link in a browser is not proof of leakage.'],
         'client_ua_not_allowed' => ['enable_client_ua_whitelist', 'The client is outside the configured allowlist.', 'Support an explicitly restricted client policy.', 'Unknown and old clients can be legitimate. Client category is not device count.'],
         'source_ip_denylist' => ['enable_source_ip_denylist', 'The resolved source matches a configured IP, ASN or organization policy.', 'Apply the administrator-defined source access policy.', 'Hosting and shared egress do not identify an abusive subscriber. List contents are withheld.'],
@@ -45,21 +46,22 @@ final class SubscriptionAiRuleKnowledgeService
     {
         $fields = app(PluginConfigService::class)->getConfig('subscription_control');
         $plugin = \App\Services\RiskCenter\SubscriptionPolicy::row();
+        $config = (array) json_decode($plugin?->config ?? '{}', true);
         $rules = [];
         foreach (self::RULES as $id => [$switch, $trigger, $purpose, $caveat]) {
             $parameters = [];
             foreach (self::PARAMETERS[$id] ?? [] as $key) $parameters[$key] = $this->number($fields[$key]['value'] ?? null);
             $rule = ['id' => $id, 'configured_enabled' => filter_var($fields[$switch]['value'] ?? false, FILTER_VALIDATE_BOOL),
                 'configured_parameters' => $parameters, 'trigger' => $trigger, 'purpose' => $purpose, 'caveat' => $caveat,
-                'effective_response' => \App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy::forEvent($id)];
+                'effective_response' => SubscriptionRiskResponsePolicy::configured($id, '', $config)];
             if ($id === 'subscription_leak_guard') {
-                $rule['effective_response'] = 'observe_or_request_throttle';
+                if ($rule['effective_response'] !== 'observe') $rule['effective_response'] = 'observe_or_request_'.$rule['effective_response'];
                 foreach (['strict_mode' => 'enable_leak_guard_strict_mode', 'escalation_enabled' => 'enable_leak_guard_escalation', 'ip_intelligence_enabled' => 'enable_ip_intelligence'] as $name => $key) {
                     $rule[$name] = filter_var($fields[$key]['value'] ?? false, FILTER_VALIDATE_BOOL);
                 }
             }
             if ($id === 'client_ua_not_allowed') $rule['effective_response'] = 'observe_or_request_block_by_category';
-            if ($id === 'ua_blacklist') $rule['source_denylist_may_be_extended'] = true;
+            if ($id === 'ua_blacklist') $rule['source_denylist_may_be_extended'] = ($config['response_malicious_ua'] ?? null) !== 'block';
             $rules[] = $rule;
         }
         $sources = [];

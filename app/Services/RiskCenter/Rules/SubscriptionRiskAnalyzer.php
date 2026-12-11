@@ -929,7 +929,7 @@ TEXT;
 
         return $this->decision(
             'subscription_leak_guard',
-            $action === 'observe' ? '风险线索缺少多类行为佐证，已记录观察' : '组合风险信号命中，本次订阅请求已限流',
+            $action === 'observe' ? '风险线索缺少多类行为佐证，已记录观察' : '组合风险信号命中',
             $action,
             [
                 'risk_score' => $score,

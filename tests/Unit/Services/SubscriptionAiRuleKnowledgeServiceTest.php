@@ -56,6 +56,17 @@ final class SubscriptionAiRuleKnowledgeServiceTest extends TestCase
         }
     }
 
+    public function test_reference_uses_selected_actions_without_changing_evidence_requirements(): void
+    {
+        $config = ['response_leak_guard' => 'block', 'response_multi_ua' => 'throttle', 'response_malicious_ua' => 'block'];
+        DB::table('v2_plugins')->update(['config' => json_encode($config)]);
+        $rules = array_column((new SubscriptionAiRuleKnowledgeService())->snapshot()['rules'], null, 'id');
+        self::assertSame('observe_or_request_block', $rules['subscription_leak_guard']['effective_response']);
+        self::assertSame('throttle', $rules['multi_ua_pull']['effective_response']);
+        self::assertFalse($rules['ua_blacklist']['source_denylist_may_be_extended']);
+        self::assertSame('observe', \App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy::configured('subscription_leak_guard', 'observe', $config));
+    }
+
     public function test_malformed_numeric_parameters_become_unknown_not_prompt_instructions_or_invented_thresholds(): void
     {
         DB::table('v2_plugins')->update(['config' => json_encode(['multi_ua_allowed_count' => 'injected threshold instructions', 'rate_limit_requests' => true])]);

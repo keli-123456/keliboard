@@ -112,8 +112,9 @@ trait SubscriptionChecks
             if ($this->getConfig('enable_ua_blacklist', false) && $this->isBlacklistedUA($userAgentLower)) {
                 $meta = ['client_ip' => $ip, 'user_agent' => $userAgent, 'action' => 'block'] + $ipMeta;
                 $verifiedPeer = filter_var($request->server('REMOTE_ADDR'), FILTER_VALIDATE_IP) !== false;
-                $status = !$verifiedPeer || $trustedEgress || $resolver->isTrustedProxy($ip)
-                    ? 'unverified_or_trusted' : $this->denyMaliciousSource($ip);
+                $status = $this->getConfig('response_malicious_ua') === 'block' ? 'not_requested'
+                    : (!$verifiedPeer || $trustedEgress || $resolver->isTrustedProxy($ip)
+                        ? 'unverified_or_trusted' : $this->denyMaliciousSource($ip));
                 $meta['permanent_source_ip_block_status'] = $status;
                 $meta['permanent_source_ip_block_ip'] = $ip;
                 $meta['permanent_source_ip_blocked'] = in_array($status, ['added', 'already_blocked'], true);
@@ -159,7 +160,7 @@ trait SubscriptionChecks
 
             // A UA mismatch alone is an observation, never evidence of credential leakage.
             if ($this->getConfig('enable_ua_reset_token', false) && $this->isResetUA($userAgentLower)) {
-                $this->respondToBehaviorRisk('ua_reset', '客户端标识异常，已记录观察', $user, [
+                $this->respondToBehaviorRisk('ua_reset', '客户端标识异常', $user, [
                     'client_ip' => $ip,
                     'user_agent' => $userAgent,
                 ] + $ipMeta);
@@ -190,7 +191,7 @@ trait SubscriptionChecks
                     (int) $user->id, $ip, (int) $this->getConfig('ip_limit_count', 3), (int) $this->getConfig('ip_limit_window', 600)
                 ));
                 if (!$admitted) {
-                    $this->respondToBehaviorRisk('ip_limit', '订阅请求来源数量超限，本次请求已限流', $user, [
+                    $this->respondToBehaviorRisk('ip_limit', '订阅请求来源数量超限', $user, [
                         'client_ip' => $ip,
                         'user_agent' => $userAgent,
                     ] + $ipMeta);
@@ -525,7 +526,7 @@ trait SubscriptionChecks
             $epoch = \App\Services\SubscriptionControlCaseReviewService::observedCredentialEpoch($user, $code, $meta);
 
             if ($action === 'observe') {
-                $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch);
+                $this->recordObservation($code, $reason, $user, $meta, $epoch);
                 continue;
             }
 
@@ -571,7 +572,12 @@ trait SubscriptionChecks
 
     private function handleOnlineIpThreshold(User $user, int $onlineIpCount, int $threshold, array $meta = [], bool $intercept = true): void
     {
-        $reason = '在线地址数超阈值，已记录观察，未重置订阅凭据';
+        $reason = '在线地址数超阈值';
+        if ($intercept && $this->normalizeRiskAction('', 'online_ip_threshold') !== 'observe') {
+            $this->respondToBehaviorRisk('online_ip_threshold', $reason, $user, $meta + [
+                'online_ip_count' => $onlineIpCount, 'threshold' => $threshold,
+            ]);
+        }
         $cooldownKey = "subscription_control:action_cooldown:{$user->id}:online_ip_threshold";
         $cooldown = max(60, (int) $this->getConfig('notify_cooldown_seconds', 1800));
         $baseMeta = array_merge($meta, [
@@ -600,7 +606,7 @@ trait SubscriptionChecks
             'ua' => $meta['user_agent'] ?? null,
         ]);
 
-        $this->recordRiskEvent('online_ip_threshold', $reason, $user->id, $user, $baseMeta);
+        $this->recordObservation('online_ip_threshold', $reason, $user, $baseMeta);
 
     }
 
@@ -608,7 +614,7 @@ trait SubscriptionChecks
     {
         $meta['action'] = $this->normalizeRiskAction('', $code);
         if ($meta['action'] === 'observe') {
-            $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta);
+            $this->recordObservation($code, $reason, $user, $meta);
             return;
         }
         $this->interceptRiskDecision($code, $reason, $meta['action'] === 'throttle' ? 429 : 403, $user, $meta);
@@ -616,7 +622,21 @@ trait SubscriptionChecks
 
     private function normalizeRiskAction(string $action, string $code = ''): string
     {
-        return SubscriptionRiskResponsePolicy::forEvent($code, $action);
+        return SubscriptionRiskResponsePolicy::configured($code, $action, (array) $this->getConfig());
+    }
+
+    private function recordObservation(string $code, string $reason, User $user, array $meta, ?string $epoch = null): void
+    {
+        // An observation must not skip the remaining access checks when its audit sink fails.
+        try { $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch); }
+        catch (\Throwable) { rescue(static fn () => Log::warning('[SubscriptionControl] Observation audit failed', ['code' => $code]), null, false); }
+    }
+
+    private function recordedAction(string $code, array $meta): string
+    {
+        // Background scans have no subscription request to deny.
+        return ($meta['source'] ?? null) === 'scheduled_scan' && $code === 'online_ip_threshold'
+            ? 'observe' : $this->normalizeRiskAction((string) ($meta['action'] ?? ''), $code);
     }
 
     private function interceptRiskDecision(string $code, string $reason, int $status, User $user, array $meta = [], ?string $epoch = null): never
@@ -625,7 +645,8 @@ trait SubscriptionChecks
         try {
             $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch);
         } catch (\Throwable $e) {
-            if (!in_array($code, ['rate_limit', 'ip_limit', 'ua_blacklist', 'source_ip_denylist', 'one_time', 'credential_rotation_failed'], true)) throw $e;
+            if (!in_array($code, ['rate_limit', 'ip_limit', 'ua_blacklist', 'source_ip_denylist', 'one_time', 'credential_rotation_failed'], true)
+                && !SubscriptionRiskResponsePolicy::hasRequestOverride($code, (array) $this->getConfig())) throw $e;
             rescue(static fn () => Log::warning('[SubscriptionControl] Audit failed; denial retained', ['code' => $code]), null, false);
         }
         $headers = ['Content-Type' => 'text/plain; charset=UTF-8', 'Cache-Control' => 'no-store'];
@@ -635,7 +656,7 @@ trait SubscriptionChecks
 
     private function recordRiskEvent(string $code, string $reason, int $userId = null, ?User $user = null, array $meta = [], ?string $epoch = null): void
     {
-        $action = $this->normalizeRiskAction((string) ($meta['action'] ?? 'reset_token_uuid'), $code);
+        $action = $this->recordedAction($code, $meta);
         $meta['action'] = $action;
         $observationOnly = $action === 'observe';
         if (!$observationOnly) {
@@ -907,7 +928,7 @@ trait SubscriptionChecks
 
     private function buildActionText(string $code, array $meta = []): string
     {
-        $action = $this->normalizeRiskAction((string) ($meta['action'] ?? 'reset_token_uuid'), $code);
+        $action = $this->recordedAction($code, $meta);
 
         return match ($action) {
             'reset_token_uuid' => '订阅凭据已更新，请重新获取并导入。节点凭据需等待节点应用更新后失效，不能据此确认已有连接已断开。',
@@ -931,7 +952,7 @@ trait SubscriptionChecks
             'email' => $email,
             'code' => $code,
             'reason' => $reason,
-            'action' => $this->normalizeRiskAction((string) ($meta['action'] ?? 'reset_token_uuid'), $code),
+            'action' => $this->recordedAction($code, $meta),
             'client_ip' => $meta['client_ip'] ?? null,
             'proxy_ip' => $meta['proxy_ip'] ?? null,
             'client_ip_source' => $meta['client_ip_source'] ?? null,

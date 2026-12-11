@@ -283,6 +283,42 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         self::assertSame(['enable_rate_limit' => false, 'rate_limit_requests' => 11], SubscriptionPolicy::decode(SubscriptionPolicy::row()->config));
     }
 
+    public function test_action_patch_is_scoped_and_changes_the_actual_http_outcome(): void
+    {
+        $before = ['enable_ua_reset_token' => true, 'ua_reset_keywords' => 'synthetic-probe', 'ua_reset_exclude_keywords' => '',
+            'multi_ua_action' => 'reset_token_uuid', 'enable_auto_trusted_node_ips' => false,
+            'enable_ip_intelligence' => false, 'enable_email_notice' => false, 'enable_telegram_notice' => false];
+        $this->runImport($this->stage($before));
+        config(['risk_center.builtin_subscription' => true]);
+        $admin = new SubscriptionControlController();
+        $patch = fn($data) => $admin->savePolicy(Request::create('/', 'POST', [
+            'revision' => $admin->policy()->getData(true)['data']['revision'], 'rules' => $data,
+        ]))->getStatusCode();
+        $this->createUserTable();
+        $user = User::create(['uuid' => 'unchanged', 'token' => 'synthetic', 'transfer_enable' => 100]);
+        $request = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => '127.0.0.1', 'HTTP_USER_AGENT' => 'Synthetic-Probe']);
+        $request->setUserResolver(fn () => $user);
+        $client = new class extends ClientController {
+            public function doSubscribe(Request $request, $user, $servers = null) { return response('ok'); }
+        };
+        $pull = function () use ($client, $request) {
+            try { return $client->subscribe($request)->getStatusCode(); }
+            catch (InterceptResponseException $e) { return $e->getResponse()->getStatusCode(); }
+        };
+        self::assertSame(200, $pull());
+        foreach (['reset_token_uuid', 'block_and_ban_ip', ['block']] as $invalid) {
+            self::assertSame(422, $patch(['response_legacy_ua' => $invalid]));
+        }
+        self::assertSame(422, $patch(['response_rate' => 'observe']));
+        self::assertSame($before, SubscriptionPolicy::decode(SubscriptionPolicy::row()->config));
+        foreach (['block' => 403, 'throttle' => 429, 'observe' => 200] as $action => $http) {
+            self::assertSame(200, $patch(['response_legacy_ua' => $action]));
+            self::assertSame($http, $pull());
+            self::assertSame($before + ['response_legacy_ua' => $action], SubscriptionPolicy::decode(SubscriptionPolicy::row()->config));
+            self::assertSame(['unchanged', 'synthetic'], [$user->refresh()->uuid, $user->token]);
+        }
+    }
+
     public function test_confirmed_30_per_300_rolls_per_account_without_waking_shadow_ai(): void
     {
         // Full-shaped cache fixture. Never copy production IP lists into test data.
@@ -474,6 +510,12 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
             self::assertSame($denied, explode("\n", SubscriptionPolicy::decode(SubscriptionPolicy::row()->config)['source_ip_deny_cidrs']));
             self::assertSame(403, $pull('sing-box/1.0', $ip));
         }
+        $request = Request::create('/', 'POST', ['revision' => $controller->policy()->getData(true)['data']['revision'],
+            'rules' => ['response_malicious_ua' => 'block']]);
+        self::assertSame(200, $controller->savePolicy($request)->getStatusCode());
+        self::assertSame(403, $pull('SHODAN', '9.9.9.49'));
+        self::assertSame(200, $pull('sing-box/1.0', '9.9.9.49'));
+        self::assertSame($denied, explode("\n", SubscriptionPolicy::decode(SubscriptionPolicy::row()->config)['source_ip_deny_cidrs']));
         self::assertSame(['keep', 'synthetic', false], [$user->refresh()->uuid, $user->token, (bool) $user->banned]);
     }
 
