@@ -49,7 +49,7 @@ final class MachineFailoverMemberDns
         $managed = app(MachineFailoverManagedDns::class);
         $binding = $managed->find($service);
         $pin = $binding?->payload['pin'] ?? [];
-        if (!$binding || $binding->id !== $scan->binding_id || !MachineIntentJson::same(self::scope($pin),config('machine_failover.member_a_sets')[$service]))
+        if (!$binding || $binding->id !== $scan->binding_id || !MachineIntentJson::same(self::scope($pin),MachineFailoverManagedDns::memberAllowance($service)))
             throw new CloudException('member_dns_scope_changed');
         $peers = fn () => DB::table(self::TABLE)->useWritePdo()->where('service_id',$service);
         if (($binding->payload['publication_ttl'] ?? $pin['ttl']) === $saved['ttl']
@@ -130,7 +130,7 @@ final class MachineFailoverMemberDns
 
     public function sync(Member $child, ?object $scan, ?MachineFailoverExecution $manual = null): void
     {
-        $allowed = config('machine_failover.member_a_sets')[$child->service_id] ?? null;
+        $allowed = MachineFailoverManagedDns::memberAllowance($child->service_id);
         if ($allowed === null && !$manual) return;
         if (!is_array($allowed) || !Schema::hasTable(self::TABLE)) throw new CloudException('member_dns_scope_changed');
         MachineFailoverOperatorPermit::requireEnabled();

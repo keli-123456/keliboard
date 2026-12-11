@@ -66,7 +66,7 @@ final class MachineManualChildReplacement
         $binding = $managed->find($service);
         $anchor = $binding?->payload['pin'] ?? [];
         if (!$binding || $anchor['member_id'] === $id || count($snapshot['dns_sets']) !== 1
-            || !MachineIntentJson::same(config('machine_failover.member_a_sets')[$service] ?? [], MachineFailoverMemberDns::scope($anchor)))
+            || !MachineIntentJson::same(MachineFailoverManagedDns::memberAllowance($service) ?? [], MachineFailoverMemberDns::scope($anchor)))
             throw new CloudException('managed_dns_scope_changed');
         $managed->assertCurrent($binding,$snapshot,$admin,$anchor['member_id'],initiating:true,settingsOnly:true);
         $this->checkDnsReceipts($snapshot['member_dns_scope']['saved_set'] ?? $snapshot['dns_sets'][0],$service,$id,$anchor['ttl']);

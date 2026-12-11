@@ -89,6 +89,13 @@ class DnsProviderClient
         return $this->writeRecordSet($credential, $set, $action, null);
     }
 
+    public function entryDomainWrite(MachineDnsCredential $credential,array $set,array $action,
+        \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $publisher): string
+    {
+        $publisher->consume($credential,$set,$action);
+        return $this->writeRecordSet($credential,$set,$action,$action['before']['id'] ?? null,verifiedWithdrawal:true);
+    }
+
     private function writeRecordSet(MachineDnsCredential $credential, array $set, array $action, ?string $knownId, bool $verifiedWithdrawal = false): string
     {
         $this->recordSetScope($credential, $set);

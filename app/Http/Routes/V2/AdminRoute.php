@@ -168,6 +168,13 @@ class AdminRoute
                 $router->post('/cloud/failover/services/source-monitoring', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'retrySourceMonitoring'])->middleware('throttle:6,1,failover-source-monitoring');
                 $router->post('/cloud/failover/services/drop', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverServiceController::class, 'drop']);
                 $router->get('/cloud/failover/services/dns', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'fetch']);
+                $entry = \App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class;
+                $router->get('/cloud/failover/services/dns/entry/node', [$entry,'entryNode']);
+                $router->post('/cloud/failover/services/dns/entry/bind', [$entry,'entryBind']);
+                $router->get('/cloud/failover/services/dns/entry/status', [$entry,'entryStatus']);
+                $router->post('/cloud/failover/services/dns/entry/start', [$entry,'entryStart']);
+                $router->post('/cloud/failover/services/dns/entry/step', [$entry,'entryStep']);
+                $router->post('/cloud/failover/services/dns/entry/retire', [$entry,'entryRetire']);
                 $router->get('/cloud/failover/services/dns/inspect', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'inspect'])->middleware('throttle:6,1,dns-set-inspection');
                 $router->post('/cloud/failover/services/dns/ipv6', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'ipv6'])->middleware('throttle:12,1,dns-set-ipv6');
                 $router->get('/cloud/failover/services/dns/ttl-policy', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'ttlPolicy'])->middleware('throttle:20,1,dns-set-ttl');

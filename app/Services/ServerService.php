@@ -76,7 +76,7 @@ class ServerService
             return $server;
         })->values()->toArray();
 
-        return $servers;
+        return \App\Services\ServerMachine\Cloud\MachineEntryDomainNodes::forSubscription($servers);
     }
 
     /**

@@ -28,6 +28,53 @@ class MachineFailoverDnsController extends Controller
             return $service->overview((int) $v['service_id'], (int) $v['service_revision'], $admin);
         });
     }
+    public function entryNode(Request $r, \App\Services\ServerMachine\Cloud\MachineEntryDomainNodes $nodes)
+    {
+        return $this->run($r,['node_id'],function () use ($r,$nodes) {
+            $r->validate(['node_id'=>'required|integer|min:1']);
+            return $nodes->choices($r->integer('node_id'));
+        });
+    }
+
+    public function entryBind(Request $r, \App\Services\ServerMachine\Cloud\MachineEntryDomainNodes $nodes)
+    {
+        return $this->run($r,['node_id','expected','set_id','set_revision'],function ($admin) use ($r,$nodes) {
+            $r->validate(['node_id'=>'required|integer|min:1','expected'=>'required|integer|min:0','set_id'=>'required|integer|min:0','set_revision'=>'required|integer|min:0']);
+            return $nodes->bind($r->integer('node_id'),$r->integer('expected'),$r->integer('set_id'),$r->integer('set_revision'),$admin);
+        });
+    }
+
+    public function entryStart(Request $r, \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $change)
+    {
+        return $this->run($r,['service_id','service_revision','set_id','set_revision','hostname','zone','zone_name','withdraw','confirmed'],function ($admin) use ($r,$change) {
+            $r->validate(['service_id'=>'required|integer|min:1','service_revision'=>'required|integer|min:1','set_id'=>'required|integer|min:1',
+                'set_revision'=>'required|integer|min:1','hostname'=>'required|string|max:253','zone'=>'required|string|max:253','zone_name'=>'required|string|max:253','withdraw'=>'required|boolean','confirmed'=>'required|accepted']);
+            return $change->start($admin,$r->integer('service_id'),$r->integer('service_revision'),$r->integer('set_id'),$r->integer('set_revision'),$r->input('hostname'),$r->boolean('withdraw'),$r->input('zone'),$r->input('zone_name'));
+        });
+    }
+
+    public function entryStatus(Request $r, \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $change)
+    {
+        return $this->run($r,['set_id'],function ($admin) use ($r,$change) {
+            $r->validate(['set_id'=>'required|integer|min:1']);
+            return ['operation'=>$change->status($admin,$r->integer('set_id')),'retained'=>$change->retained($admin,$r->integer('set_id'))];
+        });
+    }
+
+    public function entryStep(Request $r, \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $change)
+    {
+        return $this->run($r,['id'],function ($admin) use ($r,$change) {
+            $r->validate(['id'=>'required|uuid']);
+            return $change->step($admin,$r->input('id'));
+        });
+    }
+    public function entryRetire(Request $r, \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $change)
+    {
+        return $this->run($r,['id','confirmed'],function ($admin) use ($r,$change) {
+            $r->validate(['id'=>'required|uuid','confirmed'=>'required|accepted']);
+            return $change->retire($admin,$r->input('id'));
+        });
+    }
     public function save(Request $request, MachineFailoverDnsRegistry $service)
     {
         return $this->run($request, ['id', 'expected_revision', 'service_id', 'service_revision', 'credential_id', 'credential_revision', 'zone', 'zone_name', 'hostname', 'ttl', 'members'],

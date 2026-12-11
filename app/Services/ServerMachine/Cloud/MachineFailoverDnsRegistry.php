@@ -105,10 +105,13 @@ class MachineFailoverDnsRegistry
                         throw new CloudException('invalid_dns_set');
                     $set = isset($input['id']) ? DnsSet::query()->findOrFail($input['id']) : new DnsSet();
                     if ($set->exists && ($set->service_id !== $service->id || $set->revision !== $input['expected_revision'])) throw new CloudException('config_changed');
+                    if (Schema::hasTable(MachineEntryDomainChange::TABLE) && DB::table(MachineEntryDomainChange::TABLE)
+                        ->where('pending_host',hash('sha256',$hostname))->when($set->exists,fn ($q) => $q->orWhere('pending_set',$set->id))->exists())
+                        throw new CloudException('entry_change_pending');
                     if (!$set->exists && DnsSet::query()->where('service_id', $service->id)->count() >= 5) throw new CloudException('dns_set_limit');
                     $values = ['credential_id' => $credential->id, 'credential_revision' => $credential->revision, 'provider' => $credential->provider,
                         'zone' => $zone, 'zone_name' => $zoneName, 'hostname' => $hostname, 'ttl' => $input['ttl']];
-                    if ($set->exists && Run::query()->where('set_id', $set->id)->exists()) foreach (['credential_id', 'provider', 'zone', 'zone_name', 'hostname'] as $key)
+                    if ($set->exists && (Run::query()->where('set_id', $set->id)->exists() || $this->hasFollowers($set->id))) foreach (['credential_id', 'provider', 'zone', 'zone_name', 'hostname'] as $key)
                         if ($set->{$key} !== $values[$key]) throw new CloudException('dns_set_identity_locked');
                     $this->conflict($hostname, $set->exists ? $set->id : null);
                     $members = $input['members'] ?? null;
@@ -156,6 +159,8 @@ class MachineFailoverDnsRegistry
             $this->registry->actor($admin); $parent = $this->service($service, $serviceRevision); $this->idle($service);
             $set = DnsSet::query()->findOrFail($id);
             if ($set->service_id !== $service || $set->revision !== $revision) throw new CloudException('config_changed');
+            if ($this->hasFollowers($id) || (Schema::hasTable(MachineEntryDomainChange::TABLE) && DB::table(MachineEntryDomainChange::TABLE)->where('pending_set',$id)->exists()))
+                throw new CloudException('entry_domain_in_use');
             MachineMemberIpv6Sync::assertEditable($set);
             if (Run::query()->where('set_id', $id)->exists()) throw new CloudException('dns_set_audit_retained');
             Slot::query()->where('set_id', $id)->delete(); $set->delete();
@@ -203,11 +208,15 @@ class MachineFailoverDnsRegistry
         foreach (['run', 'execution', 'dns_run'] as $table) if (Schema::hasTable('v2_machine_failover_' . $table)
             && DB::table('v2_machine_failover_' . $table)->where('service_id', $service)->where('status', 'running')->exists()) throw new CloudException('run_active');
     }
-    private function conflict(string $hostname, ?int $except): void
+    public function conflict(string $hostname, ?int $except): void
     {
         if (DnsSet::query()->where('hostname', $hostname)->when($except, fn ($q) => $q->where('id', '!=', $except))->exists()) throw new CloudException('dns_record_conflict');
         foreach (['v2_machine_dns_binding' => 'hostname', 'v2_machine_owned_dns' => 'hostname', 'v2_machine_failover_policy' => 'dns_hostname'] as $table => $field)
             if (Schema::hasTable($table) && DB::table($table)->where($field, $hostname)->exists()) throw new CloudException('dns_record_conflict');
+    }
+    private function hasFollowers(int $set): bool
+    {
+        return Schema::hasTable(MachineEntryDomainNodes::TABLE) && DB::table(MachineEntryDomainNodes::TABLE)->where('set_id',$set)->exists();
     }
     private function domain(mixed $value): string
     {

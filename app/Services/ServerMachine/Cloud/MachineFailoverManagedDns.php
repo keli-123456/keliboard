@@ -164,7 +164,42 @@ final class MachineFailoverManagedDns
         $env = env('MACHINE_FAILOVER_MANUAL_RECORD_ENROLLMENT');
         $scopes = is_string($env) ? json_decode($env, true) : config('machine_failover.manual_record_enrollment_scopes');
         $policy = is_array($scopes) ? ($scopes[$service] ?? null) : null;
-        return is_array($policy) ? $policy : null;
+        if (!is_array($policy)) return null;
+        $binding = $this->find($service);
+        $continuity = $binding?->payload['entry_authority'] ?? null;
+        if (!$continuity || !MachineIntentJson::same($policy,$continuity['original_policy'])) return $policy;
+        return $continuity['policy'];
+    }
+
+    public static function memberAllowance(int $service): ?array
+    {
+        $allowed = config('machine_failover.member_a_sets')[$service] ?? null;
+        if (!$allowed) return null;
+        $binding = app(self::class)->find($service);
+        $continuity = $binding?->payload['entry_authority'] ?? null;
+        if (!$continuity || !MachineIntentJson::same($allowed,$continuity['original_scope'])) return $allowed;
+        return MachineFailoverMemberDns::scope($binding->payload['pin']);
+    }
+
+    public function entryPolicy(Binding $binding,int $admin,array $snapshot): array
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $this->assertIdle($binding->service_id);
+        $this->assertCurrent($binding,$snapshot,$admin,$binding->payload['pin']['member_id'],initiating:true,settingsOnly:true);
+        $policy = $this->manualPolicy($binding->service_id);
+        $pin = $binding->payload['pin'];
+        if (!$policy || !isset($binding->payload['stop_receipt']['manual_attestation_sha256'])
+            || $policy['hostname'] !== $pin['hostname'] || $policy['record_id'] !== $pin['id']
+            || !MachineIntentJson::same(self::memberAllowance($binding->service_id),MachineFailoverMemberDns::scope($pin)))
+            throw new CloudException('managed_dns_scope_changed');
+        return $policy;
+    }
+
+    public function finishEntryScope(Binding $binding,array $snapshot): void
+    {
+        if (DB::transactionLevel() < 1 || !isset($binding->payload['entry_authority'])) throw new CloudException('managed_dns_scope_changed');
+        $binding->fill(['context_hash'=>$this->registry->fingerprint($snapshot),'payload'=>array_replace($binding->payload,
+            ['settings_scope'=>$this->settingsScope($snapshot,$binding->payload['pin']['member_id'])])])->save();
     }
 
     // Recheck the Web-only enrollment policy on submission. A worker can verify
@@ -222,7 +257,7 @@ final class MachineFailoverManagedDns
         MachineFailoverOperatorPermit::requireEnabled();
         $this->registry->actor($admin);
         $pin = $binding->payload['pin'];
-        $allowed = config('machine_failover.member_a_sets')[$binding->service_id] ?? null;
+        $allowed = self::memberAllowance($binding->service_id);
         if (!is_array($allowed) || !MachineIntentJson::same($allowed, MachineFailoverMemberDns::scope($pin)))
             throw new CloudException('managed_dns_scope_changed');
         $row = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $binding->service_id)->first();

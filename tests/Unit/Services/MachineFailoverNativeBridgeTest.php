@@ -59,6 +59,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
     use \Tests\Support\TestsMemberInitialization;
     use \Tests\Support\TestsProviderVisibility;
     use \Tests\Support\TestsHandoverDispatch;
+    use \Tests\Support\TestsServiceEntryDomain;
     use \Tests\Support\TestsUsdo1NativeBindings;
     use \Tests\Support\TestsUsdo1IntegratedExecution;
     private ?int $memberAttemptLimit = null;
@@ -762,6 +763,20 @@ class MachineFailoverNativeBridgeTest extends TestCase
                     return Http::response(['RequestId' => 'fixture-read', 'PageNumber' => 1, 'PageSize' => 50,
                         'TotalCount' => count($rows), 'DomainRecords' => ['Record' => $rows]]);
                 }
+                if ($this->mode === 'entry_domain' && $request['Action'] === 'DescribeDomains')
+                    return Http::response(['TotalCount'=>1,'Domains'=>['Domain'=>[['DomainName'=>'other.test']]]]);
+                if ($this->mode === 'entry_domain' && $request['Action'] === 'DescribeDomainInfo')
+                    return Http::response(['DomainName'=>'other.test','MinTtl'=>1]);
+                if (in_array($this->mode,['entry_domain','entry_lost_ack'],true) && $request['Action'] === 'AddDomainRecord') {
+                    $id = (string)(81000 + ++$this->dnsWrites);
+                    $this->records[$id] = ['RecordId'=>$id,'DomainName'=>$request['DomainName'],'RR'=>$request['RR'],'Type'=>$request['Type'],
+                        'Value'=>$request['Value'],'TTL'=>(int)$request['TTL'],'Line'=>$request['Line'],'Status'=>'ENABLE','Locked'=>false,'Remark'=>''];
+                    return Http::response(['RequestId'=>'fixture-create'] + ($this->mode==='entry_lost_ack' ? [] : ['RecordId'=>$id]));
+                }
+                if ($this->mode === 'entry_domain' && $request['Action'] === 'DeleteDomainRecord') {
+                    unset($this->records[$request['RecordId']]); $this->dnsWrites++;
+                    return Http::response(['RequestId'=>'fixture-delete']);
+                }
                 $this->assertSame('UpdateDomainRecord', $request['Action']); $this->dnsWrites++;
                 $id = $request['RecordId']; foreach (['RR', 'Type', 'Value', 'TTL', 'Line'] as $field) $this->records[$id][$field] = $request[$field];
                 if ($this->duringDnsWrite) ($this->duringDnsWrite)();
@@ -775,6 +790,15 @@ class MachineFailoverNativeBridgeTest extends TestCase
                     $rows = array_values(array_filter($this->records, fn ($row) => $hostname === null || $row['name'] === $hostname));
                     return Http::response(['success' => true, 'result' => $rows,
                         'result_info' => ['total_pages' => 1, 'total_count' => count($rows), 'page' => 1, 'per_page' => 50]]);
+                }
+                if ($this->mode==='entry_domain' && $request->method()==='POST') {
+                    $id=md5('fixture-entry-domain-'.++$this->dnsWrites);
+                    $this->records[$id]=['id'=>$id,'locked'=>false]+$request->data();
+                    return Http::response(['success'=>true,'result'=>$this->records[$id]]);
+                }
+                if ($this->mode==='entry_domain' && $request->method()==='DELETE') {
+                    $id=basename(parse_url($url, PHP_URL_PATH)); unset($this->records[$id]); $this->dnsWrites++;
+                    return Http::response(['success'=>true,'result'=>['id'=>$id]]);
                 }
                 $this->assertSame('PATCH', $request->method()); $this->dnsWrites++;
                 $id = basename(parse_url($url, PHP_URL_PATH)); $this->records[$id] = array_replace($this->records[$id], $request->data());

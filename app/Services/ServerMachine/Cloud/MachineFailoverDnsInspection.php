@@ -22,16 +22,16 @@ final class MachineFailoverDnsInspection
     public function __construct(private MachineFailoverDnsRegistry $dns, private MachineFailoverServiceRegistry $services,
         private DnsProviderClient $provider, private MachineDnsRecordSetInspector $inspector, private MachineAddressInventory $addresses) {}
 
-    public function inspect(int $service, int $revision, int $setId, int $setRevision, int $admin): array
+    public function inspect(int $service, int $revision, int $setId, int $setRevision, int $admin, bool $requireEnrolledAnchor = false): array
     {
-        [$context, $credential] = $this->scope($service, $revision, $setId, $setRevision, $admin);
+        [$context, $credential] = $this->scope($service, $revision, $setId, $setRevision, $admin, $requireEnrolledAnchor);
         $before = $this->expected($context['members']);
         try {
             $records = $this->provider->inspectRecordSet($credential, $context['set']);
         } catch (DnsException) {
             throw new CloudException('dns_inventory_unconfirmed');
         }
-        [$current] = $this->scope($service, $revision, $setId, $setRevision, $admin);
+        [$current] = $this->scope($service, $revision, $setId, $setRevision, $admin, $requireEnrolledAnchor);
         if ($current !== $context) throw new CloudException('config_changed');
         $after = $this->expected($current['members']); $addresses = []; $tasks = [];
         // A changed or expired address observation cannot confirm a provider record.
@@ -83,7 +83,7 @@ final class MachineFailoverDnsInspection
         if ($ledger) $report['ipv6_rows'] = array_values($ledger);
     }
 
-    private function scope(int $service, int $revision, int $setId, int $setRevision, int $admin): array
+    private function scope(int $service, int $revision, int $setId, int $setRevision, int $admin, bool $requireEnrolledAnchor): array
     {
         $this->services->actor($admin);
         if (!$this->dns->available()) throw new CloudException('migration_required');
@@ -103,6 +103,15 @@ final class MachineFailoverDnsInspection
         }
         $ids = $slots->pluck('member_id')->unique()->all();
         $publications = MachineMemberAInspection::scope($set);
+        if ($requireEnrolledAnchor && $publications === null) {
+            $binding = app(MachineFailoverManagedDns::class)->find($service);
+            $pin = $binding?->payload['pin'] ?? [];
+            if (($pin['set_id'] ?? null) !== $setId || $pin['set_revision'] !== $setRevision || $pin['hostname'] !== $set->hostname
+                || $pin['credential_id'] !== $credential->id || $pin['credential_revision'] !== $credential->revision
+                || !MachineFailoverMemberDns::matchesProvider($pin,$set->provider,$set->zone))
+                throw new CloudException('managed_dns_scope_changed');
+            $publications = ['pin'=>$pin,'peers'=>[],'anchor_ttl'=>$binding->payload['publication_ttl'] ?? $pin['ttl']];
+        }
         if ($publications !== null) {
             if ($slots->count() !== 1 && empty($publications['explicit'])) throw new CloudException('member_dns_scope_changed');
             $anchor = $slots->first(fn ($s) => $s->member_id === $publications['pin']['member_id'] && $s->type === 'A' && $s->line === 'default');

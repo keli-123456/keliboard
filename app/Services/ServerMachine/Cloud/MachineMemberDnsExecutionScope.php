@@ -55,7 +55,7 @@ final class MachineMemberDnsExecutionScope
         if (!isset($scope['owners'][$member->id]) || $member->id === $snapshot['members'][0]['id']
             || $member->service_id !== $snapshot['service']['id']) return false;
         $pin = app(MachineFailoverManagedDns::class)->find($member->service_id)?->payload['pin'] ?? [];
-        $allowed = config('machine_failover.member_a_sets')[$member->service_id] ?? null;
+        $allowed = MachineFailoverManagedDns::memberAllowance($member->service_id);
         if (!$pin || !is_array($allowed) || !MachineIntentJson::same(MachineFailoverMemberDns::scope($pin),$allowed)) return false;
         return $ids === array_column(array_filter($set['slots'], fn ($s) => $s['member_id'] === $member->id),'id');
     }

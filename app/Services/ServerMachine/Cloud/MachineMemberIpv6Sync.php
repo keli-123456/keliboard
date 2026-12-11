@@ -316,7 +316,7 @@ final class MachineMemberIpv6Sync
         }
     }
 
-    private function marker(DnsSet $set,int $member): string
+    public function marker(DnsSet $set,int $member): string
     {
         $scope = self::settings($set->id)->first()->marker_scope ?? self::scope($set);
         return 'keli-set-'.substr(hash('sha256',$scope.':AAAA:'.$member),0,48);
