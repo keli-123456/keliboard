@@ -107,7 +107,7 @@ class MachineRiskAnalysis
         if (!$service->current($event, $investigation)) return 'context_changed';
         if ($investigation->deadline_at <= time() || ($investigation->ai_deadline_at ?? 0) <= time()) return 'queue_expired';
         $machine = ServerMachine::query()->find($event->machine_id);
-        $observation = $service->withFailureSamples($event, $investigation, $service->observation($machine));
+        $observation = $service->withFailureSamples($event, $investigation, $service->observation($machine, $event));
         if ($investigation->ai_origin !== 'automatic') return null;
         if ($event->status !== 'open') return 'probe_recovered';
         if (($observation['probe']['checked_at'] ?? 0) < ($investigation->last_probe_at ?? 0)) return 'probe_not_fresh';

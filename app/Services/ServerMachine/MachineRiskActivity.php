@@ -38,6 +38,19 @@ class MachineRiskActivity
             if ($applied['users'] === []) $applied = null;
         }
         $key = $this->key($machineId, $nodeId);
+        $this->append($key, $users, $sample, $at, $now, $verified, $applied);
+        if ($installation !== null) {
+            $this->append($key . ':' . self::installationRef($machineId, $installation), $users, $sample, $at, $now, $verified, $applied);
+        }
+    }
+
+    public static function installationRef(int $machineId, string $installation): string
+    {
+        return hash_hmac('sha256', $machineId . ':' . $installation, (string) config('app.key'));
+    }
+
+    private function append(string $key, array $users, array $sample, int $at, int $now, bool $verified, ?array $applied): void
+    {
         Cache::lock($key . ':lock', 3)->get(function () use ($key, $users, $sample, $at, $now, $verified, $applied): void {
             $state = json_decode((string) Cache::get($key, '{}'), true) ?: [];
             if ($at <= (int) ($state['latest_at'] ?? 0)) return;
@@ -73,7 +86,7 @@ class MachineRiskActivity
         return isset($state['samples'][0]['at']) ? (int) $state['samples'][0]['at'] - 1 : (int) ($state['latest_at'] ?? time());
     }
 
-    public function forMachine(int $machineId, int $detectedAt, int $windowSeconds = 1800, ?int $failureAt = null, int $failureWindow = 300): array
+    public function forMachine(int $machineId, int $detectedAt, int $windowSeconds = 1800, ?int $failureAt = null, int $failureWindow = 300, ?string $installationRef = null): array
     {
         $windowSeconds = max(1, min(1800, $windowSeconds));
         $from = $failureAt === null ? $detectedAt - $windowSeconds : $failureAt - $failureWindow;
@@ -83,7 +96,8 @@ class MachineRiskActivity
         $actionCoverage = $failureAt !== null && $nodes->isNotEmpty() && !$capped;
         foreach ($nodes->take(32) as $node) {
             $nextVerified = $failureAt;
-            $state = json_decode((string) Cache::get($this->key($machineId, (int) $node->id), '{}'), true) ?: [];
+            $key = $this->key($machineId, (int) $node->id) . ($installationRef === null ? '' : ':' . $installationRef);
+            $state = json_decode((string) Cache::get($key, '{}'), true) ?: [];
             $capped = $capped || $this->truncatedThrough($state) >= $from;
             foreach (array_reverse((array) ($state['samples'] ?? [])) as $row) {
                 $at = (int) ($row['at'] ?? 0);

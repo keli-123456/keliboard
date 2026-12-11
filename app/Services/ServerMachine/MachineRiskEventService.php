@@ -21,26 +21,30 @@ class MachineRiskEventService
     }
 
     /** Cache-only edge detection on the existing report path. No model/SQL writes. */
-    public function observe(ServerMachine $machine): void
+    public function observe(ServerMachine $machine, ?array $report, ?string $installation = null, array $status = []): void
     {
-        if (!$machine->is_active || !config('app.key')) return;
+        if ($report === null || isset($report['candidate_session']) || !$machine->is_active || !config('app.key')) return;
+        if ($installation !== null && !\App\Services\Node\NodeReportSource::installation($installation)) return;
         try { $policy = app(MachineRiskSettings::class)->snapshot(); }
         catch (\Throwable) { return; }
         if ($policy['settings']['enabled'] !== true) return;
-        $snapshot = app(MachineTelemetryService::class)->snapshot($machine);
-        $probe = $snapshot['entry_probe'];
-        if (!is_int($probe['checked_at'] ?? null) || ($probe['valid_until'] ?? 0) < time()) return;
-        $config = app(MachineEntryProbe::class)->configuration();
+        $validator = app(MachineEntryProbe::class);
+        $config = $validator->configuration();
+        if (!$config['enabled'] || ($report['revision'] ?? null) !== $config['revision']) return;
+        $now = time();
+        $probe = $validator->snapshot(['entry_probe' => $report, 'updated_at' => $now], $now, includeToolError: $installation !== null);
+        if (!is_int($probe['checked_at'] ?? null) || ($probe['valid_until'] ?? 0) < $now) return;
         $revision = $config['revision'];
         $policyRevision = $policy['revision'];
         $authority = $this->authority($machine);
-        $scope = $authority . ':' . $revision;
+        $ref = $installation === null ? null : MachineRiskActivity::installationRef((int) $machine->id, $installation);
+        $scope = $authority . ':' . $revision . ($ref === null ? '' : ':' . $ref);
         $key = 'machine_risk:edge:v2:' . $scope;
-        Cache::lock($key . ':lock', 3)->get(function () use ($key, $scope, $probe, $revision, $policyRevision, $authority, $machine, $config): void {
+        Cache::lock($key . ':lock', 3)->get(function () use ($key, $scope, $probe, $revision, $policyRevision, $authority, $machine, $config, $ref, $status, $now): void {
             // Probe continuity is independent of the policy that authorizes an event.
             $legacy = 'machine_risk:edge:' . $scope . ':';
             $priorKeys = [$legacy . $policyRevision, $legacy . ($policyRevision - 1)];
-            $keys = [$key, ...$priorKeys];
+            $keys = $ref === null ? [$key, ...$priorKeys] : [$key];
             $states = Cache::many($keys);
             // A compatible rollback can have advanced the legacy key after v2 stopped writing.
             $state = MachineRiskContinuity::newest(...array_map(fn ($cacheKey) => $states[$cacheKey] ?? null, $keys));
@@ -55,7 +59,8 @@ class MachineRiskEventService
                 $state['failure_rounds'] = 0; unset($state['first_failure_at']);
             }
             $state['last_checked_at'] = $at;
-            if ($probe['status'] === 'reachable') {
+            $complete = $probe['unknown_targets'] === 0;
+            if ($probe['status'] === 'reachable' && ($ref === null || $complete)) {
                 if (isset($state['episode'])) RecordMachineRiskEventJob::dispatch($state['episode'], $at);
                 $state = ['last_checked_at' => $at, 'last_reachable_at' => $at, 'failure_rounds' => 0,
                     'last_event_at' => $state['last_event_at'] ?? null];
@@ -64,7 +69,7 @@ class MachineRiskEventService
                 $state['first_failure_at'] ??= $at;
                 $state['failure_rounds'] = min(2, ($state['failure_rounds'] ?? 0) + 1);
                 $confirmed = ($probe['consecutive_failures'] ?? $state['failure_rounds']) >= 2;
-                if ($confirmed && !isset($state['episode']) && $at - (int) ($state['last_event_at'] ?? 0) >= 300) {
+                if ($confirmed && ($ref === null || $state['failure_rounds'] >= 2) && !isset($state['episode']) && $at - (int) ($state['last_event_at'] ?? 0) >= 300) {
                     $lastReachable = $state['last_reachable_at'] ?? null;
                     if (!is_int($lastReachable) || $lastReachable >= $state['first_failure_at']
                         || $state['first_failure_at'] - $lastReachable > MachineRiskOverlap::MAX_BASELINE_AGE) $lastReachable = null;
@@ -72,7 +77,8 @@ class MachineRiskEventService
                         'detected_at' => $at, 'first_failure_at' => $state['first_failure_at'],
                         'last_reachable_at' => $lastReachable,
                         'probe' => array_intersect_key($probe, array_flip(['status', 'checked_at', 'configured_targets', 'reachable_targets', 'unreachable_targets', 'unknown_targets', 'consecutive_failures']))];
-                    $episode['episode_key'] = hash('sha256', $authority . ':' . $revision . ':' . $at);
+                    if ($ref !== null) $episode['installation_ref'] = $ref;
+                    $episode['episode_key'] = hash('sha256', $scope . ':' . $at);
                     RecordMachineRiskEventJob::dispatch($episode);
                     $state['episode'] = $episode;
                     $state['last_event_at'] = $at;
@@ -81,8 +87,42 @@ class MachineRiskEventService
                 // A tool error or incomplete round breaks failure confirmation, not an open incident.
                 $state['failure_rounds'] = 0; unset($state['first_failure_at']);
             }
-            Cache::put($key, $state, 21600);
+            if ($ref !== null) {
+                $state['probe'] = array_intersect_key($probe, array_flip(['status', 'checked_at', 'valid_until',
+                    'configured_targets', 'reachable_targets', 'unreachable_targets', 'unknown_targets', 'consecutive_failures']));
+                if (!$complete || ($probe['status'] === 'suspected_blocked' && $state['failure_rounds'] < 2)) {
+                    $state['probe']['status'] = 'unknown';
+                }
+                $state['received_at'] = $now;
+                $state['resources'] = [];
+                foreach (['cpu', 'mem.total', 'mem.used', 'uptime'] as $field) {
+                    $value = data_get($status, $field);
+                    if (is_numeric($value) && is_finite((float) $value)) data_set($state['resources'], $field, $value + 0);
+                }
+            }
+            // Keep the open event link across an offline period, not the validity of its last probe.
+            Cache::put($key, $state, $ref !== null && isset($state['episode']) ? 7 * 86400 : 21600);
         });
+    }
+
+    public function snapshotForEvent(ServerMachine $machine, MachineRiskEvent $event): array
+    {
+        $unknown = ['entry_probe' => ['status' => 'unknown', 'checked_at' => null, 'valid_until' => null],
+            'load_status' => [], 'telemetry' => ['received_at' => null, 'state' => 'never']];
+        if (!$machine->is_active || !hash_equals($this->authority($machine), $event->authority_hash)
+            || $event->probe_revision !== app(MachineEntryProbe::class)->configuration()['revision']) return $unknown;
+        $ref = $event->evidence['collection_context']['installation_ref'] ?? null;
+        if ($ref === null) {
+            if (app(MachineIdentityGuard::class)->conflicted((int) $machine->id)) return $unknown;
+            $snapshot = app(MachineTelemetryService::class)->snapshot($machine);
+            return isset($snapshot['load_status']['entry_probe_installation_id']) ? $unknown : $snapshot;
+        }
+        if (!is_string($ref) || !preg_match('/^[a-f0-9]{64}$/D', $ref)) return $unknown;
+        $state = Cache::get('machine_risk:edge:v2:' . $event->authority_hash . ':' . $event->probe_revision . ':' . $ref);
+        if (($state['probe']['valid_until'] ?? 0) < time()) return $unknown;
+        $age = time() - $state['received_at'];
+        return ['entry_probe' => $state['probe'], 'load_status' => $state['resources'],
+            'telemetry' => ['received_at' => $state['received_at'], 'state' => $age <= 90 ? 'fresh' : ($age <= 300 ? 'delayed' : 'stale')]];
     }
 
     public function persist(array $episode, ?int $recoveredAt = null): ?MachineRiskEvent
@@ -141,9 +181,15 @@ class MachineRiskEventService
     private function evidence(ServerMachine $machine, array $episode, int $failureWindow): array
     {
         $failureAt = MachineRiskOverlap::onset($episode);
-        $activity = app(MachineRiskActivity::class)->forMachine((int) $machine->id, $episode['detected_at'], failureAt: $failureAt, failureWindow: $failureWindow);
+        $activity = app(MachineRiskActivity::class)->forMachine((int) $machine->id, $episode['detected_at'], failureAt: $failureAt,
+            failureWindow: $failureWindow, installationRef: $episode['installation_ref'] ?? null);
         $candidates = $activity['users']; unset($activity['users']);
         $nodes = $activity['nodes']; unset($activity['nodes']);
+        // A render receipt identifies a panel node, not the Agent that handled traffic.
+        // Null preserves legacy machine-wide context; an empty scope must never fall back to it.
+        $renderScope = isset($episode['installation_ref']) ? [] : null;
+        if ($renderScope !== null && $failureAt === null) $candidates = [];
+        $subscriptionUntil = $renderScope !== null && $failureAt !== null ? $failureAt - 1 : $episode['detected_at'];
         uasort($candidates, fn ($a, $b) => !empty($b['failure_window_by_node']) <=> !empty($a['failure_window_by_node']) ?: $b['last_at'] <=> $a['last_at']);
         $users = [];
         $accounts = User::query()->whereIn('id', array_slice(array_keys($candidates), 0, 128))
@@ -158,9 +204,14 @@ class MachineRiskEventService
             $eligible++;
             if (count($users) >= 20) continue;
             $failureSamples = array_intersect_key($row['failure_window_by_node'] ?? [], array_fill_keys($authorized, true));
+            $observedNodes = array_fill_keys(array_keys($failureSamples), true);
             usort($failureSamples, fn ($a, $b) => $b['at'] <=> $a['at']);
             $failureSample = $failureSamples[0] ?? [];
             $ref = substr(hash_hmac('sha256', $episode['episode_key'] . ':' . $user->id, (string) config('app.key')), 0, 16);
+            if ($renderScope !== null && $observedNodes !== []) {
+                $renderScope[(int) $user->id] = ['ref' => $ref, 'nodes' => $observedNodes,
+                    'credential' => app(SubscriptionAiBehaviorService::class)->credential($user)];
+            }
             $users[] = ['ref' => $ref, 'user_id' => (int) $user->id, 'site_id' => (int) ($user->site_id ?? 0),
                 'identity_epoch' => app(MachineRiskComparison::class)->identity($user),
                 'activity' => array_diff_key($row, ['node_ids' => true, 'failure_window_by_node' => true]),
@@ -168,7 +219,7 @@ class MachineRiskEventService
                 'failure_window_node_sync' => $failureSample['node_sync'] ?? null,
                 'within_5_seconds' => $row['last_at'] >= $episode['detected_at'] - 5,
                 'within_5_minutes' => $row['last_at'] >= $episode['detected_at'] - 300,
-                'subscription' => $this->subscription($user, array_values($authorized), $episode['detected_at'])];
+                'subscription' => $this->subscription($user, array_values($authorized), $subscriptionUntil)];
         }
         $activity['related_users_lower_bound'] = $eligible;
         $activity['users_included'] = count($users);
@@ -178,11 +229,11 @@ class MachineRiskEventService
         $priorityReview = $comparison['priority_review'] ?? null;
         unset($comparison['priority_review']);
         return ['mode' => 'observe_only', 'kind' => 'outbound_probe_failure', 'probe' => $episode['probe'],
-            'collection_context' => ['schema' => 1, 'policy_revision' => $episode['policy_revision']],
+            'collection_context' => ['schema' => 1, 'policy_revision' => $episode['policy_revision']] + array_intersect_key($episode, ['installation_ref' => true]),
             'activity' => $activity, 'users' => $users,
             'comparison' => $comparison,
             'priority_review' => $priorityReview,
-            'subscription_generation' => app(SubscriptionRenderEvidence::class)->forMachine((int) $machine->id, $episode['detected_at'], $episode['episode_key']),
+            'subscription_generation' => app(SubscriptionRenderEvidence::class)->forMachine((int) $machine->id, $subscriptionUntil, $episode['episode_key'], $renderScope),
             'entry_security' => app(MachineEntryProtection::class)->snapshot((array) $machine->load_status, time()),
             'limits' => ['outbound_icmp_is_not_independent_censorship_proof', 'connection_start_times_not_collected',
                 'online_samples_may_arrive_late_or_be_missing', 'no_account_causality_from_time_correlation',

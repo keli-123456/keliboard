@@ -39,9 +39,10 @@ class MachineRiskInvestigationService
             && $event->probe_revision === app(MachineEntryProbe::class)->configuration()['revision'];
     }
 
-    public function observation(ServerMachine $machine): array
+    public function observation(ServerMachine $machine, ?MachineRiskEvent $event = null): array
     {
-        $snapshot = app(MachineTelemetryService::class)->snapshot($machine);
+        $snapshot = $event === null ? app(MachineTelemetryService::class)->snapshot($machine)
+            : app(MachineRiskEventService::class)->snapshotForEvent($machine, $event);
         $probe = array_intersect_key($snapshot['entry_probe'], array_flip(['status', 'checked_at', 'valid_until', 'configured_targets',
             'reachable_targets', 'unreachable_targets', 'unknown_targets', 'consecutive_failures']));
         $number = static fn($value, $max) => is_numeric($value) && !is_bool($value) && is_finite((float) $value)
@@ -114,11 +115,11 @@ class MachineRiskInvestigationService
         $rows = MachineRiskInvestigation::query()->with('event')->whereIn('state', self::ACTIVE)
             ->where('next_check_at', '<=', time())->orderBy('next_check_at')->limit(100)->get();
         $machines = ServerMachine::query()->whereIn('id', $rows->pluck('event.machine_id')->filter()->unique())->get()->keyBy('id');
-        $observations = []; $checked = 0; $recovered = 0;
+        $checked = 0; $recovered = 0;
         foreach ($rows as $candidate) {
             $machine = $candidate->event ? $machines->get($candidate->event->machine_id) : null;
-            if ($machine && !isset($observations[$machine->id])) $observations[$machine->id] = $this->observation($machine);
-            $result = DB::transaction(function () use ($candidate, $machine, &$observations): ?array {
+            $sample = $machine ? $this->observation($machine, $candidate->event) : null;
+            $result = DB::transaction(function () use ($candidate, $machine, $sample): ?array {
                 $policy = DB::table('v2_machine_risk_policy')->where('id', 1)->lockForUpdate()->first();
                 $event = MachineRiskEvent::query()->lockForUpdate()->find($candidate->event_id);
                 $currentMachine = $event ? ServerMachine::query()->lockForUpdate()->find($event->machine_id) : null;
@@ -131,10 +132,11 @@ class MachineRiskInvestigationService
                     $row->state = 'expired'; $this->cancel($event, $row, 'queue_expired');
                 } else {
                     if ($event->ai_status === 'waiting' && ($row->ai_deadline_at ?? 0) <= time()) $this->cancel($event, $row, 'queue_expired');
-                    $observation = $this->withFailureSamples($event, $row, $observations[$machine->id]); $probe = $observation['probe'];
+                    $observation = $this->withFailureSamples($event, $row, $sample); $probe = $observation['probe'];
                     if (($probe['checked_at'] ?? 0) < ($row->last_probe_at ?? 0)) $observation['fresh_probe'] = false;
                     $row->observation = $observation;
-                    if (!$observation['fresh_probe'] || ($probe['checked_at'] ?? 0) < $event->detected_at) {
+                    if (!$observation['fresh_probe'] || ($probe['checked_at'] ?? 0) < $event->detected_at
+                        || ($probe['status'] === 'reachable' && $probe['checked_at'] <= $event->detected_at)) {
                         $row->state = 'awaiting_telemetry'; $row->recovery_samples = 0;
                     } elseif ($probe['status'] === 'reachable') {
                         if ($event->recovered_at === null) { $event->forceFill(['status' => 'recovered', 'recovered_at' => $probe['checked_at']])->save(); $firstRecovery = true; }

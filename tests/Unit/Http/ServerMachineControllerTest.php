@@ -2389,6 +2389,46 @@ final class ServerMachineControllerTest extends TestCase
         $this->assertSame('instance_release_changed', $machine->fresh()->upgrade_state['error']);
     }
 
+    public function test_shared_status_and_telemetry_contribute_only_the_reporting_installations_actual_probe(): void
+    {
+        $this->bindSettings(['server_entry_probe_enable' => true, 'server_entry_probe_targets' => ['223.5.5.5'], 'server_entry_probe_interval' => 5]);
+        config(['app.key' => 'local-risk-test']);
+        (require base_path('database/migrations/2026_11_03_000001_create_machine_risk_events.php'))->up();
+        (require base_path('database/migrations/2026_11_03_000003_create_machine_risk_investigations.php'))->up();
+        app()->instance(\Illuminate\Contracts\Bus\Dispatcher::class, new \Illuminate\Bus\Dispatcher(app()));
+        \Illuminate\Support\Facades\Bus::fake();
+        $policy = app(\App\Services\ServerMachine\MachineRiskSettings::class);
+        $policy->save(array_replace($policy::DEFAULTS, ['enabled' => true]), $policy->snapshot()['revision'], 1, true);
+        $machine = ServerMachine::create(['name' => 'shared', 'token' => 'synthetic', 'is_active' => true]);
+        $controller = new MachineController(); $at = time() - 15;
+        $first = str_repeat('a', 32); $second = str_repeat('b', 32);
+        $sequence = 0;
+        $post = function ($route, $id, $probe) use ($machine, $controller, &$sequence) {
+            $input = $this->telemetryInput($machine);
+            $input['sequence'] = ++$sequence;
+            if ($route === 'telemetry') $input['entry_probe'] = $probe;
+            else $input['status']['entry_probe'] = $probe;
+            return $controller->$route(Request::create('/', 'POST', $input, [], [], $id ? ['HTTP_X_KELI_INSTANCE_ID' => $id] : []))->getData(true);
+        };
+        $good = $this->probeReport($at); $bad = $this->probeReport($at + 4, ['unreachable'], 2);
+        $post('status', $first, $good);
+        $this->assertTrue($post('status', $second, $good)['identity_conflict']);
+        $post('telemetry', $second, $bad);
+        $post('status', $second, $bad); // Same round via the slower report path.
+        $post('status', null, $this->probeReport($at + 7, ['unreachable'], 2));
+        $post('telemetry', $first, $bad);
+        $post('telemetry', $second, null);
+        \Illuminate\Support\Facades\Bus::assertNothingDispatched();
+        $post('status', $second, $this->probeReport($at + 10, ['unreachable'], 2));
+        $post('status', $first, $this->probeReport($at + 11));
+        \Illuminate\Support\Facades\Bus::assertDispatchedTimes(\App\Jobs\RecordMachineRiskEventJob::class, 1);
+        $post('telemetry', $second, $this->probeReport($at + 12));
+        $jobs = \Illuminate\Support\Facades\Bus::dispatched(\App\Jobs\RecordMachineRiskEventJob::class);
+        $this->assertCount(2, $jobs);
+        $this->assertSame($jobs->first()->episode['episode_key'], $jobs->last()->episode['episode_key']);
+        $this->assertSame($at + 12, $jobs->last()->recoveredAt);
+    }
+
     public function test_shared_machine_reports_keep_probe_resources_and_rates_isolated_without_unlocking_controls(): void
     {
         $this->bindSettings(['server_entry_probe_enable' => true, 'server_entry_probe_targets' => ['223.5.5.5'], 'server_entry_probe_interval' => 5]);

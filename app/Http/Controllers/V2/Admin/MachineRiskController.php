@@ -174,7 +174,7 @@ class MachineRiskController extends Controller
         $result['investigation'] = $event->investigation?->toArray();
         if ($event->investigation) $result['context_current'] = $result['context_current']
             && $event->investigation->policy_revision === app(MachineRiskSettings::class)->snapshot()['revision'];
-        $result['probe_current'] = $machine ? array_intersect_key(app(\App\Services\ServerMachine\MachineTelemetryService::class)->snapshot($machine)['entry_probe'],
+        $result['probe_current'] = $machine ? array_intersect_key(app(\App\Services\ServerMachine\MachineRiskEventService::class)->snapshotForEvent($machine, $event)['entry_probe'],
             array_flip(['status', 'checked_at', 'valid_until'])) : null;
         if ($detail) {
             $result['uuid_review_available'] = $event->review_verdict !== 'false_positive'

@@ -71,14 +71,168 @@ final class MachineRiskTest extends TestCase
         $policy->save(array_replace(MachineRiskSettings::DEFAULTS, ['enabled' => true], $overrides), $policy->snapshot()['revision'], 1, true);
     }
 
-    private function report(int $at, array $states, ?int $failures = 2, ?string $revision = null): void
+    private function report(int $at, array $states, ?int $failures = 2, ?string $revision = null, ?string $installation = null): void
     {
         $config = app(MachineEntryProbe::class)->configuration();
         $probe = ['schema' => 1, 'revision' => $revision ?? $config['revision'], 'checked_at' => $at, 'state' => 'ready',
             'targets' => array_map(fn ($target, $state) => ['id' => $target['id'], 'status' => $state], $config['targets'], $states)];
         if ($failures !== null) $probe['consecutive_failures'] = $failures;
-        $this->machine->forceFill(['load_status' => ['updated_at' => time(), 'entry_probe' => $probe]])->save();
-        app(MachineRiskEventService::class)->observe($this->machine);
+        $this->machine->forceFill(['load_status' => ['updated_at' => time(), 'entry_probe' => $probe, 'entry_probe_installation_id' => $installation]])->save();
+        app(MachineRiskEventService::class)->observe($this->machine, $probe, $installation);
+    }
+
+    public function test_shared_machine_17_members_123_and_1231_only_open_and_recover_their_own_events(): void
+    {
+        $this->enable();
+        $this->machine->forceFill(['id' => 17])->save();
+        $member123 = str_repeat('a', 32); $member1231 = str_repeat('b', 32);
+        $fail = ['unreachable', 'unreachable']; $ok = ['reachable', 'unreachable'];
+        $at = time() - 24; $risk = app(MachineRiskEventService::class);
+        $loop = app(MachineRiskInvestigationService::class);
+        foreach ([$member123, $member1231] as $id) $this->report($at, $ok, 0, installation: $id);
+        foreach ([$member123, $member1231, $member123] as $id) $this->report($at + 4, $fail, 2, installation: $id);
+        Bus::assertNothingDispatched();
+        $this->report($at + 8, $fail, 2, str_repeat('0', 64), $member123);
+        $risk->observe($this->machine, null, $member1231);
+        Bus::assertNothingDispatched();
+        foreach ([$member123, $member1231] as $id) $this->report($at + 10, $fail, 2, installation: $id);
+        Bus::assertDispatchedTimes(RecordMachineRiskEventJob::class, 2);
+        [$ea, $eb] = Bus::dispatched(RecordMachineRiskEventJob::class)->map(fn ($j) => $risk->persist($j->episode))->all();
+        $this->assertNotSame($ea->id, $eb->id);
+        $this->assertSame(17, $eb->machine_id);
+        $this->assertSame($at, $ea->last_reachable_at);
+        $this->assertSame($at + 4, $eb->first_failure_at);
+        // Partial, stale, out-of-order and missing probes must not close either event.
+        $this->report($at + 13, ['reachable', 'error'], 0, installation: $member1231);
+        $this->report($at + 9, $ok, 0, installation: $member1231);
+        $this->report($at - 300, $ok, 0, installation: $member1231);
+        Bus::assertDispatchedTimes(RecordMachineRiskEventJob::class, 2);
+        $this->report($at + 16, $ok, 0, installation: $member123);
+        $this->report($at + 16, $ok, 0, installation: $member123);
+        Bus::assertDispatchedTimes(RecordMachineRiskEventJob::class, 3);
+        $this->assertSame($ea->episode_key, Bus::dispatched(RecordMachineRiskEventJob::class)->last()->episode['episode_key']);
+        // Leave the recovery job pending; the scheduler must independently read the right source.
+        $loop->advance();
+        $this->assertSame($at + 16, $ea->fresh()->recovered_at);
+        $this->assertNull($eb->fresh()->recovered_at);
+        $this->assertSame('unknown', $risk->snapshotForEvent($this->machine, $eb)['entry_probe']['status']);
+        $risk->observe($this->machine, null, $member1231);
+        $this->report($at + 20, $ok, 0, installation: $member1231);
+        $job = Bus::dispatched(RecordMachineRiskEventJob::class)->last();
+        $this->assertSame($eb->episode_key, $job->episode['episode_key']);
+        $job->handle($risk); $job->handle($risk);
+        $this->assertSame($at + 20, $eb->fresh()->recovered_at);
+        $this->assertSame(2, MachineRiskEvent::count());
+    }
+
+    public function test_stale_scoped_sample_and_replay_cannot_recover_from_a_healthy_machine_snapshot(): void
+    {
+        $this->enable(); $a = str_repeat('a', 32); $b = str_repeat('b', 32); $at = time() - 12;
+        $risk = app(MachineRiskEventService::class);
+        $this->report($at, ['unreachable', 'unreachable'], 1, installation: $a);
+        $this->report($at + 4, ['unreachable', 'unreachable'], 2, installation: $a);
+        $episode = Bus::dispatched(RecordMachineRiskEventJob::class)->sole()->episode;
+        $event = $risk->persist($episode);
+        $key = 'machine_risk:edge:v2:' . $episode['authority_hash'] . ':' . $episode['probe_revision'] . ':' . $episode['installation_ref'];
+        $expired = Cache::get($key); $expired['probe']['valid_until'] = time() - 1;
+        Cache::put($key, $expired, 60);
+        $this->report($at + 4, ['unreachable', 'unreachable'], 2, installation: $a);
+        $this->report($at + 8, ['reachable', 'reachable'], 0, installation: $b);
+        $this->assertSame($expired, Cache::get($key));
+        $this->assertSame('unknown', $risk->snapshotForEvent($this->machine, $event)['entry_probe']['status']);
+        app(MachineRiskInvestigationService::class)->advance();
+        $this->assertNull($event->fresh()->recovered_at);
+        Bus::assertDispatchedTimes(RecordMachineRiskEventJob::class, 1);
+    }
+
+    public function test_installation_requires_new_rounds_after_a_config_change_or_tool_error(): void
+    {
+        $this->enable(); $id = str_repeat('c', 32); $at = time() - 24; $fail = ['unreachable', 'unreachable'];
+        $risk = app(MachineRiskEventService::class);
+        $this->report($at, $fail, 2, installation: $id);
+        $this->bindTestSettings(['server_entry_probe_enable' => true, 'server_entry_probe_interval' => 6,
+            'server_entry_probe_targets' => ['223.5.5.5', '119.29.29.29']]);
+        $this->report($at + 4, $fail, 2, installation: $id);
+        Bus::assertNothingDispatched();
+        $error = $this->machine->load_status['entry_probe'];
+        $risk->observe($this->machine, array_replace($error, ['state' => 'error', 'checked_at' => $at + 8]), $id);
+        $this->report($at + 12, $fail, 2, installation: $id);
+        Bus::assertNothingDispatched();
+        $this->report($at + 16, $fail, 2, installation: $id);
+        $episode = Bus::dispatched(RecordMachineRiskEventJob::class)->sole()->episode;
+        $this->assertSame($at + 12, $episode['first_failure_at']);
+        $event = $risk->persist($episode);
+        $this->bindTestSettings(['server_entry_probe_enable' => true, 'server_entry_probe_interval' => 5,
+            'server_entry_probe_targets' => ['223.5.5.5', '119.29.29.29']]);
+        $this->report($at + 20, ['reachable', 'reachable'], 0, installation: $id);
+        Bus::assertDispatchedTimes(RecordMachineRiskEventJob::class, 1);
+        $this->assertSame('unknown', $risk->snapshotForEvent($this->machine, $event)['entry_probe']['status']);
+        $this->assertNull($event->fresh()->recovered_at);
+    }
+
+    public function test_scoped_activity_does_not_borrow_sibling_or_unidentified_users_at_the_same_time(): void
+    {
+        $this->enable(); $activity = app(MachineRiskActivity::class); $at = time() - 1;
+        $m = (int) $this->machine->id; $a = str_repeat('a', 32); $b = str_repeat('b', 32);
+        foreach ([[$a, 11], [$b, 22], [null, 33]] as [$id, $user]) {
+            $activity->record('hysteria', $this->node->id, ['users' => [$user => 1]], $at, $m, $id !== null, $id ? "machine:$m:$id" : null);
+        }
+        foreach ([[$a, 11], [$b, 22]] as [$id, $user]) {
+            $rows = $activity->forMachine($m, $at, installationRef: MachineRiskActivity::installationRef($m, $id));
+            $this->assertSame([$user], array_keys($rows['users']));
+        }
+    }
+
+    public function test_installation_incident_links_only_its_observed_accounts_to_matching_subscription_receipts(): void
+    {
+        $this->enable();
+        (require base_path('database/migrations/2026_11_03_000002_create_subscription_render_evidence.php'))->up();
+        $this->machine->forceFill(['id' => 17])->save();
+        $this->node->forceFill(['machine_id' => 17])->save();
+        $sibling = $this->user(['email' => 'sibling@example.test', 'token' => 'sibling']);
+        $actual = $this->user();
+        $pullOnly = $this->user(['email' => 'pull@example.test', 'token' => 'pull']);
+        $nodeOnly = $this->user(['email' => 'node@example.test', 'token' => 'node']);
+        $node = (int) $this->node->id; $at = time() - 24;
+        $a = str_repeat('a', 32); $b = str_repeat('b', 32);
+        $activity = app(MachineRiskActivity::class);
+        foreach ([$a => [$sibling->id => 1], $b => [$actual->id => 1, $nodeOnly->id => 1]] as $installation => $users) {
+            $activity->record('hysteria', $node, ['users' => $users], $at, 17, true, 'machine:17:' . $installation);
+        }
+        $generation = app(\App\Services\ServerMachine\SubscriptionRenderEvidence::class);
+        foreach ([[$actual, $node, $at], [$actual, $node + 99, $at], [$actual, $node, $at + 8],
+            [$sibling, $node, $at], [$pullOnly, $node, $at]] as $i => [$user, $emitted, $when]) {
+            $receipt = ['receipt_key' => hash('sha256', (string) $i), 'user_id' => $user->id, 'site_id' => 2,
+                'credential_hash' => app(SubscriptionAiBehaviorService::class)->credential($user),
+                'policy_revision' => app(MachineRiskSettings::class)->snapshot()['revision'], 'generated_at' => $when,
+                'format' => 'General', 'capped' => false, 'nodes' => [['node_id' => $emitted, 'machine_id' => 17, 'version' => str_repeat('a', 64)]]];
+            $generation->persist($receipt); $generation->persist($receipt);
+        }
+        $this->report($at + 2, ['reachable', 'reachable'], 0, installation: $b);
+        $this->report($at + 8, ['unreachable', 'unreachable'], 1, installation: $b);
+        $this->report($at + 13, ['unreachable', 'unreachable'], 2, installation: $b);
+        $job = Bus::dispatched(RecordMachineRiskEventJob::class)->sole();
+        $risk = app(MachineRiskEventService::class);
+        $event = $risk->persist($job->episode);
+        $eventUsers = array_column($event->evidence['users'], null, 'user_id');
+        $this->assertEqualsCanonicalizing([$actual->id, $nodeOnly->id], array_keys($eventUsers));
+        $render = $event->evidence['subscription_generation'];
+        $this->assertSame([$actual->id], array_column($render['users'], 'user_id'));
+        $this->assertSame($eventUsers[$actual->id]['ref'], $render['users'][0]['ref']);
+        $this->assertSame(1, $render['matched_receipts']);
+        $this->assertSame([$node], array_column($render['users'][0]['versions'], 'node_id'));
+        $this->assertFalse($render['installation_delivery_proven']);
+        $this->assertArrayNotHasKey('credential_action', $event->evidence);
+        $this->assertSame($event->id, $risk->persist($job->episode)->id);
+        $this->assertSame('private-sub-token', $actual->fresh()->token);
+
+        // The sibling has a real outage too, but no reachable baseline for a new failure window.
+        $this->report($at + 15, ['unreachable', 'unreachable'], 1, installation: $a);
+        $this->report($at + 20, ['unreachable', 'unreachable'], 2, installation: $a);
+        $withoutBaseline = $risk->persist(Bus::dispatched(RecordMachineRiskEventJob::class)->last()->episode)->evidence;
+        $this->assertSame([], $withoutBaseline['users']);
+        $this->assertSame('no_scoped_activity', $withoutBaseline['subscription_generation']['state']);
+        $this->assertSame([], $withoutBaseline['subscription_generation']['users']);
     }
 
     private function episode(): array

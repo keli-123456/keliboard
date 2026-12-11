@@ -98,22 +98,34 @@ class SubscriptionRenderEvidence
         ])) + ['nodes' => json_encode($nodes, JSON_THROW_ON_ERROR), 'persisted_at' => time()]);
     }
 
-    public function forMachine(int $machineId, int $at, string $episode): array
+    /** A non-null scope contains only account/node pairs sampled on this installation before failure. */
+    public function forMachine(int $machineId, int $at, string $episode, ?array $accountScope = null): array
     {
         $result = ['source' => 'successful_server_side_generation', 'client_receipt_proven' => false,
             'configuration_fingerprint_kind' => 'node_export_input_not_runtime_ack',
             'lower_bounds_only' => true, 'window_seconds' => 1800, 'retention_seconds' => self::RETENTION,
             'global_budget_per_minute' => self::PER_MINUTE, 'rows_inspected' => 0, 'matched_receipts' => 0,
             'excluded_identity_rows' => 0, 'capped' => false, 'users' => []];
+        if ($accountScope !== null) {
+            $result['scope'] = 'observed_installation_accounts_and_nodes';
+            $result['installation_delivery_proven'] = false;
+            if ($accountScope === []) return $result + ['state' => 'no_scoped_activity'];
+        }
         if (!Schema::hasTable(self::TABLE)) return $result + ['state' => 'unavailable'];
         $policy = app(MachineRiskSettings::class)->snapshot();
         $rows = DB::table(self::TABLE)->where('policy_revision', $policy['revision'])
+            ->when($accountScope !== null, fn ($query) => $query->whereIn('user_id', array_keys($accountScope)))
             ->whereBetween('generated_at', [$at - 1800, $at])->orderByDesc('generated_at')->orderByDesc('id')->limit(1001)->get();
         $result['capped'] = $rows->count() > 1000;
         $matched = [];
         foreach ($rows->take(1000) as $row) {
             $result['rows_inspected']++;
-            $nodes = array_values(array_filter(json_decode($row->nodes, true) ?: [], fn ($n) => ($n['machine_id'] ?? null) === $machineId));
+            $scope = $accountScope[(int) $row->user_id] ?? null;
+            if ($accountScope !== null && (!$scope || !hash_equals($scope['credential'], (string) $row->credential_hash))) {
+                $result['excluded_identity_rows']++; continue;
+            }
+            $nodes = array_values(array_filter(json_decode($row->nodes, true) ?: [], fn ($n) => ($n['machine_id'] ?? null) === $machineId
+                && ($accountScope === null || isset($scope['nodes'][$n['node_id'] ?? 0]))));
             if ($nodes !== []) $matched[] = [$row, $nodes];
         }
         $accounts = User::query()->whereIn('id', array_unique(array_map(fn ($v) => $v[0]->user_id, $matched)))
@@ -128,7 +140,7 @@ class SubscriptionRenderEvidence
             $result['matched_receipts']++; $result['capped'] = $result['capped'] || (bool) $row->capped;
             $key = (int) $user->id;
             if (!isset($users[$key]) && count($users) >= 20) { $result['capped'] = true; continue; }
-            $item = $users[$key] ?? ['ref' => substr(hash_hmac('sha256', 'render:' . $episode . ':' . $key, (string) config('app.key')), 0, 16),
+            $item = $users[$key] ?? ['ref' => $accountScope[$key]['ref'] ?? substr(hash_hmac('sha256', 'render:' . $episode . ':' . $key, (string) config('app.key')), 0, 16),
                 'user_id' => $key, 'site_id' => (int) $row->site_id, 'first_at' => (int) $row->generated_at,
                 'last_at' => (int) $row->generated_at, 'receipts_lower_bound' => 0, 'versions' => []];
             $item['first_at'] = min($item['first_at'], (int) $row->generated_at);

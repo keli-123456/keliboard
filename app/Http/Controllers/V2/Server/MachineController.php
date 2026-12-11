@@ -130,15 +130,22 @@ class MachineController extends Controller
                 app(\App\Services\ServerMachine\MachineAddressInventory::class)->record(
                     $machine, $input['entry_probe_installation_id'], null, now()->timestamp, [], $input['entry_probe'] ?? null,
                     $input['status']['net'] ?? null, array_intersect_key($input, ['session' => true, 'sequence' => true]));
+                $this->observeRiskReport($machine, $input['entry_probe'] ?? null, $input['entry_probe_installation_id'], $input['status']);
             }
             return response()->json(['data' => true, 'telemetry_version' => 1, 'identity_conflict' => true]);
         }
         if (!app(MachineTelemetryService::class)->receive($machine, $input)) {
             return response()->json(['message' => 'Telemetry busy'], 429);
         }
-        try { app(\App\Services\ServerMachine\MachineRiskEventService::class)->observe($machine); }
-        catch (\Throwable $error) { Log::warning('Machine risk observation unavailable', ['error_type' => get_class($error)]); }
+        $this->observeRiskReport($machine, $input['entry_probe'] ?? null, $request->header('X-Keli-Instance-Id'), $input['status']);
         return response()->json(['data' => true, 'telemetry_version' => 1]);
+    }
+
+    private function observeRiskReport(ServerMachine $machine, ?array $report, ?string $installation, array $status): void
+    {
+        if ($report === null) return;
+        try { app(\App\Services\ServerMachine\MachineRiskEventService::class)->observe($machine, $report, $installation, $status); }
+        catch (\Throwable $error) { Log::warning('Machine risk observation unavailable', ['error_type' => get_class($error)]); }
     }
 
     public function status(Request $request): JsonResponse
@@ -183,6 +190,7 @@ class MachineController extends Controller
             app(\App\Services\ServerMachine\MachineAddressInventory::class)->record($machine, $installation, $ip, $now, $runtime, $probeReport, $payload['net'] ?? null);
         }
         if ($shared) {
+            if ($installation !== null) $this->observeRiskReport($machine, $probeReport, $installation, $payload);
             $upgrade = null;
             $state = $machine->upgrade_state;
             if ($machine->is_active && isset($state['target_installation_id']) && in_array($state['status'] ?? null, MachineUpgradeQueue::ACTIVE, true)
@@ -327,8 +335,7 @@ class MachineController extends Controller
             // Monitoring storage must not suppress a successful control heartbeat.
             Log::warning('Machine monitoring history unavailable', ['machine_id' => (int) $machine->id, 'error_type' => get_class($error)]);
         }
-        try { app(\App\Services\ServerMachine\MachineRiskEventService::class)->observe($machine); }
-        catch (\Throwable $error) { Log::warning('Machine risk observation unavailable', ['error_type' => get_class($error)]); }
+        $this->observeRiskReport($machine, $probeReport, $request->header('X-Keli-Instance-Id'), $payload);
 
         return response()->json([
             'data' => true,

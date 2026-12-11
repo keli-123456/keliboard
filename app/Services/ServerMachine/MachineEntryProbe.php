@@ -82,7 +82,7 @@ class MachineEntryProbe
             'state' => $report['state'], 'targets' => $rows];
     }
 
-    public function snapshot(array $status, int $now): array
+    public function snapshot(array $status, int $now, bool $includeToolError = false): array
     {
         $config = $this->configuration(data_get($status, 'machine.is_active', true) !== false);
         $result = ['source' => 'agent_outbound_icmp', 'criterion' => 'any_target_success', 'observed_at' => $now,
@@ -94,7 +94,7 @@ class MachineEntryProbe
         if (!$config['enabled']) return $result;
         $report = $this->normalizeReport($status['entry_probe'] ?? null);
         $at = $status['entry_probe_updated_at'] ?? $status['updated_at'] ?? null;
-        if (!$report || $report['revision'] !== $config['revision'] || $report['state'] !== 'ready'
+        if (!$report || $report['revision'] !== $config['revision'] || ($report['state'] !== 'ready' && !($includeToolError && $report['state'] === 'error'))
             || !is_int($at) || $at > $now + 30 || $at < $now - 300
             || $report['checked_at'] < $now - min(900, $config['interval_seconds'] * 2 + 30)
             || $report['checked_at'] > $now + 30) return $result;
@@ -105,11 +105,12 @@ class MachineEntryProbe
             if ($row['status'] === 'reachable') $reachable++;
             if ($row['status'] === 'unreachable') $unreachable++;
         }
+        $result['checked_at'] = $report['checked_at'];
+        $result['valid_until'] = min($at + 300, $report['checked_at'] + min(900, $config['interval_seconds'] * 2 + 30));
+        if ($report['state'] === 'error') return $result;
         $byId = array_column($report['targets'], 'status', 'id');
         $result['results'] = array_map(fn ($target) => $target + ['status' => $byId[$target['id']] ?? 'unknown'], $config['targets']);
-        $result['checked_at'] = $report['checked_at'];
         $result['consecutive_failures'] = $report['consecutive_failures'] ?? null;
-        $result['valid_until'] = min($at + 300, $report['checked_at'] + min(900, $config['interval_seconds'] * 2 + 30));
         $result['reachable_targets'] = $reachable;
         $result['unreachable_targets'] = $unreachable;
         $result['unknown_targets'] = count($expected) - $reachable - $unreachable;
