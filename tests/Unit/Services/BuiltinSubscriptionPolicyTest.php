@@ -47,10 +47,16 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         return [$tester->execute($args), trim($tester->getDisplay())];
     }
 
-    public function test_bundled_schema_preserves_every_legacy_field_and_default(): void
+    public function test_bundled_schema_only_reclassifies_the_reviewed_ua_defaults(): void
     {
         $legacy = json_decode(file_get_contents(base_path('plugins-core/SubscriptionControl/config.json')), true, 512, JSON_THROW_ON_ERROR);
-        self::assertSame($legacy['config'], SubscriptionPolicy::fields());
+        $fields = $legacy['config'];
+        $keep = ['Censys', 'Shodan', 'zgrab', 'zmap', 'masscan', 'nuclei', 'sqlmap', 'Nikto'];
+        $moved = array_diff(explode("\n", $fields['ua_blacklist']['default']), $keep);
+        self::assertCount(24, $moved);
+        $fields['ua_blacklist']['default'] = implode("\n", $keep);
+        $fields['ua_block_only_keywords']['default'] .= "\n" . implode("\n", $moved);
+        self::assertSame($fields, SubscriptionPolicy::fields());
     }
 
     private function stage(array $config): string
@@ -182,6 +188,84 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         }
         self::assertSame(2, $cache->failures);
         self::assertCount(30, Cache::get('subscription_control:rate_limit:' . $user->id));
+        self::assertSame(['unchanged', 'synthetic', false], [$user->refresh()->uuid, $user->token, (bool) $user->banned]);
+    }
+
+    public static function deniedSourceFaults(): array
+    {
+        return [
+            'request telemetry' => ['subscription_control:telemetry:pulls:', 'add', 1],
+            'block audit counter' => ['subscription_control:blocked_count:', 'increment', 1],
+            'recent event write' => ['subscription_control:recent_events', 'put', 1],
+            'notification cooldown' => ['subscription_control:notify_cooldown:', 'add', 1],
+            'email dispatch' => ['', 'dispatch', 0],
+            'database audit insert' => ['', 'insert', 0],
+            'later UA sampling not required for a denial' => ['subscription_control:risk:ua:', 'put', 0],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('deniedSourceFaults')]
+    public function test_existing_source_ban_holds_when_reporting_fails(string $prefix, string $method, int $hits): void
+    {
+        $this->runImport($this->stage(['enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '198.51.100.0/28',
+            'enable_multi_ua_detection' => true, 'enable_email_notice' => $method === 'dispatch', 'enable_telegram_notice' => false,
+            'enable_ip_intelligence' => false, 'enable_auto_trusted_node_ips' => false, 'enable_auto_trusted_machine_ips' => false,
+            'enable_auto_trusted_node_dns' => false]));
+        config(['risk_center.builtin_subscription' => true]);
+        $this->createUserTable();
+        $user = User::create(['email' => 'example@example.test', 'uuid' => 'unchanged', 'token' => 'synthetic', 'transfer_enable' => 100]);
+        $before = SubscriptionPolicy::row()->config;
+        $request = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => '198.51.100.5', 'HTTP_USER_AGENT' => 'sing-box/1.0']);
+        $request->setUserResolver(fn () => $user);
+        $cache = new class(Cache::getFacadeRoot(), $prefix, $method) {
+            public int $hits = 0;
+            public function __construct(private object $inner, private string $prefix, private string $faultMethod) {}
+            public function __call(string $method, array $args) {
+                if ($method === $this->faultMethod && str_starts_with((string) $args[0], $this->prefix)) {
+                    $this->hits++;
+                    throw new \RuntimeException('synthetic reporting failure');
+                }
+                return $this->inner->{$method}(...$args);
+            }
+        };
+        Cache::swap($cache);
+        $inserts = 0;
+        if ($method === 'insert') {
+            (require database_path('migrations/2026_05_30_000001_create_subscription_control_event_table.php'))->up();
+            DB::connection()->beforeExecuting(static function ($sql) use (&$inserts) {
+                if (str_starts_with($sql, 'insert into "v2_subscription_control_event"')) {
+                    $inserts++;
+                    throw new \RuntimeException('synthetic audit insert failure');
+                }
+            });
+        }
+        if ($method === 'dispatch') {
+            $context = $this->createStub(\App\Services\NotificationSiteContextService::class);
+            $context->method('forUser')->willReturn(['app_name' => 'test', 'app_url' => 'https://example.test']);
+            app()->instance(\App\Services\NotificationSiteContextService::class, $context);
+            $bus = $this->createMock(\Illuminate\Contracts\Bus\Dispatcher::class);
+            $bus->expects($this->once())->method('dispatch')->with($this->isInstanceOf(\App\Jobs\SendEmailJob::class))
+                ->willThrowException(new \RuntimeException('synthetic mail queue failure'));
+            app()->instance(\Illuminate\Contracts\Bus\Dispatcher::class, $bus);
+        }
+        $client = new class extends ClientController {
+            public function doSubscribe(Request $request, $user, $servers = null) { return response('unexpected subscription'); }
+        };
+        try {
+            $client->subscribe($request);
+            self::fail('An existing source ban must deny the request even if reporting fails');
+        } catch (InterceptResponseException $e) {
+            $response = $e->getResponse();
+            self::assertSame(403, $response->getStatusCode());
+            self::assertTrue($response->headers->hasCacheControlDirective('no-store'));
+            self::assertStringContainsString('订阅来源 IP 命中黑名单', $response->getContent());
+        }
+        self::assertSame($hits, $cache->hits);
+        if ($method === 'insert') {
+            self::assertSame(1, $inserts);
+            self::assertSame(0, DB::table('v2_subscription_control_event')->count());
+        }
+        self::assertSame($before, SubscriptionPolicy::row()->config);
         self::assertSame(['unchanged', 'synthetic', false], [$user->refresh()->uuid, $user->token, (bool) $user->banned]);
     }
 
@@ -338,6 +422,59 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         self::assertSame('192.0.2.19/32', SubscriptionPolicy::decode(SubscriptionPolicy::row()->config)['source_ip_deny_cidrs']);
         self::assertSame([1], SubscriptionPolicy::engine()->checkSubscribeAccess([1], $user, $request('sing-box/1.0')));
         self::assertSame(['keep', 'synthetic'], [$user->refresh()->uuid, $user->token]);
+    }
+
+    public function test_reclassifying_uas_preserves_existing_bans_and_only_bans_verified_scanner_sources(): void
+    {
+        $legacy = json_decode(file_get_contents(base_path('plugins-core/SubscriptionControl/config.json')), true, 512, JSON_THROW_ON_ERROR)['config'];
+        $before = ['enable_ua_blacklist' => true, 'enable_ua_block_only' => true,
+            'ua_blacklist' => $legacy['ua_blacklist']['default'], 'ua_block_only_keywords' => $legacy['ua_block_only_keywords']['default'],
+            'enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '8.8.4.4',
+            'enable_auto_trusted_node_ips' => false, 'enable_ip_intelligence' => false,
+            'enable_email_notice' => false, 'enable_telegram_notice' => false];
+        self::assertSame(0, $this->runImport($this->stage($before))[0]);
+        config(['risk_center.builtin_subscription' => true]);
+        $controller = new SubscriptionControlController();
+        $changes = [];
+        foreach (['ua_blacklist', 'ua_block_only_keywords'] as $key) {
+            $changes[$key] = SubscriptionPolicy::fields()[$key]['default'];
+        }
+        $request = Request::create('/', 'POST', ['revision' => $controller->policy()->getData(true)['data']['revision'], 'rules' => $changes]);
+        self::assertSame(200, $controller->savePolicy($request)->getStatusCode());
+        self::assertSame(409, $controller->savePolicy($request)->getStatusCode());
+        $saved = SubscriptionPolicy::decode(SubscriptionPolicy::row()->config);
+        self::assertSame(array_replace($before, $changes), $saved);
+
+        $this->createUserTable();
+        $user = User::create(['uuid' => 'keep', 'token' => 'synthetic']);
+        $pull = function (string $ua, string $ip = '8.8.8.8') use ($user): int {
+            $r = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => $ip, 'HTTP_USER_AGENT' => $ua]);
+            try {
+                self::assertSame([1], SubscriptionPolicy::engine()->checkSubscribeAccess([1], $user, $r));
+                return 200;
+            } catch (InterceptResponseException $e) {
+                return $e->getResponse()->getStatusCode();
+            }
+        };
+        $refuse = explode("\n", $changes['ua_block_only_keywords']);
+        self::assertCount(62, $refuse);
+        foreach (array_merge($refuse, ['', 'daed v2rayA WebRequestHelper', 'Mozilla v2rayA WebRequestHelper']) as $ua) {
+            self::assertSame(403, $pull($ua), $ua);
+        }
+        self::assertSame(200, $pull('v2rayA/2.2.7.5 WebRequestHelper'));
+        self::assertSame(200, $pull('sing-box/1.0'));
+        self::assertSame(403, $pull('sing-box/1.0', '8.8.4.4'));
+        self::assertSame($saved, SubscriptionPolicy::decode(SubscriptionPolicy::row()->config));
+
+        $denied = [$before['source_ip_deny_cidrs']];
+        foreach (explode("\n", $changes['ua_blacklist']) as $i => $scanner) {
+            $ip = '9.9.9.' . ($i + 1);
+            self::assertSame(403, $pull(strtoupper($scanner) . ' v2rayA WebRequestHelper', $ip), $scanner);
+            $denied[] = $ip;
+            self::assertSame($denied, explode("\n", SubscriptionPolicy::decode(SubscriptionPolicy::row()->config)['source_ip_deny_cidrs']));
+            self::assertSame(403, $pull('sing-box/1.0', $ip));
+        }
+        self::assertSame(['keep', 'synthetic', false], [$user->refresh()->uuid, $user->token, (bool) $user->banned]);
     }
 
     public function test_bad_ua_remains_forbidden_if_the_permanent_ban_cannot_be_written(): void

@@ -234,7 +234,9 @@ trait SubscriptionChecks
         } finally {
             if ($sampleUser) {
                 try { app(\App\Services\SubscriptionAiBehaviorService::class)->capture($sampleUser, $request, $this->riskAnalyzerConfig(), $sampleOutcome, true); }
-                catch (\Throwable) { Log::warning('[SubscriptionControl] Independent behavior observation unavailable; access result unchanged'); }
+                catch (\Throwable) {
+                    rescue(static fn () => Log::warning('[SubscriptionControl] Independent behavior observation unavailable; access result unchanged'), null, false);
+                }
             }
         }
 
@@ -323,7 +325,8 @@ trait SubscriptionChecks
     private function isBlockOnlyUA(string $userAgentLower): bool
     {
         $blockOnlyList = $this->parseKeywordList($this->getConfig('ua_block_only_keywords', ''));
-        return $this->matchesUserAgentKeywords($userAgentLower, $blockOnlyList, true);
+        // Moving WebRequestHelper between the two deny lists must not widen its match.
+        return $this->matchesUserAgentKeywords($userAgentLower, $blockOnlyList, true, true);
     }
 
     /**
@@ -622,7 +625,7 @@ trait SubscriptionChecks
         try {
             $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch);
         } catch (\Throwable $e) {
-            if (!in_array($code, ['rate_limit', 'ip_limit', 'ua_blacklist', 'one_time', 'credential_rotation_failed'], true)) throw $e;
+            if (!in_array($code, ['rate_limit', 'ip_limit', 'ua_blacklist', 'source_ip_denylist', 'one_time', 'credential_rotation_failed'], true)) throw $e;
             rescue(static fn () => Log::warning('[SubscriptionControl] Audit failed; denial retained', ['code' => $code]), null, false);
         }
         $headers = ['Content-Type' => 'text/plain; charset=UTF-8', 'Cache-Control' => 'no-store'];
@@ -989,7 +992,11 @@ trait SubscriptionChecks
         }
 
         $key = 'subscription_control:telemetry:' . $metric . ':' . date('Y-m-d');
-        Cache::add($key, 0, 60 * 60 * 24 * 31);
-        Cache::increment($key);
+        try {
+            Cache::add($key, 0, 60 * 60 * 24 * 31);
+            Cache::increment($key);
+        } catch (\Throwable) {
+            rescue(static fn () => Log::warning('[SubscriptionControl] Pull telemetry unavailable', ['metric' => $metric]), null, false);
+        }
     }
 }

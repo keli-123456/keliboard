@@ -255,7 +255,9 @@ TEXT;
         if (!$trustedEgress && $this->configBool('enable_source_ip_denylist', false)) {
             $decision = $this->inspectSourceIpDenylist($clientIp, $trustedEgress, $ipIntelligence);
             if ($decision !== null) {
-                $decisions[] = $decision;
+                // This is a terminal block; later sampling must not invalidate it.
+                $ipIntelligence ??= rescue(fn () => $this->resolveIpIntelligence($clientIp, $trustedEgress), null, false);
+                return [$this->withIpIntelligenceMeta($decision, $ipIntelligence)];
             }
         }
 

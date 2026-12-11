@@ -7,7 +7,7 @@
   },
   "ua_blacklist": {
     "type": "text",
-    "default": "Censys\nNone\nMozilla/5.0 (bang2013@atomicmail.io)\nJava-http-client\nApache-HttpClient\nShodan\nzgrab\nzmap\nmasscan\nnuclei\nsqlmap\nNikto\ndaed/v0.4.0rc1 (like v2rayA/1.0 WebRequestHelper) (like v2rayN/1.0 WebRequestHelper)\ndaed\ndaed/v0.4.0rc1\nMatsuri\n${sub_ua}\nscan\nASUS\nChrome/2\nChrome/3\nChrome/4\nChrome/5\nChrome/6\nChrome/16.0.912.77\nZTE\nAndroid 9\npython-requests/2.9.1\npython-requests/2.22.0\nGo-http-client\nsubconverter\nWebRequestHelper",
+    "default": "Censys\nShodan\nzgrab\nzmap\nmasscan\nnuclei\nsqlmap\nNikto",
     "label": "恶意 UA 黑名单（逗号或换行分隔，模糊匹配）",
     "description": "首次命中即返回 403；封禁后更换 UA 仍不能从该 IP 订阅。不把可信代理或受信出口加入名单。"
   },
@@ -19,7 +19,7 @@
   },
   "ua_block_only_keywords": {
     "type": "text",
-    "default": "Mozilla\nChrome\nSafari\nFirefox\nChromium\nCriOS\nFxiOS\nVersion/\nMobile Safari\nEdg/\nEdge\nOPR/\nOpera\nMSIE\nTrident\nSamsungBrowser\nUCBrowser\nYaBrowser\nDuckDuckGo\nVivaldi\nBrave\nAvast\nAVG\nWhale\nMiuiBrowser\nHuaweiBrowser\nHeyTapBrowser\nQuark\nSogouMobileBrowser\nBaiduBrowser\nTelegram\nTelegramBot\nWeChat\nWeixin\nMicroMessenger\nQQ\nMQQBrowser\nWeibo",
+    "default": "Mozilla\nChrome\nSafari\nFirefox\nChromium\nCriOS\nFxiOS\nVersion/\nMobile Safari\nEdg/\nEdge\nOPR/\nOpera\nMSIE\nTrident\nSamsungBrowser\nUCBrowser\nYaBrowser\nDuckDuckGo\nVivaldi\nBrave\nAvast\nAVG\nWhale\nMiuiBrowser\nHuaweiBrowser\nHeyTapBrowser\nQuark\nSogouMobileBrowser\nBaiduBrowser\nTelegram\nTelegramBot\nWeChat\nWeixin\nMicroMessenger\nQQ\nMQQBrowser\nWeibo\nNone\nMozilla/5.0 (bang2013@atomicmail.io)\nJava-http-client\nApache-HttpClient\ndaed/v0.4.0rc1 (like v2rayA/1.0 WebRequestHelper) (like v2rayN/1.0 WebRequestHelper)\ndaed\ndaed/v0.4.0rc1\nMatsuri\n${sub_ua}\nscan\nASUS\nChrome/2\nChrome/3\nChrome/4\nChrome/5\nChrome/6\nChrome/16.0.912.77\nZTE\nAndroid 9\npython-requests/2.9.1\npython-requests/2.22.0\nGo-http-client\nsubconverter\nWebRequestHelper",
     "label": "仅拒绝访问 UA（逗号或换行分隔，模糊匹配）",
     "description": "普通浏览器、微信/TG/QQ/微博等内置浏览器或误点订阅链接的 UA。命中后只返回拒绝访问，不封禁 IP、不重置凭证"
   },
