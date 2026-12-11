@@ -17,6 +17,7 @@ use Illuminate\Support\Facades\Log;
 use App\Services\RiskCenter\Rules\SubscriptionClientIpResolver;
 use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
 use App\Services\RiskCenter\Rules\SubscriptionIpIntelligenceService;
+use App\Services\RiskCenter\Rules\SubscriptionLegacyUa;
 use App\Services\RiskCenter\Rules\ManagedNodeRouteService;
 use App\Services\RiskCenter\Rules\SubscriptionRiskAnalyzer;
 use App\Services\RiskCenter\Rules\SubscriptionRateLimiter;
@@ -354,8 +355,7 @@ trait SubscriptionChecks
      */
     private function isResetUA(string $userAgentLower): bool
     {
-        $excludeList = $this->getUaResetExcludeKeywords();
-        if ($this->matchesUserAgentKeywords($userAgentLower, $excludeList, false)) {
+        if (SubscriptionLegacyUa::isExcluded($userAgentLower, $this->getConfig())) {
             return false;
         }
 
@@ -474,11 +474,6 @@ trait SubscriptionChecks
     private function getUaResetKeywords(): array
     {
         return $this->parseKeywordList($this->getConfig('ua_reset_keywords', ''));
-    }
-
-    private function getUaResetExcludeKeywords(): array
-    {
-        return $this->parseKeywordList($this->getConfig('ua_reset_exclude_keywords', ''));
     }
 
     private function clientIpMeta(array $ipInfo): array

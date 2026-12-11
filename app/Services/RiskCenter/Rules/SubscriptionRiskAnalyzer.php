@@ -371,7 +371,7 @@ TEXT;
                 $userId,
                 $token,
                 filter_var($clientIp, FILTER_VALIDATE_IP) ? hash('sha256', trim($clientIp)) : 'invalid',
-                (string) ($client['category'] ?? 'unknown'),
+                SubscriptionLegacyUa::isExcluded($userAgent, $this->config) ? null : (string) ($client['category'] ?? 'unknown'),
                 $region,
                 $onlineRegions,
                 $trustedEgress,

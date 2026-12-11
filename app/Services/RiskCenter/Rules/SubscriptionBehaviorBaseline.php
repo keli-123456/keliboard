@@ -19,7 +19,7 @@ final class SubscriptionBehaviorBaseline
         int $userId,
         string $token,
         string $ipFingerprint,
-        string $uaCategory,
+        ?string $uaCategory,
         ?string $region,
         array $onlineRegions = [],
         bool $trustedEgress = false,
@@ -35,12 +35,15 @@ final class SubscriptionBehaviorBaseline
         $priorObservations = (int) $state['observations'];
         $mature = $priorObservations >= $minimumObservations;
 
-        $uaCategory = trim($uaCategory) !== '' ? trim($uaCategory) : 'unknown';
+        // A null category excludes only the UA dimension, not the observation.
+        if ($uaCategory !== null) {
+            $uaCategory = trim($uaCategory) !== '' ? trim($uaCategory) : 'unknown';
+        }
         $region = $this->normalizeRegion($region);
         $onlineRegions = $this->normalizeRegions($onlineRegions);
         $ipFingerprint = trim($ipFingerprint) !== '' ? trim($ipFingerprint) : 'invalid';
 
-        $newUa = !isset($state['ua_counts'][$uaCategory]);
+        $newUa = $uaCategory !== null && !isset($state['ua_counts'][$uaCategory]);
         $newRegion = $region !== null && !isset($state['region_counts'][$region]);
         $newIp = !$trustedEgress && !isset($state['ip_counts'][$ipFingerprint]);
         $stableUa = $this->dominantShare($state['ua_counts']) >= 0.60;
@@ -153,13 +156,15 @@ final class SubscriptionBehaviorBaseline
         array $state,
         int $now,
         string $ipFingerprint,
-        string $uaCategory,
+        ?string $uaCategory,
         ?string $region,
         ?int $interval
     ): array {
         $state['observations'] = min(PHP_INT_MAX, (int) $state['observations'] + 1);
         $state['last_seen_at'] = $now;
-        $state['ua_counts'] = $this->incrementCount($state['ua_counts'], $uaCategory);
+        if ($uaCategory !== null) {
+            $state['ua_counts'] = $this->incrementCount($state['ua_counts'], $uaCategory);
+        }
         $state['ip_counts'] = $this->incrementCount($state['ip_counts'], $ipFingerprint);
         if ($region !== null) {
             $state['region_counts'] = $this->incrementCount($state['region_counts'], $region);

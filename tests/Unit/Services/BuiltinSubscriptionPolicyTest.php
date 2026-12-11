@@ -336,9 +336,9 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         return User::create(['uuid' => 'original-uuid', 'token' => 'original-link', 'transfer_enable' => 100]);
     }
 
-    private function pullAs(User $user, string $address = '127.0.0.1'): int
+    private function pullAs(User $user, string $address = '127.0.0.1', string $ua = 'Synthetic-Probe'): int
     {
-        $r = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => $address, 'HTTP_USER_AGENT' => 'Synthetic-Probe']);
+        $r = Request::create('/subscribe', 'GET', [], [], [], ['REMOTE_ADDR' => $address, 'HTTP_USER_AGENT' => $ua]);
         $r->setUserResolver(fn () => $user);
         $client = new class extends ClientController {
             public function doSubscribe(Request $request, $user, $servers = null) { return response('ok'); }
@@ -350,6 +350,24 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
     public static function rotations(): array
     {
         return [['reset_subscription', true, false], ['reset_uuid', false, true], ['reset_token_uuid', true, true]];
+    }
+
+    public function test_legacy_ua_exclusion_is_not_a_subscription_whitelist(): void
+    {
+        $ua = 'ClashforWindows/0.19.23';
+        $user = $this->installRotationFixture([
+            'enable_ua_reset_token' => true, 'ua_reset_keywords' => 'ClashForWindows', 'ua_reset_exclude_keywords' => $ua,
+            'enable_behavior_baseline_observation' => true, 'behavior_baseline_score_threshold' => 1,
+            'behavior_baseline_min_observations' => 3, 'response_behavior_baseline' => 'reset_token_uuid',
+            'response_legacy_ua' => 'reset_token_uuid', 'enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '192.0.2.19/32',
+            'enable_rate_limit' => true, 'rate_limit_requests' => 4, 'rate_limit_window' => 300,
+        ]);
+        for ($i = 0; $i < 3; $i++) self::assertSame(200, $this->pullAs($user, '127.0.0.1', 'Sparkle/1'));
+        self::assertSame(200, $this->pullAs($user, '127.0.0.1', $ua));
+        self::assertSame(429, $this->pullAs($user, '127.0.0.1', $ua));
+        self::assertSame(403, $this->pullAs($user, '192.0.2.19', $ua));
+        self::assertSame(['original-link', 'original-uuid'], [$user->refresh()->token, $user->uuid]);
+        self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('rotations')]
