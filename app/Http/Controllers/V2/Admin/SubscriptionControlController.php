@@ -37,7 +37,8 @@ class SubscriptionControlController extends Controller
             if (!isset($fields[$key]) || !match ($fields[$key]['type']) {
                 'boolean' => is_bool($value),
                 'number' => is_int($value),
-                'action' => in_array($value, $fields[$key]['options'], true),
+                'action' => in_array($value, $fields[$key]['options'], true)
+                    || SubscriptionRiskResponsePolicy::validAction($value, $fields[$key]['combine_with_rotation'] ?? []),
                 'text', 'string' => is_string($value),
                 default => false,
             }) return $this->fail([422, 'invalid_subscription_rule']);

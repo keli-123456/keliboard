@@ -126,9 +126,13 @@ trait SubscriptionChecks
             if ($this->getConfig('enable_ua_blacklist', false) && $this->isBlacklistedUA($userAgentLower)) {
                 $meta = ['client_ip' => $ip, 'user_agent' => $userAgent, 'action' => 'block'] + $ipMeta;
                 $verifiedPeer = filter_var($request->server('REMOTE_ADDR'), FILTER_VALIDATE_IP) !== false;
-                $status = $this->getConfig('response_malicious_ua') === 'block' || SubscriptionRiskResponsePolicy::rotation('ua_blacklist', $riskConfig) ? 'not_requested'
-                    : (!$verifiedPeer || $trustedEgress || $resolver->isTrustedProxy($ip)
-                        ? 'unverified_or_trusted' : $this->denyMaliciousSource($ip));
+                $status = match (true) {
+                    !SubscriptionRiskResponsePolicy::bansMaliciousSource($riskConfig) => 'not_requested',
+                    !$verifiedPeer || $trustedEgress || $resolver->isTrustedProxy($ip) => 'unverified_or_trusted',
+                    !filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) => 'non_public_ip',
+                    SubscriptionRiskResponsePolicy::rotation('ua_blacklist', $riskConfig) !== null => 'pending',
+                    default => $this->denyMaliciousSource($ip),
+                };
                 $meta['permanent_source_ip_block_status'] = $status;
                 $meta['permanent_source_ip_block_ip'] = $ip;
                 $meta['permanent_source_ip_blocked'] = in_array($status, ['added', 'already_blocked'], true);
@@ -416,15 +420,8 @@ trait SubscriptionChecks
             $added = false;
             $enabled = false;
             $values = SubscriptionPolicy::change(static function (array $rules) use ($ip, &$added, &$enabled) {
-                $text = (string) ($rules['source_ip_deny_cidrs'] ?? '');
-                $entries = array_map('trim', preg_split('/[\r\n,，]+/u', $text, -1, PREG_SPLIT_NO_EMPTY));
-                if (!\Symfony\Component\HttpFoundation\IpUtils::checkIp($ip, $entries)) {
-                    $rules['source_ip_deny_cidrs'] = $text === '' ? $ip : rtrim($text, "\r\n") . "\n" . $ip;
-                    $added = true;
-                }
                 $enabled = !($rules['enable_source_ip_denylist'] ?? false);
-                $rules['enable_source_ip_denylist'] = true;
-                return $rules;
+                return SubscriptionPolicy::withBlockedIp($rules, $ip, $added);
             });
         } catch (\Throwable $e) {
             rescue(static fn () => Log::warning('[SubscriptionControl] Source deny not persisted', ['error_type' => get_class($e)]), null, false);
@@ -668,6 +665,7 @@ trait SubscriptionChecks
 
     private function recordedAction(string $code, array $meta): string
     {
+        if ($code === 'ua_blacklist' && ($meta['credential_rotation_applied'] ?? null) === false) return 'block';
         // Background scans have no subscription request to deny.
         return ($meta['source'] ?? null) === 'scheduled_scan' && $code === 'online_ip_threshold' && !in_array($meta['action'] ?? '', SubscriptionRiskResponsePolicy::ROTATIONS, true)
             ? 'observe' : $this->normalizeRiskAction((string) ($meta['action'] ?? ''), $code);
@@ -678,12 +676,24 @@ trait SubscriptionChecks
         $desired = SubscriptionRiskResponsePolicy::rotation($code, $this->getConfig());
         $meta['action'] = $this->normalizeRiskAction((string) ($meta['action'] ?? ''), $code);
         if ($desired !== null && $meta['action'] === $desired) {
+            $config = $this->getConfig();
+            $response = SubscriptionRiskResponsePolicy::responseWithRotation($code, $config);
+            if ($response === 'throttle') $status = 429;
+            $banIp = $response === 'block_and_ban_ip' && ($meta['permanent_source_ip_block_status'] ?? null) === 'pending'
+                ? $meta['permanent_source_ip_block_ip'] : null;
             try {
-                $applied = app(SubscriptionRuleRotation::class)->apply($user, $code, $desired, $this->getConfig(), $meta['quota_start'] ?? null);
+                $applied = app(SubscriptionRuleRotation::class)->apply($user, $code, $desired, $config, $meta['quota_start'] ?? null, $banIp, $banStatus);
             } catch (\Throwable) {
                 $this->intercept(response('未确认凭据更新，请稍后重试。', 503, ['Cache-Control' => 'no-store']));
             }
-            if (!$applied) $this->intercept(response('订阅请求已拒绝；未再次更新凭据。', 403, ['Cache-Control' => 'no-store']));
+            if ($banStatus !== null) {
+                $meta['permanent_source_ip_block_status'] = $banStatus;
+                $meta['permanent_source_ip_blocked'] = true;
+                $reason = '恶意 UA 命中，订阅来源 IP 已永久封禁';
+            }
+            $meta['credential_rotation_applied'] = $applied;
+            if (!$applied && $banStatus === null) $this->intercept(response('订阅请求已拒绝；未再次更新凭据。', $status,
+                ['Cache-Control' => 'no-store'] + ($status === 429 ? ['Retry-After' => '60'] : [])));
         }
         $meta['http_status'] = $status;
         try {
@@ -770,7 +780,7 @@ trait SubscriptionChecks
 
     private function buildBlockMessage(string $code, string $reason, array $meta = []): string
     {
-        $action = $this->normalizeRiskAction((string) ($meta['action'] ?? 'reset_token_uuid'), $code);
+        $action = $this->recordedAction($code, $meta);
         $status = (int) ($meta['http_status'] ?? 403);
         $lines = [
             "订阅请求已被系统限制（{$status}）。",
@@ -1001,6 +1011,9 @@ trait SubscriptionChecks
             'code' => $code,
             'reason' => $reason,
             'action' => $this->recordedAction($code, $meta),
+            'http_status' => $meta['http_status'] ?? null,
+            'credential_rotation_applied' => $meta['credential_rotation_applied'] ?? null,
+            'permanent_source_ip_block_status' => $meta['permanent_source_ip_block_status'] ?? null,
             'client_ip' => $meta['client_ip'] ?? null,
             'proxy_ip' => $meta['proxy_ip'] ?? null,
             'client_ip_source' => $meta['client_ip_source'] ?? null,

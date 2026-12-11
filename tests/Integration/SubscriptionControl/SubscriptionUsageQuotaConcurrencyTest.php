@@ -53,11 +53,13 @@ final class SubscriptionUsageQuotaConcurrencyTest extends TestCase
                 . ($driver === 'mysql' ? ' ENGINE=InnoDB' : ''));
             $pdo->exec("INSERT INTO v2_user VALUES (1,'synthetic-old','synthetic-uuid',NULL)");
             $pdo->exec("INSERT INTO v2_user VALUES (2,'rule-link','rule-uuid',NULL)");
+            $pdo->exec("INSERT INTO v2_user VALUES (3,'combined-link','combined-uuid',NULL)");
             $pdo->exec('CREATE TABLE rotations (user_id INTEGER)');
             $pdo->exec('CREATE TABLE v2_subscription_risk_policy (id INTEGER PRIMARY KEY, is_enabled INTEGER, config TEXT, updated_at TIMESTAMP NULL)');
             $pdo->prepare('INSERT INTO v2_subscription_risk_policy (id,is_enabled,config) VALUES (1,1,?)')->execute([
                 json_encode(['enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '9.9.9.9/32',
-                    'enable_ua_reset_token' => true, 'response_legacy_ua' => 'reset_subscription']),
+                    'enable_ua_reset_token' => true, 'response_legacy_ua' => 'reset_subscription',
+                    'response_malicious_ua' => ['response' => 'block_and_ban_ip', 'credentials' => 'reset_subscription']]),
             ]);
             $idType = $driver === 'mysql' ? 'INTEGER PRIMARY KEY AUTO_INCREMENT' : 'INTEGER PRIMARY KEY';
             $pdo->exec("CREATE TABLE v2_subscription_rule_rotation (id $idType, user_id INTEGER, rule_code VARCHAR(48),
@@ -92,15 +94,17 @@ final class SubscriptionUsageQuotaConcurrencyTest extends TestCase
             self::assertSame(3, $ips, 'Four distinct IPs including the common IP');
             $counts = array_count_values($uses); ksort($counts);
             self::assertSame(['admitted' => 7, 'rotated' => 1, 'stale' => 24], $counts);
-            foreach ([1, 2] as $user) self::assertSame(1, (int) $pdo->query("SELECT COUNT(*) FROM rotations WHERE user_id=$user")->fetchColumn());
+            foreach ([1, 2, 3] as $user) self::assertSame(1, (int) $pdo->query("SELECT COUNT(*) FROM rotations WHERE user_id=$user")->fetchColumn());
+            self::assertSame(['reset_subscription'], $pdo->query('SELECT action FROM v2_subscription_rule_rotation WHERE user_id=3')->fetchAll(PDO::FETCH_COLUMN));
+            $rules = json_decode($pdo->query('SELECT config FROM v2_subscription_risk_policy WHERE id=1')->fetchColumn(), true);
+            $entries = explode("\n", $rules['source_ip_deny_cidrs']);
+            self::assertSame(1, array_count_values($entries)['1.1.1.1'] ?? 0);
             self::assertSame(['reset_subscription'], $pdo->query('SELECT action FROM v2_subscription_rule_rotation WHERE user_id=2')->fetchAll(PDO::FETCH_COLUMN));
             self::assertSame('rule-uuid', $pdo->query('SELECT uuid FROM v2_user WHERE id=2')->fetchColumn());
             self::assertNotSame('rule-link', $pdo->query('SELECT token FROM v2_user WHERE id=2')->fetchColumn());
             if ($driver === 'mysql') {
-                $rules = json_decode($pdo->query('SELECT config FROM v2_subscription_risk_policy WHERE id=1')->fetchColumn(), true);
-                $entries = explode("\n", $rules['source_ip_deny_cidrs']);
-                self::assertCount(10, $entries);
-                self::assertEqualsCanonicalizing(['9.9.9.9/32', '8.8.8.8', ...array_map(fn ($i) => "8.8.4.$i", range(1, 8))], $entries);
+                self::assertCount(11, $entries);
+                self::assertEqualsCanonicalizing(['9.9.9.9/32', '8.8.8.8', '1.1.1.1', ...array_map(fn ($i) => "8.8.4.$i", range(1, 8))], $entries);
             }
             $row = $pdo->query('SELECT token,uuid FROM v2_user WHERE id=1')->fetch(PDO::FETCH_ASSOC);
             self::assertNotSame('synthetic-old', $row['token']);

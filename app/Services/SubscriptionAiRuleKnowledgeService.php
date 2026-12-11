@@ -63,7 +63,7 @@ final class SubscriptionAiRuleKnowledgeService
             if ($id === 'client_ua_not_allowed' && SubscriptionRiskResponsePolicy::rotation($id, $config) === null) {
                 $rule['effective_response'] = 'observe_or_request_block_by_category';
             }
-            if ($id === 'ua_blacklist') $rule['source_denylist_may_be_extended'] = ($config['response_malicious_ua'] ?? 'block_and_ban_ip') === 'block_and_ban_ip';
+            if ($id === 'ua_blacklist') $rule['source_denylist_may_be_extended'] = SubscriptionRiskResponsePolicy::bansMaliciousSource($config);
             $rules[] = $rule;
         }
         $sources = [];

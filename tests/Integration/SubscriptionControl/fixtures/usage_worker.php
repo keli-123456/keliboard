@@ -39,6 +39,7 @@ Cache::swap(new Repository($store));
 $app->instance('db', $db->getDatabaseManager());
 $app['config']['risk_center'] = ['builtin_subscription' => true];
 $account = User::findOrFail(2);
+$combinedAccount = User::findOrFail(3);
 $snapshot = SubscriptionPolicy::engineValues(SubscriptionPolicy::row()->config);
 touch($dir . '/ready-' . $index);
 $until = microtime(true) + 25;
@@ -50,6 +51,7 @@ $q = new SubscriptionUsageQuota();
 $rotator = new SubscriptionRuleRotation();
 $rotator->apply($account, 'ua_reset', 'reset_subscription', $snapshot);
 $rotator->apply($account->fresh(), 'ua_reset', 'reset_subscription', $snapshot);
+$rotator->apply($combinedAccount, 'ua_blacklist', 'reset_subscription', $snapshot, null, '1.1.1.1');
 if ($cfg['driver'] === 'mysql') {
     $engine = new \App\Services\RiskCenter\SubscriptionProtection([]);
     $deny = new ReflectionMethod($engine, 'denyMaliciousSource');

@@ -15,25 +15,41 @@ final class SubscriptionRuleRotation
     public const TABLE = 'v2_subscription_rule_rotation';
 
     /** False means the hit was already handled, superseded or revoked. */
-    public function apply(User $observed, string $code, string $action, array $observedConfig, ?int $quotaStart = null): bool
+    public function apply(User $observed, string $code, string $action, array $observedConfig, ?int $quotaStart = null,
+        ?string $verifiedBanIp = null, ?string &$banStatus = null): bool
     {
         if (!SubscriptionPolicy::builtin() || !in_array($action, SubscriptionRiskResponsePolicy::ROTATIONS, true)
             || SubscriptionRiskResponsePolicy::rotation($code, $observedConfig) !== $action) return false;
+        if ($verifiedBanIp !== null && ($code !== 'ua_blacklist' ||
+            SubscriptionRiskResponsePolicy::responseWithRotation($code, $observedConfig) !== 'block_and_ban_ip' ||
+            !filter_var($verifiedBanIp, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE))) throw new RuntimeException('invalid_rule_source_ban');
         $db = $observed->getConnection();
-        return $db->transaction(function () use ($db, $observed, $code, $action, $observedConfig, $quotaStart) {
+        $outcome = null;
+        $rotated = $db->transaction(function () use ($db, $observed, $code, $action, $observedConfig, $quotaStart, $verifiedBanIp, &$outcome) {
+            $outcome = null;
             if ($db->getDriverName() === 'sqlite') {
                 $db->table($observed->getTable())->whereRaw('1 = 0')->update(['id' => 0]);
             }
             // A save in the admin panel and an old scheduler snapshot cannot race a rotation.
-            $policy = SubscriptionPolicy::query()->sharedLock()->firstOrFail();
+            $policyQuery = SubscriptionPolicy::query();
+            $policy = ($verifiedBanIp === null ? $policyQuery->sharedLock() : $policyQuery->lockForUpdate())->firstOrFail();
             if (!$policy->is_enabled) return false;
             $live = SubscriptionPolicy::engineValues($policy->config);
-            if ($live !== $observedConfig) return false;
+            if ($live !== $observedConfig && ($verifiedBanIp === null || !self::onlyExtendedActiveDenylist($observedConfig, $live))) return false;
 
             $user = $observed->newQuery()->lockForUpdate()->find($observed->getKey());
             if (!$user || !$user->token || !$user->uuid || !hash_equals((string) $user->token, (string) $observed->token)
                 || !hash_equals((string) $user->uuid, (string) $observed->uuid)) return false;
             $receipts = $db->table(self::TABLE);
+            if ($verifiedBanIp !== null) {
+                $rules = SubscriptionPolicy::decode($policy->config);
+                $added = false;
+                $new = SubscriptionPolicy::withBlockedIp($rules, $verifiedBanIp, $added);
+                if (!$added && ($rules['enable_source_ip_denylist'] ?? false)) return false;
+                $policy->config = json_encode($new, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                $policy->saveOrFail();
+                $outcome = $added ? 'added' : 'already_blocked';
+            }
             $last = (clone $receipts)->where('user_id', $user->id)->where('rule_code', $code)->orderByDesc('id')->lockForUpdate()->first();
             $now = time();
             $until = $now + self::window($code, $live);
@@ -53,6 +69,24 @@ final class SubscriptionRuleRotation
                 'hit_scope' => $scope, 'applied_at' => $now, 'expires_at' => $until]);
             return true;
         }, 3);
+        $banStatus = $outcome;
+        return $rotated;
+    }
+
+    // Independent hits may append literal IPs while this request waits for the policy lock.
+    // Never adopt edits to trusted proxies, rules, deny ranges or a newly enabled denylist.
+    private static function onlyExtendedActiveDenylist(array $before, array $now): bool
+    {
+        if (empty($before['enable_source_ip_denylist'])) return false;
+        $old = rtrim((string) ($before['source_ip_deny_cidrs'] ?? ''), "\r\n");
+        $new = (string) ($now['source_ip_deny_cidrs'] ?? '');
+        unset($before['source_ip_deny_cidrs'], $now['source_ip_deny_cidrs']);
+        $prefix = $old === '' ? '' : $old . "\n";
+        if ($before !== $now || !str_starts_with($new, $prefix)) return false;
+        foreach (explode("\n", substr($new, strlen($prefix))) as $ip) {
+            if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)) return false;
+        }
+        return true;
     }
 
     private static function window(string $code, array $values): int

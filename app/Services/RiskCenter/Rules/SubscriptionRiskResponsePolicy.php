@@ -25,7 +25,33 @@ final class SubscriptionRiskResponsePolicy
     {
         $rule = (self::REQUEST_RULES + self::EXTRA_RULES)[$code] ?? null;
         $value = $rule === null ? null : ($config['response_'.$rule] ?? null);
+        if (is_array($value) && self::validAction($value, self::combinedResponses($rule))) return $value['credentials'];
         return in_array($value, self::ROTATIONS, true) ? $value : null;
+    }
+
+    private static function combinedResponses(string $rule): array
+    {
+        return $rule === 'malicious_ua' ? ['block_and_ban_ip'] : (in_array($rule, self::REQUEST_RULES, true) ? ['throttle'] : []);
+    }
+
+    public static function validAction(mixed $value, array $combined): bool
+    {
+        return is_array($value) && count($value) === 2
+            && in_array($value['response'] ?? null, $combined, true)
+            && in_array($value['credentials'] ?? null, self::ROTATIONS, true);
+    }
+
+    public static function responseWithRotation(string $code, array $config): ?string
+    {
+        $rule = (self::REQUEST_RULES + self::EXTRA_RULES)[$code] ?? null;
+        $value = $rule === null ? null : ($config['response_'.$rule] ?? null);
+        return is_array($value) && self::validAction($value, self::combinedResponses($rule)) ? $value['response'] : null;
+    }
+
+    public static function bansMaliciousSource(array $config): bool
+    {
+        return ($config['response_malicious_ua'] ?? 'block_and_ban_ip') === 'block_and_ban_ip'
+            || self::responseWithRotation('ua_blacklist', $config) === 'block_and_ban_ip';
     }
 
     public static function fields(): array
@@ -38,7 +64,10 @@ final class SubscriptionRiskResponsePolicy
             'client_ua_whitelist' => ['by_client'], 'behavior_baseline' => ['observe'], 'one_time' => ['reset_token_uuid']] as $rule => $options) {
             $fields['response_'.$rule] = ['type' => 'action', 'options' => $options, 'default' => $options[0]];
         }
-        foreach ($fields as &$field) $field['options'] = array_values(array_unique(array_merge($field['options'], self::ROTATIONS)));
+        foreach ($fields as $key => &$field) {
+            $field['options'] = array_values(array_unique(array_merge($field['options'], self::ROTATIONS)));
+            $field['combine_with_rotation'] = self::combinedResponses(substr($key, strlen('response_')));
+        }
         return $fields;
     }
 

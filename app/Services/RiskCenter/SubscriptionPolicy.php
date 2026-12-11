@@ -71,6 +71,16 @@ final class SubscriptionPolicy
         });
     }
 
+    public static function withBlockedIp(array $rules, string $ip, bool &$added): array
+    {
+        $text = (string) ($rules['source_ip_deny_cidrs'] ?? '');
+        $entries = array_map('trim', preg_split('/[\r\n,，]+/u', $text, -1, PREG_SPLIT_NO_EMPTY));
+        $added = !\Symfony\Component\HttpFoundation\IpUtils::checkIp($ip, $entries);
+        if ($added) $rules['source_ip_deny_cidrs'] = $text === '' ? $ip : rtrim($text, "\r\n") . "\n" . $ip;
+        $rules['enable_source_ip_denylist'] = true;
+        return $rules;
+    }
+
     public static function engine(): ?SubscriptionProtection
     {
         if (!self::builtin()) return null;

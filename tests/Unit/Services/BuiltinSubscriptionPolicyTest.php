@@ -382,6 +382,82 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         }
     }
 
+    #[\PHPUnit\Framework\Attributes\DataProvider('rotations')]
+    public function test_malicious_ua_bans_and_rotates_selected_credentials_only_once(string $action, bool $link, bool $uuid): void
+    {
+        $user = $this->installRotationFixture(['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-probe',
+            'enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '192.0.2.19/32']);
+        $admin = new SubscriptionControlController();
+        $revision = $admin->policy()->getData(true)['data']['revision'];
+        $combined = ['response' => 'block_and_ban_ip', 'credentials' => $action];
+        foreach (['response_rate','response_source_ip','response_node','response_browser_ua'] as $wrong) {
+            self::assertSame(422, $admin->savePolicy(Request::create('/', 'POST', ['revision' => $revision,
+                'rules' => [$wrong => $combined]]))->getStatusCode());
+        }
+        self::assertSame(200, $admin->savePolicy(Request::create('/', 'POST', ['revision' => $revision,
+            'rules' => ['response_malicious_ua' => $combined]]))->getStatusCode());
+        self::assertSame(403, $this->pullAs($user, '8.8.8.8'));
+        $fresh = $user->fresh();
+        self::assertSame($link, $user->token !== $fresh->token);
+        self::assertSame($uuid, $user->uuid !== $fresh->uuid);
+        self::assertSame(403, $this->pullAs($fresh, '8.8.8.8'));
+        $other = User::create(['uuid'=>'second-uuid','token'=>'second-link','transfer_enable'=>100]);
+        self::assertSame(403, $this->pullAs($other, '8.8.8.8'));
+        self::assertSame(['second-uuid','second-link'], [$other->refresh()->uuid,$other->token]);
+        self::assertSame(403, $this->pullAs($fresh, '1.1.1.1'));
+        self::assertSame([$action], DB::table(SubscriptionRuleRotation::TABLE)->pluck('action')->all());
+        self::assertSame([$fresh->token,$fresh->uuid], [$user->refresh()->token,$user->uuid]);
+        self::assertSame("192.0.2.19/32\n8.8.8.8\n1.1.1.1", SubscriptionPolicy::decode(SubscriptionPolicy::row()->config)['source_ip_deny_cidrs']);
+    }
+
+    public function test_combined_ua_receipt_failure_also_rolls_back_the_source_ban(): void
+    {
+        $user = $this->installRotationFixture(['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-probe',
+            'response_malicious_ua' => ['credentials' => 'reset_token_uuid','response' => 'block_and_ban_ip']]);
+        $before = SubscriptionPolicy::row()->config;
+        DB::statement("CREATE TRIGGER reject_receipt BEFORE INSERT ON v2_subscription_rule_rotation BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+        self::assertSame(503, $this->pullAs($user, '8.8.8.8'));
+        self::assertSame($before, SubscriptionPolicy::row()->config);
+        self::assertSame(['original-link','original-uuid'], [$user->refresh()->token, $user->uuid]);
+    }
+
+    public function test_independent_source_bans_merge_but_stale_rules_never_rotate(): void
+    {
+        $user = $this->installRotationFixture(['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-probe',
+            'enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '9.9.9.9',
+            'response_malicious_ua' => ['credentials' => 'reset_subscription','response' => 'block_and_ban_ip']]);
+        $snapshot = SubscriptionPolicy::engineValues(SubscriptionPolicy::row()->config);
+        $rotator = new SubscriptionRuleRotation();
+        $hit = fn ($account, $ip) => $rotator->apply($account, 'ua_blacklist', 'reset_subscription', $snapshot, null, $ip);
+        self::assertTrue($hit($user, '8.8.8.8'));
+        $other = User::create(['uuid'=>'second-uuid','token'=>'second-link','transfer_enable'=>100]);
+        self::assertFalse($hit($other, '8.8.8.8'));
+        self::assertTrue($hit($other, '1.1.1.1'));
+        SubscriptionPolicy::change(fn ($old) => array_replace($old, ['enable_ua_blacklist' => false]));
+        self::assertFalse($hit($other->fresh(), '1.0.0.1'));
+        self::assertSame("9.9.9.9\n8.8.8.8\n1.1.1.1", SubscriptionPolicy::decode(SubscriptionPolicy::row()->config)['source_ip_deny_cidrs']);
+        self::assertSame(2, DB::table(SubscriptionRuleRotation::TABLE)->count());
+    }
+
+    public function test_combined_ua_does_not_ban_private_source(): void
+    {
+        $user = $this->installRotationFixture(['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-probe',
+            'response_malicious_ua' => ['credentials' => 'reset_uuid','response' => 'block_and_ban_ip']]);
+        $before = SubscriptionPolicy::row()->config;
+        self::assertSame(403, $this->pullAs($user));
+        self::assertSame($before, SubscriptionPolicy::row()->config);
+        self::assertSame(['reset_uuid'], DB::table(SubscriptionRuleRotation::TABLE)->pluck('action')->all());
+    }
+
+    public function test_throttle_with_reset_remains_429_on_receipt_replay(): void
+    {
+        $user = $this->installRotationFixture(['enable_ua_reset_token' => true, 'ua_reset_keywords' => 'synthetic-probe',
+            'response_legacy_ua' => ['response' => 'throttle', 'credentials' => 'reset_subscription']]);
+        self::assertSame(429, $this->pullAs($user));
+        self::assertSame(429, $this->pullAs($user->fresh()));
+        self::assertSame(['reset_subscription'], DB::table(SubscriptionRuleRotation::TABLE)->pluck('action')->all());
+    }
+
     public function test_denied_source_cannot_trigger_ua_rotation_and_failed_receipt_rolls_back_both_secrets(): void
     {
         $user = $this->installRotationFixture(['enable_ua_blacklist' => true, 'ua_blacklist' => 'synthetic-probe',
