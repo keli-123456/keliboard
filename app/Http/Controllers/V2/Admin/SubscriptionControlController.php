@@ -10,7 +10,10 @@ use App\Services\SubscriptionAiAutomationService;
 use App\Services\SubscriptionAiBenchmarkService;
 use App\Services\RiskCenter\SubscriptionPolicy;
 use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
+use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -165,7 +168,7 @@ class SubscriptionControlController extends Controller
                 'recent_event_count' => count($events),
                 'recent_reset_count' => $resetCount,
                 'last_trigger_at' => $events[0]['created_at'] ?? null,
-            ] + $ipIntelligenceStats,
+            ] + $this->dailyResetStats() + $ipIntelligenceStats,
             'recent_events' => $events,
         ]);
     }
@@ -173,6 +176,21 @@ class SubscriptionControlController extends Controller
     public function sourceIpBlocks(SubscriptionSourceIpBlockService $service): JsonResponse
     {
         return $this->success($service->list());
+    }
+
+    private function dailyResetStats(): array
+    {
+        if (!Schema::hasTable(SubscriptionRuleRotation::TABLE)) {
+            return ['today_reset_accounts' => null, 'today_reset_count' => null];
+        }
+
+        $now = CarbonImmutable::now('Asia/Shanghai');
+        $totals = DB::table(SubscriptionRuleRotation::TABLE)
+            ->whereBetween('applied_at', [$now->startOfDay()->timestamp, $now->timestamp])
+            ->selectRaw('COUNT(DISTINCT user_id) AS accounts, COUNT(*) AS resets')
+            ->first();
+
+        return ['today_reset_accounts' => (int) $totals->accounts, 'today_reset_count' => (int) $totals->resets];
     }
 
     public function unblockSourceIp(Request $request, SubscriptionSourceIpBlockService $service): JsonResponse
