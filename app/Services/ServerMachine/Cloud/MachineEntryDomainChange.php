@@ -8,7 +8,6 @@ use App\Models\MachineFailoverDnsSet as DnsSet;
 use App\Models\MachineFailoverManagedRecord as Binding;
 use App\Models\MachineFailoverMember;
 use App\Services\ServerMachine\Dns\DnsProviderClient;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -161,9 +160,9 @@ final class MachineEntryDomainChange
             $m = $this->manifest($job);
             $set = DnsSet::where('service_id',$job->service_id)->findOrFail($job->set_id);
             $work = fn () => $this->advance($job,$set,$m,$admin);
-            return Cache::lock('machine-dns:hostname:'.hash('sha256',$m['old']),120)->block(2,fn () =>
-                Cache::lock('machine-dns:hostname:'.hash('sha256',$m['host']),120)->block(2,fn () =>
-                    Cache::lock('machine-dns:credential:'.$set->credential_id,120)->block(2,$work)));
+            return MachineFailoverDnsRegistry::hostnameLock($m['old'])->block(2,fn () =>
+                MachineFailoverDnsRegistry::hostnameLock($m['host'])->block(2,fn () =>
+                    MachineFailoverDnsRegistry::credentialLock($set->credential_id)->block(2,$work)));
         });
     }
 

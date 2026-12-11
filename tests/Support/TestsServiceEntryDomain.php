@@ -19,6 +19,20 @@ use PHPUnit\Framework\Attributes\DataProvider;
 
 trait TestsServiceEntryDomain
 {
+    public function test_entry_domain_uses_existing_dns_writer_lock_keys(): void
+    {
+        $host='entry.example.test';
+        foreach ([
+            ['machine-dns:hostname:'.hash('sha256',$host), fn () => \App\Services\ServerMachine\Cloud\MachineFailoverDnsRegistry::hostnameLock($host)],
+            ['machine-dns:credential:19', fn () => \App\Services\ServerMachine\Cloud\MachineFailoverDnsRegistry::credentialLock(19)],
+        ] as [$key,$make]) {
+            $existing=\Illuminate\Support\Facades\Cache::lock($key,120);
+            self::assertTrue($existing->get());
+            try { self::assertFalse($make()->get()); }
+            finally { $existing->release(); }
+        }
+    }
+
     public function test_entry_domain_for_enrolled_cloudflare_a_without_ipv6(): void
     {
         $this->fixtures=[$this->fixture(2,sampleAge:48)];

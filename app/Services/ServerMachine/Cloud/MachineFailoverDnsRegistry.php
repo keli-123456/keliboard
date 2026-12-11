@@ -20,6 +20,24 @@ class MachineFailoverDnsRegistry
         'dns_cutover' => false, 'cloud_writes' => 0, 'dns_writes' => 0, 'propagation_verified' => false];
 
     public function __construct(private MachineFailoverServiceRegistry $registry) {}
+
+    private static function dnsLock(string $key): \Illuminate\Contracts\Cache\Lock
+    {
+        return class_exists(MachineFailoverDomainState::class)
+            ? MachineFailoverDomainState::lock($key, 120)
+            : Cache::lock($key, 120);
+    }
+
+    public static function hostnameLock(string $hostname): \Illuminate\Contracts\Cache\Lock
+    {
+        return self::dnsLock('machine-dns:hostname:' . hash('sha256', $hostname));
+    }
+
+    public static function credentialLock(int $credential): \Illuminate\Contracts\Cache\Lock
+    {
+        return self::dnsLock('machine-dns:credential:' . $credential);
+    }
+
     public function available(): bool
     {
         foreach (['set', 'slot', 'run'] as $name) if (!Schema::hasTable('v2_machine_failover_dns_' . $name)) return false;
@@ -92,8 +110,8 @@ class MachineFailoverDnsRegistry
             $aliyunMinimum = $policy['min_ttl'];
             if ($ttl < $aliyunMinimum) throw new CloudException('dns_ttl_below_minimum');
         }
-        return $this->registry->locked(fn () => Cache::lock('machine-dns:hostname:' . hash('sha256', $hostname), 120)->block(2,
-            fn () => Cache::lock('machine-dns:credential:' . $input['credential_id'], 120)->block(2,
+        return $this->registry->locked(fn () => self::hostnameLock($hostname)->block(2,
+            fn () => self::credentialLock($input['credential_id'])->block(2,
                 fn () => DB::transaction(function () use ($input, $admin, $hostname, $zoneName, $ttl, $aliyunMinimum) {
                     $this->registry->actor($admin); $service = $this->service($input['service_id'], $input['service_revision']); $this->idle($service->id);
                     $credential = MachineDnsCredential::query()->find($input['credential_id']);
