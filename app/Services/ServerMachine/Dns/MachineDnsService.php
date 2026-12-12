@@ -129,6 +129,7 @@ class MachineDnsService
             $row = MachineDnsCredential::query()->findOrFail($id);
             if ($row->revision !== $revision) throw new DnsException('config_changed');
             if (MachineDnsBinding::query()->where('credential_id', $id)->exists()) throw new DnsException('credential_in_use');
+            if (Schema::hasTable(\App\Services\Node\NodeCloudflare::TABLE) && DB::table(\App\Services\Node\NodeCloudflare::TABLE)->where('credential_id',$id)->exists()) throw new DnsException('credential_in_use');
             if (Schema::hasTable('v2_machine_failover_dns_set') && DB::table('v2_machine_failover_dns_set')->where('credential_id', $id)->exists()) throw new DnsException('credential_in_use');
             if (Schema::hasTable('v2_machine_failover_policy') && DB::table('v2_machine_failover_policy')->where('dns_credential_id', $id)->exists()) throw new DnsException('credential_in_use');
             if (Schema::hasTable('v2_machine_owned_dns') && DB::table('v2_machine_owned_dns')->where('credential_id', $id)->exists()) throw new DnsException('credential_in_use');
@@ -152,6 +153,7 @@ class MachineDnsService
             if (Schema::hasTable('v2_machine_owned_dns') && DB::table('v2_machine_owned_dns')->where('hostname', $binding->hostname)->exists()) throw new DnsException('record_in_use');
             return $this->lock('record:' . $binding->record_scope, function () use ($input, $admin, $credential, $machine, $binding) {
                 if (MachineDnsBinding::query()->where('record_scope', $binding->record_scope)->exists()) throw new DnsException('record_in_use');
+                if (Schema::hasTable(\App\Services\Node\NodeCloudflare::TABLE) && DB::table(\App\Services\Node\NodeCloudflare::TABLE)->where('hostname',$binding->hostname)->exists()) throw new DnsException('record_in_use');
                 $target = $this->target($binding, $machine);
                 $record = $this->provider->inspect($credential, $binding);
                 $this->assertRecord($binding, $record);

@@ -9,6 +9,7 @@ use App\Models\Server;
 use App\Models\ServerConfigRevision;
 use App\Services\NodeRealtime\NodeRealtimePublisher;
 use App\Services\NodeRealtime\NodeRealtimeStatusService;
+use App\Services\ServerMachine\Cloud\MachineFailoverDnsRegistry;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -45,6 +46,7 @@ final class ServerConfigHistoryService
         if (isset($values['rate'])) $values['rate'] = (float) $values['rate'];
         if (isset($values['port'])) $values['port'] = (string) $values['port'];
         if (Schema::hasTable(NodeAddressSource::TABLE)) $values['address_source'] = NodeAddressSource::current((int)$server->id);
+        if ($entry = NodeCloudflare::settings((int)$server->id)) $values['cf_entry'] = $entry;
         return $this->canonical($values);
     }
 
@@ -75,7 +77,7 @@ final class ServerConfigHistoryService
         if (($after['address_source']['mode'] ?? null) === 'report') {
             abort_unless((int)($after['machine_id'] ?? 0) === (int)$after['address_source']['machine_id'],422,'绑定机器已变化，请重新选择地址来源');
         }
-        return $this->canonical($after);
+        return $this->canonical(NodeCloudflare::propose($after, $payload));
     }
 
     private function draftHash(array $after, array $payload): string
@@ -96,13 +98,29 @@ final class ServerConfigHistoryService
 
     public function persist(?int $id, array $payload, ?int $actorId, ?int $sourceId = null): Server
     {
-        if (!isset($payload['address_source'])) return $this->saveTransaction($id,$payload,$actorId,$sourceId);
+        if (isset($payload['cf_entry'])) {
+            abort_unless($actorId && \App\Models\User::whereKey($actorId)->where('is_admin',true)->where('banned',false)->exists(),403);
+        }
+        $save = function (bool $domainLocked = false) use ($id,$payload,$actorId,$sourceId) {
+            $commit = fn () => $this->saveTransaction($id,$payload,$actorId,$sourceId,$domainLocked);
+            $entry = $payload['cf_entry'] ?? null;
+            if (!isset($entry['label'],$entry['zone_name']) || !($entry['enabled'] ?? false)) return $commit();
+            // Same lock order as service DNS: registry, then hostname, through commit.
+            $lock = MachineFailoverDnsRegistry::hostnameLock(strtolower(NodeCloudflare::hostname($entry)));
+            abort_unless($lock->get(), 409, '入口域名正在配置，请稍后重试');
+            try {
+                return $commit();
+            } finally {
+                $lock->release();
+            }
+        };
+        if (!isset($payload['address_source'])) return $save();
         $registry = app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry::class);
         $registry->actor((int)$actorId);
         if (($payload['address_source']['mode'] ?? null) === 'service' || ($id && NodeAddressSource::current($id)['mode'] === 'service')) {
-            return $registry->locked(fn () => $this->saveTransaction($id,$payload,$actorId,$sourceId,true));
+            return $registry->locked(fn () => $save(true));
         }
-        return $this->saveTransaction($id,$payload,$actorId,$sourceId);
+        return $save();
     }
 
     private function saveTransaction(?int $id, array $payload, ?int $actorId, ?int $sourceId, bool $domainLocked = false): Server
@@ -139,8 +157,14 @@ final class ServerConfigHistoryService
             }
             $server->fill($params)->save();
             if (isset($payload['address_source'])) NodeAddressSource::apply($server,$payload['address_source'],(int)$actorId);
+            if (isset($before['cf_entry']) || isset($after['cf_entry'])) {
+                $fields = ['cf_entry','host','address_source','machine_id','type','port','server_port','protocol_settings','enabled'];
+                if (array_filter($fields, fn ($key) => ($before[$key] ?? null) !== ($after[$key] ?? null))) {
+                    NodeCloudflare::save($server,$after,(int)$actorId);
+                }
+            }
             $after = $this->snapshot($server->fresh());
-            $subscriptionOnly = $id && !array_filter($changes,static fn ($c) => !str_starts_with($c['field'],'address_source.'));
+            $subscriptionOnly = $id && !array_filter($changes,static fn ($c) => !str_starts_with($c['field'],'address_source.') && !str_starts_with($c['field'],'cf_entry.'));
             $eventId = $subscriptionOnly ? null : (string) Str::uuid();
             $groupChanged = ($before['group_ids'] ?? []) !== ($after['group_ids'] ?? []);
             $this->record($server, $after, $changes, $sourceId ? 'restore' : 'save', $actorId, $eventId, $sourceId);
@@ -225,7 +249,7 @@ final class ServerConfigHistoryService
                 ? !in_array(explode('.', $path)[0], ['code', 'spectific_key', 'ips', 'excludes'], true)
                 : in_array(substr($path, 18), self::PUBLIC_SETTINGS, true);
             if (is_array($old) || is_array($new)) {
-                $canDescend = $path === 'address_source' || $path === 'protocol_settings' || in_array($path, ['protocol_settings.tls', 'protocol_settings.tls_settings',
+                $canDescend = $path === 'cf_entry' || $path === 'address_source' || $path === 'protocol_settings' || in_array($path, ['protocol_settings.tls', 'protocol_settings.tls_settings',
                     'protocol_settings.ech', 'protocol_settings.bandwidth', 'protocol_settings.obfs', 'protocol_settings.network_settings',
                     'protocol_settings.network_settings.masquerade'], true);
                 if ($canDescend) {

@@ -21,11 +21,11 @@ class MachineFailoverDnsRegistry
 
     public function __construct(private MachineFailoverServiceRegistry $registry) {}
 
-    private static function dnsLock(string $key): \Illuminate\Contracts\Cache\Lock
+    private static function dnsLock(string $key, int $seconds = 120): \Illuminate\Contracts\Cache\Lock
     {
         return class_exists(MachineFailoverDomainState::class)
-            ? MachineFailoverDomainState::lock($key, 120)
-            : Cache::lock($key, 120);
+            ? MachineFailoverDomainState::lock($key, $seconds)
+            : Cache::lock($key, $seconds);
     }
 
     public static function hostnameLock(string $hostname): \Illuminate\Contracts\Cache\Lock
@@ -33,9 +33,9 @@ class MachineFailoverDnsRegistry
         return self::dnsLock('machine-dns:hostname:' . hash('sha256', $hostname));
     }
 
-    public static function credentialLock(int $credential): \Illuminate\Contracts\Cache\Lock
+    public static function credentialLock(int $credential, int $seconds = 120): \Illuminate\Contracts\Cache\Lock
     {
-        return self::dnsLock('machine-dns:credential:' . $credential);
+        return self::dnsLock('machine-dns:credential:' . $credential, $seconds);
     }
 
     public function available(): bool
@@ -229,7 +229,8 @@ class MachineFailoverDnsRegistry
     public function conflict(string $hostname, ?int $except): void
     {
         if (DnsSet::query()->where('hostname', $hostname)->when($except, fn ($q) => $q->where('id', '!=', $except))->exists()) throw new CloudException('dns_record_conflict');
-        foreach (['v2_machine_dns_binding' => 'hostname', 'v2_machine_owned_dns' => 'hostname', 'v2_machine_failover_policy' => 'dns_hostname'] as $table => $field)
+        foreach (['v2_machine_dns_binding' => 'hostname', 'v2_machine_owned_dns' => 'hostname',
+            'v2_machine_failover_policy' => 'dns_hostname', 'v2_node_cf_entry' => 'hostname'] as $table => $field)
             if (Schema::hasTable($table) && DB::table($table)->where($field, $hostname)->exists()) throw new CloudException('dns_record_conflict');
     }
     private function hasFollowers(int $set): bool

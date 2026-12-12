@@ -37,6 +37,7 @@ class Kernel extends ConsoleKernel
         $schedule->command('check:order')->everyMinute()->onOneServer();
         $schedule->command('machines:advance-rollouts')->everyMinute()->onOneServer()->withoutOverlapping(2);
         $schedule->command('machines:dns-sync')->everyMinute()->onOneServer()->withoutOverlapping(2);
+        $schedule->command('nodes:sync-cloudflare')->everyMinute()->onOneServer()->withoutOverlapping(6)->runInBackground();
         $schedule->command('machines:advance-notices')->everyMinute()->onOneServer()->withoutOverlapping(2);
         if (config('machine_failover.observe_enabled') === true) {
             $schedule->command('machines:observe-failover')->everyFiveSeconds()->onOneServer()->withoutOverlapping(2);

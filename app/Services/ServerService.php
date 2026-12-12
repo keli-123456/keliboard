@@ -86,6 +86,7 @@ class ServerService
 
         $servers = \App\Services\ServerMachine\Cloud\MachineEntryDomainNodes::forSubscription($servers);
         $servers = \App\Services\Node\NodeAddressSource::project($servers);
+        $servers = \App\Services\Node\NodeCloudflare::project($servers);
         foreach ($servers as &$server) {
             if ($offer = $observationOffers[$server['id']] ?? null) {
                 $server['host'] = $offer['ip'];

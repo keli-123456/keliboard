@@ -58,6 +58,9 @@ class MachineOwnedDnsService
                 $this->acceptance->requireDnsReady($instance, $policy, $admin);
                 $credential = $this->credential($policy->dns_credential_id, $policy->dns_credential_revision);
                 if (MachineDnsBinding::query()->where('hostname', $policy->dns_hostname)->exists()) throw new CloudException('dns_record_conflict');
+                if (Schema::hasTable('v2_node_cf_entry') && DB::table('v2_node_cf_entry')->where('hostname', $policy->dns_hostname)->exists()) {
+                    throw new CloudException('dns_record_conflict');
+                }
                 $record = OwnedDns::query()->where('policy_id', $policy->id)->first();
                 if (!$record) {
                     $record = OwnedDns::query()->create(['policy_id' => $policy->id, 'credential_id' => $credential->id,

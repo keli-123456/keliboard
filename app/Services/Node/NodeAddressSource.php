@@ -63,7 +63,10 @@ final class NodeAddressSource
             }
         }
         $source = self::current($node);
-        return ['source'=>$source,'expected'=>self::fingerprint($source),'choices'=>$domains['choices'],'reports'=>$ips];
+        return ['source'=>$source,'expected'=>self::fingerprint($source),'choices'=>$domains['choices'],'reports'=>$ips,
+            'cf_entry'=>NodeCloudflare::view($node),
+            'cf_credentials'=>Schema::hasTable(NodeCloudflare::TABLE)
+                ? \App\Models\MachineDnsCredential::where('provider','cloudflare')->orderBy('id')->get(['id','name']) : null];
     }
 
     public static function fingerprint(array $source): string

@@ -279,7 +279,7 @@ class DnsProviderClient
         return $this->cloudflareRequest($credential, $method, '/zones/' . $binding->zone . '/dns_records/' . $binding->record_id, $data)['result'];
     }
 
-    private function cloudflareRequest(MachineDnsCredential $credential, string $method, string $path, array $data = [], array $query = []): array
+    protected function cloudflareRequest(MachineDnsCredential $credential, string $method, string $path, array $data = [], array $query = []): array
     {
         try {
             $response = Http::withToken($credential->credentials['api_token'])->acceptJson()->connectTimeout(5)->timeout(10)
