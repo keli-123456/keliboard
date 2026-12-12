@@ -34,6 +34,8 @@ final class Ipv4ObservationTest extends TestCase
             'machine_provision_task'=>'id text,status text,machine_id int,installation_id text',
         ] as $table=>$definition) DB::statement("CREATE TABLE v2_$table ($definition)");
         (require database_path('migrations/2026_12_12_180000_create_ipv4_observation_rounds.php'))->up();
+        (require database_path('migrations/2026_12_12_230000_add_ipv4_observation_evidence.php'))->up();
+        Carbon::setTestNow(Carbon::createFromTimestampUTC(30));
         $template = ['id'=>10,'machine_id'=>17,'show'=>0,'enabled'=>1,'host'=>'hidden.invalid','name'=>'watch','group_ids'=>'["1"]',
             'port'=>'443','type'=>'shadowsocks','protocol_settings'=>'{"cipher":"aes-128-gcm"}'];
         DB::table('v2_server')->insert([$template,['id'=>11,'show'=>1,'host'=>'ordinary.test']+$template]);
@@ -61,12 +63,24 @@ final class Ipv4ObservationTest extends TestCase
 
     protected function tearDown(): void { Carbon::setTestNow(); parent::tearDown(); }
 
+    private function warm(int $start=40, string $ip=self::IP, string $install='a'): void
+    {
+        for ($t=$start;$t<=$start+60;$t+=5) $this->sample($t,'ipv4_reachable',$ip,$install);
+    }
+
+    private function read(string $view, int $round=1): array
+    {
+        $r=Request::create('/risk','GET',compact('view','round'));
+        $r->setUserResolver(fn()=>(new User())->forceFill(['is_admin'=>true]));
+        return (new ObservationController())->index($r)->getData(true)['data'];
+    }
+
     public function test_seal_only_local_contiguous_samples_and_never_recount_a_recovery_or_reused_ip(): void
     {
         $this->sample(100); $this->sample(105,'ipv4_all_failed');
         $this->sample(110,'agent_offline'); $this->sample(115,'ipv4_all_failed');
         $this->sample(115,'ipv4_all_failed'); $this->sample(120,'ipv4_all_failed',self::IP,'sibling');
-        self::assertSame(1,(int)DB::table(W::B)->value('failures'));
+        self::assertSame(0,(int)DB::table(W::B)->value('failures'));
         $this->sample(125,'probe_unknown'); self::assertNull(DB::table(W::R)->value('sealed_at'));
         $this->sample(130,'ipv4_all_failed',ctx:'changed'); $this->sample(135,'ipv4_all_failed',ctx:'changed');
         self::assertNull(DB::table(W::R)->value('sealed_at'));
@@ -92,7 +106,7 @@ final class Ipv4ObservationTest extends TestCase
 
     public function test_hidden_subscription_projection_group_permissions_and_rendered_200_only(): void
     {
-        $this->sample(100); $seed=DB::table(W::R)->value('seed');
+        $this->warm(); $seed=DB::table(W::R)->value('seed');
         $id=1; while (!W::selected($seed,$id)) $id++;
         $other=1; while (W::selected($seed,$other)) $other++;
         $u=$this->account($id); $offers=W::offers($u); self::assertSame(self::IP,$offers[10]['ip']);
@@ -110,13 +124,15 @@ final class Ipv4ObservationTest extends TestCase
         $send($res); $send($res); self::assertSame(1,DB::table(W::D)->count());
         self::assertSame($id,(int)DB::table(W::D)->value('user_id'));
         W::configure(10,2,false); self::assertSame([],W::offers($u));
+        DB::table(W::D)->delete();
+        $send($res); self::assertSame(0,DB::table(W::D)->count());
         DB::table('v2_server')->where('id',10)->update(['show'=>1]);
         self::assertSame(['ordinary.test'],array_column(ServerService::getAvailableServers($u),'host'));
     }
 
     public function test_roster_freezes_at_first_failure_and_not_all_exposed_accounts_are_hits(): void
     {
-        $this->sample(100); $id=DB::table(W::R)->value('id'); $q=DB::table(W::D);
+        $this->warm(); $id=DB::table(W::R)->value('id'); $q=DB::table(W::D);
         foreach ([1=>101,2=>105,3=>108] as $user=>$t) $q->insert(['user_id'=>$user,'round_id'=>$id,'first_at'=>$t]);
         $this->sample(105,'ipv4_all_failed'); $this->sample(110,'ipv4_all_failed');
         $controller=new ObservationController();
@@ -126,11 +142,283 @@ final class Ipv4ObservationTest extends TestCase
         };
         self::assertSame(1,(int)$read('rounds')['rows'][0]['accounts']);
         self::assertSame([1],array_map('intval',array_column($read('roster')['rows'],'user_id')));
-        $this->instance(2,self::NEXT,'b'); $this->sample(120,'ipv4_reachable',self::NEXT,'b');
-        DB::table(W::D)->insert(['user_id'=>1,'round_id'=>DB::table(W::R)->max('id'),'first_at'=>121]);
-        $this->sample(125,'ipv4_all_failed',self::NEXT,'b'); $this->sample(130,'ipv4_all_failed',self::NEXT,'b');
+        $this->instance(2,self::NEXT,'b'); $this->warm(120,self::NEXT,'b');
+        DB::table(W::D)->insert(['user_id'=>1,'round_id'=>DB::table(W::R)->max('id'),'first_at'=>181]);
+        $this->sample(185,'ipv4_all_failed',self::NEXT,'b'); $this->sample(190,'ipv4_all_failed',self::NEXT,'b');
         $accounts=$read('accounts')['rows']; self::assertSame([2,0,0],array_map('intval',array_column($accounts,'hits')));
         self::assertSame(2,(int)$accounts[0]['exposed']);
+        self::assertSame(185,(int)$accounts[0]['last_hit']);
+    }
+
+    public function test_blank_control_has_no_delivery_and_early_failure_is_excluded_even_after_recovery(): void
+    {
+        for ($t=40;$t<=95;$t+=5) $this->sample($t);
+        $seed=DB::table(W::R)->value('seed');
+        $id=1; while (!W::selected($seed,$id)) $id++;
+        self::assertSame([],W::offers($this->account($id)));
+        self::assertSame('control',$this->read('monitor')['bindings'][0]['state']);
+        $this->sample(100,'ipv4_all_failed'); $this->sample(105,'ipv4_all_failed');
+        self::assertSame('before_delivery',$this->read('integrity')['rows'][0]['evidence_issue']);
+        $this->sample(110); $this->sample(115,'ipv4_all_failed'); $this->sample(120,'ipv4_all_failed');
+        self::assertSame('repeat_fault',DB::table(W::B)->value('state'));
+        self::assertSame(100,(int)DB::table(W::R)->value('fault_at'));
+        self::assertSame(110,(int)DB::table(W::R)->value('recovered_at'));
+        $this->sample(125);
+        self::assertSame([],W::offers($this->account($id)));
+        self::assertSame([], $this->read('accounts')['rows']);
+    }
+
+    public function test_stale_baseline_does_not_confirm_failure_or_link_incomplete_rounds(): void
+    {
+        $this->warm();
+        DB::table(W::D)->insert(['round_id'=>1,'user_id'=>4,'first_at'=>101]);
+        $this->sample(86500,'ipv4_all_failed'); $this->sample(86505,'ipv4_all_failed');
+        self::assertNull(DB::table(W::R)->value('fault_at'));
+        $this->sample(86510); $this->sample(86515,'ipv4_all_failed'); $this->sample(86520,'ipv4_all_failed');
+        self::assertSame(86515,(int)DB::table(W::R)->value('fault_at'));
+        self::assertSame('probe_gap',$this->read('integrity')['rows'][0]['evidence_issue']);
+        $row=$this->read('accounts')['rows'][0];
+        self::assertSame([1,0,0],[(int)$row['exposed'],(int)$row['hits'],(int)$row['normal_rounds']]);
+    }
+
+    public function test_missing_sample_before_any_delivery_restarts_control_in_the_same_round(): void
+    {
+        $this->warm();
+        $this->sample(105,'agent_offline');
+        self::assertNull(DB::table(W::R)->value('ready_at'));
+        $this->sample(110);
+        self::assertSame('control',DB::table(W::B)->value('state'));
+        $this->warm(110);
+        self::assertSame(1,DB::table(W::R)->count());
+        self::assertSame(170,(int)DB::table(W::R)->value('ready_at'));
+        self::assertNull(DB::table(W::R)->value('evidence_issue'));
+    }
+
+    public function test_pause_ends_review_only_scope_and_resume_does_not_recycle_distributed_ip(): void
+    {
+        $this->warm(); $ref=\App\Services\ServerMachine\MachineRiskActivity::installationRef(17,'a');
+        DB::table(W::D)->insert(['round_id'=>1,'user_id'=>4,'first_at'=>100]);
+        Carbon::setTestNow(Carbon::createFromTimestampUTC(101));
+        W::configure(10,2,false);
+        self::assertSame(101,(int)DB::table(W::R)->value('ended_at'));
+        self::assertTrue(W::reviewOnlyEpisode(17,$ref,100));
+        self::assertFalse(W::reviewOnlyEpisode(17,$ref,101));
+        Carbon::setTestNow(Carbon::createFromTimestampUTC(110));
+        W::configure(10,2,true); $this->sample(115);
+        self::assertFalse(W::reviewOnlyEpisode(17,$ref,105));
+        self::assertSame('reused_ip',DB::table(W::B)->value('state'));
+        self::assertSame(1,DB::table(W::R)->count());
+    }
+
+    public function test_pause_before_distribution_restarts_control_without_regrouping_or_covering_the_pause(): void
+    {
+        $this->warm();
+        $seed=DB::table(W::R)->value('seed');
+        $ref=\App\Services\ServerMachine\MachineRiskActivity::installationRef(17,'a');
+        Carbon::setTestNow(Carbon::createFromTimestampUTC(101));
+        W::configure(10,2,false);
+        Carbon::setTestNow(Carbon::createFromTimestampUTC(110));
+        W::configure(10,2,true);
+        for ($t=115;$t<=170;$t+=5) $this->sample($t);
+        self::assertSame('control',DB::table(W::B)->value('state'));
+        self::assertNull(DB::table(W::R)->value('ready_at'));
+        $this->sample(175);
+        self::assertSame(1,DB::table(W::R)->count());
+        self::assertSame($seed,DB::table(W::R)->value('seed'));
+        self::assertSame(175,(int)DB::table(W::R)->value('ready_at'));
+        self::assertTrue(W::reviewOnlyEpisode(17,$ref,100));
+        self::assertFalse(W::reviewOnlyEpisode(17,$ref,105));
+        self::assertTrue(W::reviewOnlyEpisode(17,$ref,115));
+    }
+
+    public function test_paused_address_cannot_be_claimed_by_another_installation_or_reopened_after_sealing(): void
+    {
+        $this->sample(40); W::configure(10,2,false);
+        $this->instance(2,self::IP,'b'); W::configure(10,2,true);
+        $this->sample(45,'ipv4_reachable',self::IP,'b');
+        self::assertSame('reused_ip',DB::table(W::B)->value('state'));
+        $this->instance(3,self::NEXT,'c');
+        $this->sample(50,'ipv4_reachable',self::NEXT,'c');
+        $this->sample(55,'ipv4_all_failed',self::NEXT,'c');
+        $this->sample(60,'ipv4_all_failed',self::NEXT,'c');
+        W::configure(10,2,false); W::configure(10,2,true);
+        $this->sample(65,'ipv4_reachable',self::NEXT,'c');
+        self::assertSame('reused_ip',DB::table(W::B)->value('state'));
+        self::assertSame(2,DB::table(W::R)->count());
+    }
+
+    public function test_fast_failure_is_not_another_period_and_healthy_sample_still_breaks_a_streak(): void
+    {
+        $this->warm();
+        $this->sample(105,'ipv4_all_failed'); $this->sample(106,'ipv4_all_failed');
+        self::assertSame(1,(int)DB::table(W::B)->value('failures'));
+        self::assertSame(105,(int)DB::table(W::B)->value('last_check'));
+        self::assertNull(DB::table(W::R)->value('sealed_at'));
+        $this->sample(107);
+        self::assertSame(0,(int)DB::table(W::B)->value('failures'));
+        $this->sample(112,'ipv4_all_failed'); $this->sample(116,'ipv4_all_failed');
+        self::assertNull(DB::table(W::R)->value('sealed_at'));
+        $this->sample(117,'ipv4_all_failed');
+        self::assertSame(112,(int)DB::table(W::R)->value('fault_at'));
+        self::assertSame(117,(int)DB::table(W::R)->value('sealed_at'));
+    }
+
+    public function test_a_silent_missing_period_resets_failure_and_requires_new_healthy_baseline(): void
+    {
+        $this->warm();
+        DB::table(W::D)->insert(['round_id'=>1,'user_id'=>4,'first_at'=>101]);
+        $this->sample(105,'ipv4_all_failed'); $this->sample(115,'ipv4_all_failed'); $this->sample(120,'ipv4_all_failed');
+        self::assertSame('waiting',DB::table(W::B)->value('state'));
+        self::assertSame(0,(int)DB::table(W::B)->value('failures'));
+        self::assertNull(DB::table(W::R)->value('sealed_at'));
+        self::assertSame('probe_gap',DB::table(W::R)->value('evidence_issue'));
+        self::assertSame(1,DB::table(W::G)->count());
+        $this->warm(125);
+        self::assertSame('healthy',DB::table(W::B)->value('state'));
+        $this->sample(190,'ipv4_all_failed'); $this->sample(195,'ipv4_all_failed');
+        self::assertSame('before_delivery',DB::table(W::R)->value('evidence_issue'));
+        self::assertSame(0,(int)$this->read('accounts')['rows'][0]['hits']);
+    }
+
+    public function test_new_window_requires_fresh_render_and_online_proof_and_keeps_old_receipts(): void
+    {
+        $this->warm();
+        $seed=DB::table(W::R)->value('seed'); $id=1;
+        while (!W::selected($seed,$id)) $id++;
+        $u=$this->account($id);
+        $prepare=function () use ($u) {
+            $offers=W::offers($u);
+            $renderer=new General($u,ServerService::getAvailableServers($u,$offers));
+            $res=$renderer->handle(); $r=Request::create('/subscribe');
+            ObservationDelivery::rendered($r,$u,$renderer,$res,$offers);
+            return new RequestHandled($r,$res);
+        };
+        $late=$prepare();
+        ObservationDelivery::finish($prepare());
+        $proof=['run_id'=>str_repeat('a',32),'revision'=>1,'users'=>[$id],'sampled_at'=>101];
+        ObservationDelivery::online(17,10,'a',$proof,102);
+        $this->sample(105,'agent_offline'); $this->sample(110,'probe_unknown');
+        $this->sample(115);
+        self::assertSame('control',DB::table(W::B)->value('state'));
+        self::assertSame([],W::offers($u));
+        $this->warm(115);
+        self::assertSame('healthy',DB::table(W::B)->value('state'));
+        self::assertSame(1,(int)$this->read('integrity')['rows'][0]['resumptions']);
+        self::assertSame(1,DB::table(W::G)->count());
+        self::assertSame(105,(int)DB::table(W::G)->value('started_at'));
+        self::assertSame(175,(int)DB::table(W::G)->value('resumed_at'));
+        self::assertSame($seed,DB::table(W::R)->value('seed'));
+        ObservationDelivery::finish($late);
+        self::assertNull(DB::table(W::D)->value('renewed_at'));
+        self::assertNull($this->read('roster')['rows'][0]['online_at']);
+        ObservationDelivery::online(17,10,'a',['sampled_at'=>176]+$proof,177);
+        self::assertNull(DB::table(W::D)->value('renewed_online_at'));
+        Carbon::setTestNow(Carbon::createFromTimestampUTC(177));
+        ObservationDelivery::finish($prepare());
+        self::assertNull($this->read('roster')['rows'][0]['online_at']);
+        ObservationDelivery::online(17,10,'a',['sampled_at'=>178]+$proof,179);
+        $this->sample(180);
+        ObservationDelivery::finish($prepare());
+        $d=DB::table(W::D)->first();
+        self::assertSame([100,102,177,179],[(int)$d->first_at,(int)$d->online_at,(int)$d->renewed_at,(int)$d->renewed_online_at]);
+        $this->sample(185,'ipv4_all_failed'); $this->sample(190,'ipv4_all_failed');
+        $row=$this->read('accounts')['rows'][0];
+        self::assertSame([1,1,1],[(int)$row['exposed'],(int)$row['hits'],(int)$row['online_hits']]);
+    }
+
+    public function test_only_verified_same_installation_online_after_delivery_and_before_fault_counts(): void
+    {
+        $this->warm();
+        DB::table(W::D)->insert(['round_id'=>1,'user_id'=>4,'first_at'=>101]);
+        $proof=['run_id'=>str_repeat('a',32),'revision'=>1,'users'=>[4,5],'sampled_at'=>102];
+        ObservationDelivery::online(17,10,'sibling',$proof,103);
+        ObservationDelivery::online(17,11,'a',$proof,103);
+        ObservationDelivery::online(99,10,'a',$proof,103);
+        ObservationDelivery::online(17,10,'a',['run_id'=>'invalid']+$proof,103);
+        ObservationDelivery::online(17,10,'a',['sampled_at'=>101]+$proof,103);
+        self::assertNull(DB::table(W::D)->value('online_at'));
+        ObservationDelivery::online(17,10,'a',$proof,103);
+        ObservationDelivery::online(17,10,'a',$proof,104);
+        self::assertSame(1,DB::table(W::D)->count());
+        self::assertSame(103,(int)$this->read('roster')['rows'][0]['online_at']);
+        DB::table(W::D)->insert(['round_id'=>1,'user_id'=>5,'first_at'=>102,'online_at'=>105]);
+        $this->sample(105,'ipv4_all_failed'); $this->sample(110,'ipv4_all_failed');
+        self::assertSame([1,0],array_map('intval',array_column($this->read('accounts')['rows'],'online_hits')));
+        self::assertNull($this->read('roster')['rows'][1]['online_at']);
+        self::assertSame(1,(int)$this->read('integrity')['rows'][0]['verified_online']);
+    }
+
+    public function test_normal_comparison_requires_full_day_for_each_account_not_just_ip_age(): void
+    {
+        $this->warm();
+        foreach ([4=>101,5=>102] as $user=>$t) DB::table(W::D)->insert(['user_id'=>$user,'round_id'=>1,'first_at'=>$t]);
+        // Move to the final two samples of a continuous 24-hour sequence.
+        DB::table(W::B)->update(['last_check'=>86495,'baseline'=>86495,'valid_until'=>86510]);
+        $this->sample(86500);
+        self::assertSame(0,(int)$this->read('integrity')['rows'][0]['normal_accounts']);
+        $this->sample(86501);
+        self::assertSame([1,0],array_map('intval',array_column($this->read('accounts')['rows'],'normal_rounds')));
+        self::assertSame(['normal','unknown'],array_column($this->read('roster')['rows'],'outcome'));
+        $this->sample(86506,'ipv4_all_failed'); $this->sample(86511,'ipv4_all_failed');
+        self::assertSame([0,0],array_map('intval',array_column($this->read('accounts')['rows'],'normal_rounds')));
+    }
+
+    public function test_legacy_history_survives_migration_and_rollback_but_is_never_complete_evidence(): void
+    {
+        $this->warm();
+        DB::table(W::D)->insert(['round_id'=>1,'user_id'=>4,'first_at'=>101]);
+        $this->sample(105,'ipv4_all_failed'); $this->sample(110,'ipv4_all_failed');
+        self::assertSame(1,(int)$this->read('accounts')['rows'][0]['hits']);
+        $migration = require database_path('migrations/2026_12_12_230000_add_ipv4_observation_evidence.php');
+        $migration->down();
+        self::assertTrue(W::supported());
+        self::assertFalse(W::auditReady());
+        self::assertSame([],W::offers($this->account(4)));
+        self::assertSame(1,DB::table(W::D)->count());
+        $migration->up();
+        self::assertSame('legacy',$this->read('integrity')['rows'][0]['evidence_issue']);
+        self::assertSame(0,(int)$this->read('accounts')['rows'][0]['hits']);
+        self::assertSame('unknown',$this->read('roster')['rows'][0]['outcome']);
+    }
+
+    public function test_rendered_response_survives_failed_delivery_write_and_incomplete_round_cannot_be_linked(): void
+    {
+        $this->warm();
+        $id=1; $seed=DB::table(W::R)->value('seed');
+        while (!W::selected($seed,$id)) $id++;
+        $u=$this->account($id); $offers=W::offers($u);
+        $renderer=new General($u,ServerService::getAvailableServers($u,$offers));
+        $res=$renderer->handle(); $r=Request::create('/subscribe');
+        ObservationDelivery::rendered($r,$u,$renderer,$res,$offers);
+        DB::statement("CREATE TRIGGER reject_receipt BEFORE INSERT ON ".W::D." BEGIN SELECT RAISE(FAIL,'unavailable'); END");
+        ObservationDelivery::finish(new RequestHandled($r,$res));
+        self::assertSame(200,$res->getStatusCode());
+        self::assertSame('delivery_unconfirmed',DB::table(W::R)->value('evidence_issue'));
+        self::assertSame([],W::offers($u));
+        $this->sample(105,'ipv4_all_failed'); $this->sample(110,'ipv4_all_failed');
+        self::assertSame('excluded',DB::table(W::B)->value('state'));
+        self::assertSame([],$this->read('accounts')['rows']);
+    }
+
+    public function test_collector_excludes_other_node_address_sources_without_autoloading_web_editors(): void
+    {
+        $autoload = static function (string $class): void {
+            if (in_array($class, [\App\Services\Node\NodeCloudflare::class,\App\Services\Node\NodeAddressSource::class], true)) {
+                throw new \LogicException('Web class not available in collector');
+            }
+        };
+        spl_autoload_register($autoload,true,true);
+        try {
+            foreach (['v2_node_cf_entry','v2_node_report_address'] as $table) {
+                DB::statement("CREATE TABLE $table (node_id int)");
+                self::assertSame(1,W::candidates()->count());
+                DB::table($table)->insert(['node_id'=>10]);
+                self::assertSame(0,W::candidates()->count());
+                DB::table($table)->delete();
+            }
+        } finally {
+            spl_autoload_unregister($autoload);
+        }
     }
 
     public function test_no_dns_candidates_shared_public_addresses_and_legacy_automatic_actions_are_excluded(): void

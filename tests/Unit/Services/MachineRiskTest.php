@@ -58,6 +58,7 @@ final class MachineRiskTest extends TestCase
             $table->text('load_status'); $table->timestamp('created_at')->nullable(); $table->timestamp('updated_at')->nullable();
         });
         Schema::create('v2_server', function (Blueprint $table): void {
+            $table->boolean('show')->default(true);
             $table->id(); $table->string('type'); $table->string('runtime')->default('generic'); $table->integer('machine_id'); $table->text('group_ids');
             $table->boolean('enabled'); $table->timestamp('created_at')->nullable(); $table->timestamp('updated_at')->nullable();
         });
@@ -599,6 +600,33 @@ final class MachineRiskTest extends TestCase
         $this->assertNull($sampled['users'][12]['failure_window_by_node'][$this->node->id]['node_sync']);
         $this->machine->forceFill(['token' => 'synthetic-new-machine-token'])->save();
         $this->assertNull($service->forActivity($this->machine->id, $source, $this->node->id, $now, $proof));
+    }
+
+    public function test_observation_online_requires_hidden_node_authenticated_installation_and_matching_users(): void
+    {
+        $this->enable();
+        (require database_path('migrations/2026_12_12_180000_create_ipv4_observation_rounds.php'))->up();
+        (require database_path('migrations/2026_12_12_230000_add_ipv4_observation_evidence.php'))->up();
+        $now = time(); $installation = str_repeat('a',32);
+        $source = 'machine:'.$this->machine->id.':'.$installation;
+        $header = 'v1.'.str_repeat('c',32).'.'.($now-12).'.42.'.$this->node->id.'.11';
+        $proof = app(MachineRiskNodeSync::class)->capture($this->machine,$installation,(int)$this->node->id,$header,$now);
+        self::assertNotNull($proof);
+        DB::table('v2_risk_observer')->insert(['node_id'=>$this->node->id,'machine_id'=>$this->machine->id,
+            'member_id'=>1,'service_id'=>1,'policy_id'=>1,'enabled'=>true,'state'=>'healthy','round_id'=>1,'valid_until'=>$now+60]);
+        DB::table('v2_risk_observer_round')->insert(['observer_id'=>1,'instance_id'=>1,'installation_id'=>$installation,
+            'ip'=>'8.8.8.8','seed'=>str_repeat('a',64),'opened_at'=>$now-120,'ready_at'=>$now-60]);
+        $deliveries = DB::table('v2_risk_observer_delivery');
+        foreach ([11,12] as $user) $deliveries->insert(['user_id'=>$user,'round_id'=>1,'first_at'=>$now-30]);
+        $record = fn ($at,$key) => app(MachineRiskActivity::class)->record($this->node->type,$this->node->id,
+            ['users'=>[11=>1,12=>1],'core_online_proof'=>$proof],$at,$this->machine->id,true,$key);
+        $record($now-3,$source);
+        self::assertSame(0,(clone $deliveries)->whereNotNull('online_at')->count());
+        DB::table('v2_server')->where('id',$this->node->id)->update(['show'=>false]);
+        $record($now-2,'machine:'.$this->machine->id.':'.str_repeat('b',32));
+        self::assertSame(0,(clone $deliveries)->whereNotNull('online_at')->count());
+        $record($now-1,$source);
+        self::assertSame([11],$deliveries->whereNotNull('online_at')->pluck('user_id')->all());
     }
 
     public function test_pending_actions_stop_on_capped_coverage_or_missing_confirmation_and_reconcile_with_no_duplicate(): void

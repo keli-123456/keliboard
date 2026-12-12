@@ -43,6 +43,7 @@ final class MachineRiskComparisonTest extends TestCase
             $t->timestamp('created_at')->nullable(); $t->timestamp('updated_at')->nullable();
         });
         Schema::create('v2_server', function (Blueprint $t): void {
+            $t->boolean('show')->default(true);
             $t->id(); $t->string('type'); $t->string('runtime')->default('generic'); $t->integer('machine_id'); $t->text('group_ids'); $t->boolean('enabled');
             $t->timestamp('created_at')->nullable(); $t->timestamp('updated_at')->nullable();
         });

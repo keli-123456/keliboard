@@ -3,6 +3,7 @@
 namespace App\Services\RiskCenter;
 
 use App\Models\User;
+use App\Services\ServerMachine\MachineRiskNodeSync;
 use App\Support\AbstractProtocol;
 use Illuminate\Foundation\Http\Events\RequestHandled;
 use Illuminate\Http\Request;
@@ -22,7 +23,9 @@ final class ObservationDelivery
     public static function rendered(Request $request, User $user, $renderer, $response, array $offers): void
     {
         if (!$renderer instanceof AbstractProtocol || !$response instanceof Response) return;
-        $matched = array_filter($renderer->observationNodes(),fn ($r,$n) => ($offers[$n] ?? null) === $r, ARRAY_FILTER_USE_BOTH);
+        $nodes = $renderer->observationNodes();
+        $matched = array_filter($offers,fn ($offer,$node) => isset($offer['ready_at'])
+            && ($nodes[$node] ?? null) === ['id'=>$offer['id'],'ip'=>$offer['ip']], ARRAY_FILTER_USE_BOTH);
         if ($matched) {
             $response->setPrivate()->headers->set('Cache-Control','private, no-store');
             $request->attributes->set('observation.output', [$response,class_basename($renderer),(int)$user->id,$matched]);
@@ -39,13 +42,72 @@ final class ObservationDelivery
         $at = now()->timestamp;
         try {
             $hosts = self::hosts($format,(string)$response->getContent());
-            foreach ($offers as $offer) {
-                if (!isset($hosts[$offer['ip']])) continue;
-                $key = ['round_id'=>$offer['id'],'user_id'=>$user];
-                DB::table(Ipv4Observation::D)->insertOrIgnore($key + ['first_at'=>$at]);
-                DB::table(Ipv4Observation::D)->where($key)->where('first_at','>',$at)->update(['first_at'=>$at]);
-            }
-        } catch (\Throwable) { logger()->warning('observation_delivery_unconfirmed'); }
+        } catch (\Throwable) {
+            foreach ($offers as $offer) self::unconfirmed($offer);
+            return;
+        }
+        foreach ($offers as $node=>$offer) {
+            if (!isset($hosts[$offer['ip']])) continue;
+            try {
+                DB::transaction(function () use ($node,$offer,$user,$at) {
+                    $round = self::openRound((int)$node,$at)->where('r.id',$offer['id'])->where('r.ip',$offer['ip'])
+                        ->where('r.ready_at',$offer['ready_at'])
+                        ->lockForUpdate()->first(['r.id','r.seed']);
+                    if (!$round || !Ipv4Observation::selected($round->seed,$user)) return;
+                    $key = ['round_id'=>$round->id,'user_id'=>$user];
+                    $delivery = DB::table(Ipv4Observation::D)->where($key);
+                    $old = $delivery->first(['first_at','renewed_at']);
+                    if ($old === null) DB::table(Ipv4Observation::D)->insert($key + ['first_at'=>$at]);
+                    elseif (($old->renewed_at ?? $old->first_at) < $offer['ready_at']) {
+                        // Keep the original receipt, but only the new window can support a new association.
+                        $delivery->update(['renewed_at'=>$at,'renewed_online_at'=>null]);
+                    } elseif (($old->renewed_at ?? $old->first_at) > $at) {
+                        $delivery->update([($old->renewed_at ? 'renewed_at' : 'first_at')=>$at]);
+                    }
+                },3);
+            } catch (\Throwable) { self::unconfirmed($offer); }
+        }
+    }
+
+    private static function unconfirmed(array $offer): void
+    {
+        try {
+            DB::table(Ipv4Observation::R)->where('id',$offer['id'])->where('ready_at',$offer['ready_at'])
+                ->whereNull('ended_at')->whereNull('sealed_at')->whereNull('evidence_issue')
+                ->update(['evidence_issue'=>'delivery_unconfirmed']);
+        } catch (\Throwable) {
+            logger()->warning('observation_delivery_unconfirmed',['round'=>$offer['id']]);
+        }
+    }
+
+    private static function openRound(int $node, int $at)
+    {
+        return DB::table(Ipv4Observation::B.' as b')->useWritePdo()
+            ->join(Ipv4Observation::R.' as r','r.id','=','b.round_id')->whereColumn('r.observer_id','b.id')
+            ->where('b.node_id',$node)->where('b.enabled',true)->where('b.state','healthy')->where('b.valid_until','>=',$at)
+            ->where('r.ready_at','<=',$at)->whereNull('r.sealed_at')->whereNull('r.ended_at')->whereNull('r.evidence_issue');
+    }
+
+    /** Only the already authenticated and intersected online proof, never a connection-start inference. */
+    public static function online(int $machine, int $node, string $installation, array $applied, int $received): void
+    {
+        if (!MachineRiskNodeSync::validReceipt($applied,$received) || $applied['sampled_at'] > $received || empty($applied['users'])) return;
+        try {
+            if (!Ipv4Observation::supported() || !DB::table(Ipv4Observation::B)->useWritePdo()->where('node_id',$node)
+                ->where('enabled',true)->exists() || !Ipv4Observation::auditReady()) return;
+            DB::transaction(function () use ($machine,$node,$installation,$applied,$received) {
+                $round = self::openRound($node,$received)->where('b.machine_id',$machine)->where('r.installation_id',$installation)
+                    ->lockForUpdate()->first(['r.id','r.ready_at']);
+                if (!$round) return;
+                $deliveries = DB::table(Ipv4Observation::D)->where('round_id',$round->id)->whereIn('user_id',$applied['users']);
+                (clone $deliveries)->whereNull('renewed_at')->where('first_at','>=',$round->ready_at)
+                    ->where('first_at','<',$applied['sampled_at'])->whereNull('online_at')->update(['online_at'=>$received]);
+                $deliveries->where('renewed_at','>=',$round->ready_at)->where('renewed_at','<',$applied['sampled_at'])
+                    ->whereNull('renewed_online_at')->update(['renewed_online_at'=>$received]);
+            },3);
+        } catch (\Throwable) {
+            logger()->warning('observation_online_unconfirmed');
+        }
     }
 
     /** Read endpoint fields, never comments, SNI, rules or a string appearing elsewhere in a profile. */

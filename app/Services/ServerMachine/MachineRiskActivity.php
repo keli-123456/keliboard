@@ -20,7 +20,7 @@ class MachineRiskActivity
         if (!app(MachineRiskSettings::class)->enabled() || $nodeId <= 0) return;
         $now = time(); $at = (int) $reportedAt;
         if ($at > $now + 5 || $at < $now - 300) return;
-        $node = Server::query()->whereKey($nodeId)->where('type', $nodeType)->first(['id', 'machine_id']);
+        $node = Server::query()->whereKey($nodeId)->where('type', $nodeType)->first(['id', 'machine_id', 'show']);
         if (!$node) return;
         $owners = \App\Services\Node\NodeMachineBinding::machineIds($node);
         $machineId = $sourceMachineId ?? (!$identified && count($owners) === 1 ? $owners[0] : null);
@@ -41,6 +41,9 @@ class MachineRiskActivity
         $this->append($key, $users, $sample, $at, $now, $verified, $applied);
         if ($installation !== null) {
             $this->append($key . ':' . self::installationRef($machineId, $installation), $users, $sample, $at, $now, $verified, $applied);
+            if ($applied !== null && $node->show === false) {
+                \App\Services\RiskCenter\ObservationDelivery::online($machineId,$nodeId,$installation,$applied,$now);
+            }
         }
     }
 
