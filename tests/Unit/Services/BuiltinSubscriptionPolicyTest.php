@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Services\Plugin\HookManager;
 use App\Services\Plugin\InterceptResponseException;
 use App\Services\RiskCenter\SubscriptionPolicy;
+use App\Services\RiskCenter\Rules\SubscriptionBehaviorBaseline;
 use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
 use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
 use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
@@ -50,7 +51,7 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         return [$tester->execute($args), trim($tester->getDisplay())];
     }
 
-    public function test_bundled_schema_only_reclassifies_the_reviewed_ua_defaults(): void
+    public function test_bundled_schema_only_changes_reviewed_ua_defaults_and_baseline_copy(): void
     {
         $legacy = json_decode(file_get_contents(base_path('plugins-core/SubscriptionControl/config.json')), true, 512, JSON_THROW_ON_ERROR);
         $fields = $legacy['config'];
@@ -59,7 +60,13 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         self::assertCount(24, $moved);
         $fields['ua_blacklist']['default'] = implode("\n", $keep);
         $fields['ua_block_only_keywords']['default'] .= "\n" . implode("\n", $moved);
-        self::assertSame($fields, SubscriptionPolicy::fields());
+        $builtin = SubscriptionPolicy::fields();
+        self::assertStringContainsString('仅观察', $builtin['enable_behavior_baseline_observation']['description']);
+        self::assertStringContainsString('60～74', $builtin['behavior_baseline_score_threshold']['description']);
+        foreach (['enable_behavior_baseline_observation', 'behavior_baseline_score_threshold'] as $field) {
+            foreach (['label', 'description'] as $key) $fields[$field][$key] = $builtin[$field][$key];
+        }
+        self::assertSame($fields, $builtin);
     }
 
     private function stage(array $config): string
@@ -436,29 +443,134 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         });
     }
 
+    private function baselineResponse(User $user, int $score, array $signals = []): int
+    {
+        $engine = SubscriptionPolicy::engine();
+        $decisions = [['code' => 'behavior_baseline_observation', 'action' => 'observe', 'reason' => 'fixture',
+            'meta' => ['risk_score' => $score, 'signals' => $signals]]];
+        try {
+            (new \ReflectionMethod($engine, 'applyRiskDecisions'))->invoke($engine, [], $user, $decisions, '127.0.0.1', 'unit', []);
+            return 200;
+        } catch (InterceptResponseException $e) {
+            if ($e->getResponse()->getStatusCode() === 429) self::assertSame('60', $e->getResponse()->headers->get('Retry-After'));
+            return $e->getResponse()->getStatusCode();
+        }
+    }
+
+    public static function baselinePulls(): array
+    {
+        return [
+            'new IP only' => ['new', 'home', [], false, null, 200],
+            'new IP and burst' => ['new', 'home', [], true, 50, 429],
+            'new region and IP' => ['new', 'away', [], false, 55, 429],
+            'burst and mismatch' => ['old', 'home', ['away'], true, 60, 429],
+            'new region and mismatch' => ['old', 'away', ['home'], false, 65, 429],
+            'new region, IP and mismatch' => ['new', 'away', ['home'], false, 75, 403],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('baselinePulls')]
+    public function test_mature_baseline_scores_and_real_receipts(string $ip, string $region, array $online,
+        bool $burst, ?int $score, int $status): void
+    {
+        $rules = ['enable_behavior_baseline_observation' => true, 'response_behavior_baseline' => 'reset_token_uuid'];
+        $user = $this->installRotationFixture($rules);
+        $baseline = new SubscriptionBehaviorBaseline($rules);
+        for ($i=0; $i<8; $i++) {
+            self::assertNull($baseline->observe($user->id, $user->token, 'old', 'mobile', 'home'));
+        }
+        if ($burst) {
+            $key = 'subscription_control:behavior_baseline:'.$user->id.':'.hash('sha256', $user->token);
+            Cache::put($key, array_replace(Cache::get($key), ['last_seen_at'=>time()-1, 'average_interval_seconds'=>300]), 600);
+        }
+        $hit = $baseline->observe($user->id, $user->token, $ip, 'mobile', $region, $online);
+        self::assertSame($score, $hit['risk_score'] ?? null);
+        if ($hit !== null) {
+            self::assertSame($status, $this->baselineResponse($user, $hit['risk_score'], $hit['signals']));
+            self::assertSame($status === 429 ? 'throttle' : 'reset_token_uuid', Cache::get('subscription_control:recent_events')[0]['action']);
+        }
+        self::assertSame($status === 403 ? 1 : 0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+    }
+
+    public function test_redis_medium_evidence_is_scoped_expires_and_respects_custom_cooldown(): void
+    {
+        $this->withBurstRedis(function ($redis) {
+            Cache::setDefaultDriver('redis');
+            $rule = new SubscriptionBehaviorBaseline(['behavior_baseline_event_cooldown_seconds'=>3600]);
+            $key = 'subscription_control:baseline_medium:7:'.hash('sha256', 'link');
+            self::assertNotNull($rule->throttleReason(7, 'link', 65));
+            self::assertGreaterThan(86390, $redis->ttl('ua-test:'.$key));
+            Cache::put($key, time()-1900, 600);
+            self::assertNotNull($rule->throttleReason(7, 'link', 70));
+            Cache::put($key, time()-3601, 600);
+            self::assertNotNull($rule->throttleReason(8, 'link', 65));
+            self::assertNotNull($rule->throttleReason(7, 'new-link', 65));
+            self::assertNull($rule->throttleReason(7, 'link', 65));
+            foreach ([time()-86400, time()+100, 'bad', false] as $untrusted) {
+                Cache::put($key, $untrusted, 60);
+                self::assertNotNull($rule->throttleReason(7, 'link', 65));
+            }
+        });
+    }
+
+    public function test_low_scores_throttle_without_priming_or_using_the_medium_repeat_window(): void
+    {
+        $user = $this->installRotationFixture(['response_behavior_baseline' => 'reset_token_uuid']);
+        $key = 'subscription_control:baseline_medium:'.$user->id.':'.hash('sha256', $user->token);
+        foreach ([45, 50, 55, 59] as $score) {
+            self::assertSame(429, $this->baselineResponse($user, $score));
+            self::assertSame('throttle', Cache::get('subscription_control:recent_events')[0]['action']);
+        }
+        self::assertFalse(Cache::has($key));
+        Cache::put($key, time()-1801, 600);
+        self::assertSame(429, $this->baselineResponse($user, 59));
+        self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+        self::assertSame(['original-link', 'original-uuid'], [$user->refresh()->token, $user->uuid]);
+    }
+
     public function test_first_refresh_mismatch_throttles_and_a_later_wave_uses_configured_rotation(): void
     {
         $user = $this->installRotationFixture(['response_behavior_baseline' => 'reset_token_uuid']);
-        $engine = SubscriptionPolicy::engine();
-        $intercept = new \ReflectionMethod($engine, 'interceptRiskDecision');
         $signals = ['behavior_online_region_mismatch', 'behavior_pull_burst', 'behavior_combined_deviation'];
-        $apply = function () use ($engine, $user, $signals, $intercept) {
-            try {
-                $intercept->invoke($engine, 'behavior_baseline_observation', 'fixture', 403, $user,
-                    ['action' => 'reset_token_uuid', 'signals' => $signals]);
-                self::fail('Request must be denied');
-            } catch (InterceptResponseException $e) { return $e->getResponse()->getStatusCode(); }
-        };
-        self::assertSame(429, $apply());
+        $key = 'subscription_control:baseline_medium:'.$user->id.':'.hash('sha256', $user->token);
+        self::assertSame(429, $this->baselineResponse($user, 60, $signals));
         self::assertSame('throttle', Cache::get('subscription_control:recent_events')[0]['action']);
+        $first = Cache::get($key);
+        self::assertIsInt($first);
+        Cache::put($key, $first-100, 600);
+        self::assertSame(429, $this->baselineResponse($user, 65, ['behavior_new_region', 'behavior_online_region_mismatch', 'behavior_combined_deviation']));
+        self::assertSame($first-100, Cache::get($key));
         self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
         self::assertSame('original-link', $user->fresh()->token);
-        Cache::put('subscription_control:refresh_mismatch:'.$user->id.':'.hash('sha256', $user->token), time()-1801, 600);
-        self::assertSame(403, $apply());
+        Cache::put($key, (string) (time()-1801), 600);
+        self::assertSame(403, $this->baselineResponse($user, 74));
+        self::assertSame(403, $this->baselineResponse($user, 60, $signals));
         self::assertSame(['reset_token_uuid'], DB::table(SubscriptionRuleRotation::TABLE)->pluck('action')->all());
         self::assertNotSame('original-uuid', $user->fresh()->uuid);
-        self::assertFalse(\App\Services\RiskCenter\Rules\SubscriptionBehaviorBaseline::firstRefreshMismatch(
-            1, 'new-token', [...$signals, 'behavior_new_risky_ua']));
+        self::assertSame(429, $this->baselineResponse($user->fresh(), 65));
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('rotations')]
+    public function test_high_baseline_score_uses_only_selected_credentials(string $action, bool $link, bool $uuid): void
+    {
+        $user = $this->installRotationFixture(['response_behavior_baseline' => $action]);
+        self::assertSame(403, $this->baselineResponse($user, 75));
+        self::assertSame(403, $this->baselineResponse($user, 95));
+        $current = $user->fresh();
+        self::assertSame($link, $current->token !== $user->token);
+        self::assertSame($uuid, $current->uuid !== $user->uuid);
+        self::assertSame([$action], DB::table(SubscriptionRuleRotation::TABLE)->pluck('action')->all());
+    }
+
+    public function test_observe_only_never_throttles_rotates_or_primes_a_medium_hit(): void
+    {
+        $user = $this->installRotationFixture(['response_behavior_baseline' => 'observe']);
+        foreach ([45, 65, 75, 120] as $score) {
+            self::assertSame(200, $this->baselineResponse($user, $score));
+            self::assertSame('observe', Cache::get('subscription_control:recent_events')[0]['action']);
+        }
+        self::assertFalse(Cache::has('subscription_control:baseline_medium:'.$user->id.':'.hash('sha256', $user->token)));
+        self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
     }
 
     public function test_cross_rule_cooldown_does_not_suppress_a_verified_ban_or_record_a_second_rotation(): void

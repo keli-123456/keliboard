@@ -140,6 +140,22 @@ final class SubscriptionBehaviorBaselineTest extends TestCase
         self::assertContains('behavior_online_region_mismatch', $event['signals']);
     }
 
+    public function test_enforcement_has_a_floor_but_does_not_lower_a_higher_admin_threshold(): void
+    {
+        foreach ([[1, 'observe', 35], [1, 'reset_token_uuid', null], [80, 'reset_uuid', null]] as [$threshold, $action, $score]) {
+            $token = $action;
+            $rule = new \App\Services\RiskCenter\Rules\SubscriptionBehaviorBaseline([
+                'behavior_baseline_min_observations' => 3, 'behavior_baseline_score_threshold' => $threshold,
+                'response_behavior_baseline' => $action,
+            ]);
+            for ($i=0; $i<3; $i++) $rule->observe(17, $token, 'home', 'mobile', 'home');
+            $event = $threshold === 80
+                ? $rule->observe(17, $token, 'away', 'mobile', 'away', ['home'])
+                : $rule->observe(17, $token, 'home', 'new-app', 'home');
+            self::assertSame($score, $event['risk_score'] ?? null);
+        }
+    }
+
     public static function independentSignals(): array
     {
         return [

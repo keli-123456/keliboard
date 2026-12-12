@@ -10,6 +10,10 @@ final class SubscriptionBehaviorBaseline
 {
     private const STATE_VERSION = 1;
     private const MAX_DIMENSIONS = 24;
+    private const MIN_THROTTLE_SCORE = 45;
+    private const REPEAT_SCORE = 60;
+    private const DIRECT_SCORE = 75;
+    private const REPEAT_WINDOW = 86400;
 
     public function __construct(private readonly array $config = [])
     {
@@ -29,7 +33,9 @@ final class SubscriptionBehaviorBaseline
         $now = time();
         $window = $this->configInt('behavior_baseline_window_seconds', 2592000, 86400);
         $minimumObservations = $this->configInt('behavior_baseline_min_observations', 8, 3);
-        $scoreThreshold = $this->configInt('behavior_baseline_score_threshold', 45, 1);
+        $enforcing = SubscriptionRiskResponsePolicy::rotation('behavior_baseline_observation', $this->config) !== null;
+        $scoreThreshold = $this->configInt('behavior_baseline_score_threshold', self::MIN_THROTTLE_SCORE,
+            $enforcing ? self::MIN_THROTTLE_SCORE : 1);
         $stateKey = $this->stateKey($userId, $token);
         $state = $this->normalizeState(Cache::get($stateKey), $now);
         $priorObservations = (int) $state['observations'];
@@ -98,9 +104,8 @@ final class SubscriptionBehaviorBaseline
             return null;
         }
 
-        $cooldown = $this->configInt('behavior_baseline_event_cooldown_seconds', 1800, 60);
         $eventKey = $this->eventKey($userId, $token, $signals);
-        if (!Cache::add($eventKey, $now, $cooldown)) {
+        if (!Cache::add($eventKey, $now, $this->eventCooldown())) {
             return null;
         }
 
@@ -119,22 +124,33 @@ final class SubscriptionBehaviorBaseline
         ];
     }
 
-    public static function firstRefreshMismatch(int $userId, string $token, array $signals): bool
+    private function eventCooldown(): int
     {
-        $weak = ['behavior_pull_burst', 'behavior_online_region_mismatch', 'behavior_combined_deviation'];
-        if (count($signals) !== count($weak) || array_diff($weak, $signals)) return false;
+        return $this->configInt('behavior_baseline_event_cooldown_seconds', 1800, 60);
+    }
 
-        // observe() already suppresses the same wave for the configured event cooldown.
-        // Only a later independent event on this subscription may escalate.
-        $key = 'subscription_control:refresh_mismatch:' . $userId . ':' . hash('sha256', $token);
+    public function throttleReason(int $userId, string $token, ?int $score): ?string
+    {
+        if ($score === null || $score < self::MIN_THROTTLE_SCORE) return '行为基线评分不足，仅限流';
+        if ($score < self::REPEAT_SCORE) return '行为基线轻度偏离，仅限流';
+        if ($score >= self::DIRECT_SCORE) return null;
+
+        // Different signal combinations can arrive concurrently. Only the first
+        // medium score starts the window; retries never extend or advance it.
+        $key = 'subscription_control:baseline_medium:' . $userId . ':' . hash('sha256', $token);
         try {
             $now = time();
-            if (Cache::add($key, $now, 86400)) return true;
+            if (Cache::add($key, $now, self::REPEAT_WINDOW)) return '行为基线中度偏离，首次仅限流';
+            // Redis may return a scalar timestamp as a decimal string.
             $first = Cache::get($key);
-            return !is_int($first) || $first >= $now || $first <= $now - 86400;
+            if (is_string($first) && ctype_digit($first)) $first = (int) $first;
+            if (is_int($first) && $first > $now - self::REPEAT_WINDOW && $first <= $now - $this->eventCooldown()) {
+                return null;
+            }
         } catch (\Throwable) {
-            return true;
+            return '行为基线重复命中无法核实，仅限流';
         }
+        return '行为基线中度偏离，未确认独立重复命中，仅限流';
     }
 
     private function normalizeState(mixed $raw, int $now): array

@@ -682,12 +682,17 @@ trait SubscriptionChecks
     {
         $desired = SubscriptionRiskResponsePolicy::rotation($code, $this->getConfig());
         $meta['action'] = $this->normalizeRiskAction((string) ($meta['action'] ?? ''), $code);
-        if ($code === 'behavior_baseline_observation' && $desired !== null
-            && SubscriptionBehaviorBaseline::firstRefreshMismatch((int) $user->id, (string) $user->token, $meta['signals'] ?? [])) {
-            $meta['action'] = 'throttle';
-            $meta['credential_rotation_applied'] = false;
-            $status = 429;
-            $reason = '短时刷新且拉取地区与在线地区不一致，首次仅限流';
+        if ($code === 'behavior_baseline_observation' && $desired !== null) {
+            $score = $meta['risk_score'] ?? null;
+            $throttle = (new SubscriptionBehaviorBaseline($this->getConfig()))->throttleReason(
+                (int) $user->id, (string) $user->token, is_int($score) ? $score : null
+            );
+            if ($throttle !== null) {
+                $meta['action'] = 'throttle';
+                $meta['credential_rotation_applied'] = false;
+                $status = 429;
+                $reason = $throttle;
+            }
         }
         if ($desired !== null && $meta['action'] === $desired) {
             $config = $this->getConfig();

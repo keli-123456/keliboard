@@ -188,8 +188,8 @@
   "enable_behavior_baseline_observation": {
     "type": "boolean",
     "default": true,
-    "label": "启用用户行为基线观察",
-    "description": "分析所有订阅用户近期常用客户端、地区、IP 指纹和拉取节奏。只记录匿名偏离样本，不拦截请求、不重置凭证、不发送通知"
+    "label": "启用用户行为基线",
+    "description": "按账号和订阅学习常用客户端、地区、IP 指纹和拉取节奏。选择「仅观察」时只记事件；选择重置时按偏离分数分级处置。"
   },
   "behavior_baseline_min_observations": {
     "type": "number",
@@ -200,8 +200,8 @@
   "behavior_baseline_score_threshold": {
     "type": "number",
     "default": 45,
-    "label": "行为偏离观察分数",
-    "description": "组合偏离达到该分数后记录观察事件；无论分数多少都不会自动处罚"
+    "label": "行为偏离触发分数",
+    "description": "选择重置时须达到此门槛且至少 45 分。45～59 分仅限流；60～74 分首次限流，须在首次命中后 24 小时内且冷却结束后再次命中该档才重置；75 分起直接按所选动作重置。"
   },
   "behavior_baseline_window_seconds": {
     "type": "number",
