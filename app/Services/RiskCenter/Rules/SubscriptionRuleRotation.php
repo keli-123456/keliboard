@@ -13,11 +13,13 @@ use RuntimeException;
 final class SubscriptionRuleRotation
 {
     public const TABLE = 'v2_subscription_rule_rotation';
+    private const ACCOUNT_COOLDOWN = 1800;
 
     /** False means the hit was already handled, superseded or revoked. */
     public function apply(User $observed, string $code, string $action, array $observedConfig, ?int $quotaStart = null,
-        ?string $verifiedBanIp = null, ?string &$banStatus = null): bool
+        ?string $verifiedBanIp = null, ?string &$banStatus = null, ?bool &$accountCooldown = null): bool
     {
+        $accountCooldown = false;
         if (!SubscriptionPolicy::builtin() || !in_array($action, SubscriptionRiskResponsePolicy::ROTATIONS, true)
             || SubscriptionRiskResponsePolicy::rotation($code, $observedConfig) !== $action) return false;
         if ($verifiedBanIp !== null && ($code !== 'ua_blacklist' ||
@@ -25,8 +27,9 @@ final class SubscriptionRuleRotation
             !filter_var($verifiedBanIp, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE))) throw new RuntimeException('invalid_rule_source_ban');
         $db = $observed->getConnection();
         $outcome = null;
-        $rotated = $db->transaction(function () use ($db, $observed, $code, $action, $observedConfig, $quotaStart, $verifiedBanIp, &$outcome) {
+        $rotated = $db->transaction(function () use ($db, $observed, $code, $action, $observedConfig, $quotaStart, $verifiedBanIp, &$outcome, &$accountCooldown) {
             $outcome = null;
+            $accountCooldown = false;
             if ($db->getDriverName() === 'sqlite') {
                 $db->table($observed->getTable())->whereRaw('1 = 0')->update(['id' => 0]);
             }
@@ -40,6 +43,7 @@ final class SubscriptionRuleRotation
             $user = $observed->newQuery()->lockForUpdate()->find($observed->getKey());
             if (!$user || !$user->token || !$user->uuid || !hash_equals((string) $user->token, (string) $observed->token)
                 || !hash_equals((string) $user->uuid, (string) $observed->uuid)) return false;
+            if ($code === SubscriptionUaBurst::CODE && !(new \App\Services\UserService())->isAvailable($user)) return false;
             $receipts = $db->table(self::TABLE);
             if ($verifiedBanIp !== null) {
                 $rules = SubscriptionPolicy::decode($policy->config);
@@ -56,6 +60,13 @@ final class SubscriptionRuleRotation
             $scope = $quotaStart === null ? null : hash('sha256', $user->token.':'.$quotaStart);
             if ($last && $last->action === $action && $last->expires_at > $now && $last->hit_scope === $scope) {
                 if ($until > $last->expires_at) (clone $receipts)->where('id', $last->id)->update(['expires_at' => $until]);
+                return false;
+            }
+            // The account row above serializes the HTTP and scheduled paths. A different
+            // rule can still reject the request or ban a verified source, but not rotate twice.
+            if ((clone $receipts)->where('user_id', $user->id)->where('rule_code', '<>', $code)
+                ->where('applied_at', '>', $now - self::ACCOUNT_COOLDOWN)->orderByDesc('id')->lockForUpdate()->first(['id'])) {
+                $accountCooldown = true;
                 return false;
             }
             $uuid = $action !== 'reset_subscription';

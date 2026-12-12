@@ -23,6 +23,7 @@ final class SubscriptionRiskResponsePolicy
 
     public static function rotation(string $code, array $config): ?string
     {
+        if ($code === SubscriptionUaBurst::CODE) return ($config[SubscriptionUaBurst::SWITCH] ?? false) === true ? 'reset_token_uuid' : null;
         $rule = (self::REQUEST_RULES + self::EXTRA_RULES)[$code] ?? null;
         $value = $rule === null ? null : ($config['response_'.$rule] ?? null);
         if (is_array($value) && self::validAction($value, self::combinedResponses($rule))) return $value['credentials'];

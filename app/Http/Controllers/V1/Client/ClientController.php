@@ -54,7 +54,9 @@ class ClientController extends Controller
         ]);
 
         $user = $request->user();
-        \App\Services\RiskCenter\SubscriptionPolicy::engine()?->checkSubscribeAccess([], $user, $request);
+        $engine = \App\Services\RiskCenter\SubscriptionPolicy::engine();
+        $burstLimited = $engine?->enterBurst($request, $user);
+        $engine?->checkSubscribeAccess([], $user, $request);
         HookManager::filter('client.subscribe.access', [], $user, $request);
 
         $userService = new UserService();
@@ -64,6 +66,11 @@ class ClientController extends Controller
             return response('', 403, ['Content-Type' => 'text/plain']);
         }
 
+        if ($burstLimited) {
+            $response = response('订阅请求过于密集，请稍后重试。', 429, ['Retry-After' => '2', 'Cache-Control' => 'no-store']);
+            $request->attributes->set('risk.burst.limited', $response);
+            return $response;
+        }
         $token = $request->input('token', $request->route('token'));
         if ($request->isMethod('GET') && is_string($token) && $token !== '' && hash_equals((string)$user->token,$token)) {
             try {
@@ -74,7 +81,9 @@ class ClientController extends Controller
                 logger()->warning('observation_offers_unavailable');
             }
         }
-        return $this->doSubscribe($request, $user);
+        $response = $this->doSubscribe($request, $user);
+        if ($request->attributes->has('risk.burst.finish')) $request->attributes->set('risk.burst.rendered', $response);
+        return $response;
     }
 
     public function doSubscribe(Request $request, $user, $servers = null)

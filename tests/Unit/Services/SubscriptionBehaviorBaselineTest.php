@@ -120,6 +120,26 @@ final class SubscriptionBehaviorBaselineTest extends TestCase
         self::assertSame(35, $next[0]['meta']['risk_score']);
     }
 
+    public function test_managed_exit_does_not_score_or_train_geography_but_keeps_ua_and_timing(): void
+    {
+        $engine = new \App\Services\RiskCenter\Rules\SubscriptionBehaviorBaseline([
+            'behavior_baseline_min_observations' => 3, 'behavior_baseline_score_threshold' => 1,
+        ]);
+        for ($i = 0; $i < 3; $i++) $engine->observe(17, 'sample', 'home', 'mobile', 'home');
+        $key = 'subscription_control:behavior_baseline:17:' . hash('sha256', 'sample');
+        Cache::put($key, array_replace(Cache::get($key), ['last_seen_at' => time()-1, 'average_interval_seconds' => 300]), 600);
+        $event = $engine->observe(17, 'sample', 'managed', 'mobile', 'overseas', ['home'], true);
+        self::assertSame(['behavior_pull_burst'], $event['signals']);
+        self::assertSame(['home'], $event['regions']);
+        self::assertSame(1, $event['ip_count']);
+        $event = $engine->observe(17, 'sample', 'managed', 'script', 'overseas', ['home'], true, true);
+        self::assertContains('behavior_new_risky_ua', $event['signals']);
+        self::assertNotContains('behavior_online_region_mismatch', $event['signals']);
+        $event = $engine->observe(17, 'sample', 'unmanaged', 'mobile', 'overseas', ['home']);
+        self::assertContains('behavior_new_region', $event['signals']);
+        self::assertContains('behavior_online_region_mismatch', $event['signals']);
+    }
+
     public static function independentSignals(): array
     {
         return [

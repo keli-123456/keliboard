@@ -10,6 +10,7 @@ use App\Services\SubscriptionAiAutomationService;
 use App\Services\SubscriptionAiBenchmarkService;
 use App\Services\RiskCenter\SubscriptionPolicy;
 use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
+use App\Services\RiskCenter\Rules\SubscriptionUaBurst;
 use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
@@ -35,7 +36,7 @@ class SubscriptionControlController extends Controller
         if (!SubscriptionPolicy::builtin()) return $this->fail([409, 'subscription_policy_not_builtin']);
         $input = $request->validate(['revision' => 'required|string|size:64', 'enabled' => 'sometimes|boolean', 'rules' => 'sometimes|array']);
         $changes = $input['rules'] ?? [];
-        $fields = SubscriptionPolicy::fields() + SubscriptionRiskResponsePolicy::fields();
+        $fields = $this->ruleFields();
         foreach ($changes as $key => $value) {
             if (!isset($fields[$key]) || !match ($fields[$key]['type']) {
                 'boolean' => is_bool($value),
@@ -64,7 +65,12 @@ class SubscriptionControlController extends Controller
     private function policyView(\App\Models\SubscriptionRiskPolicy $row): array
     {
         return ['owner' => 'builtin', 'enabled' => $row->is_enabled, 'revision' => $this->policyRevision($row),
-            'rules' => SubscriptionPolicy::decode($row->config), 'fields' => SubscriptionPolicy::fields() + SubscriptionRiskResponsePolicy::fields()];
+            'rules' => SubscriptionPolicy::decode($row->config) + [SubscriptionUaBurst::SWITCH => false], 'fields' => $this->ruleFields()];
+    }
+
+    private function ruleFields(): array
+    {
+        return SubscriptionPolicy::fields() + SubscriptionRiskResponsePolicy::fields() + SubscriptionUaBurst::FIELD;
     }
 
     public function benchmark(Request $request, SubscriptionAiBenchmarkService $service): JsonResponse
@@ -168,7 +174,7 @@ class SubscriptionControlController extends Controller
                 'recent_event_count' => count($events),
                 'recent_reset_count' => $resetCount,
                 'last_trigger_at' => $events[0]['created_at'] ?? null,
-            ] + $this->dailyResetStats() + $ipIntelligenceStats,
+            ] + $this->dailyResetStats() + $this->dailyRuleStats() + $ipIntelligenceStats,
             'recent_events' => $events,
         ]);
     }
@@ -185,12 +191,41 @@ class SubscriptionControlController extends Controller
         }
 
         $now = CarbonImmutable::now('Asia/Shanghai');
-        $totals = DB::table(SubscriptionRuleRotation::TABLE)
+        $accounts = DB::table(SubscriptionRuleRotation::TABLE)
             ->whereBetween('applied_at', [$now->startOfDay()->timestamp, $now->timestamp])
-            ->selectRaw('COUNT(DISTINCT user_id) AS accounts, COUNT(*) AS resets')
+            ->groupBy('user_id')->selectRaw('COUNT(*) AS rotations');
+        $totals = DB::query()->fromSub($accounts, 'per_account')
+            ->selectRaw('COUNT(*) AS accounts, SUM(rotations) AS resets, SUM(CASE WHEN rotations > 1 THEN 1 ELSE 0 END) AS repeated')
             ->first();
 
-        return ['today_reset_accounts' => (int) $totals->accounts, 'today_reset_count' => (int) $totals->resets];
+        return ['today_reset_accounts' => (int) $totals->accounts, 'today_reset_count' => (int) $totals->resets,
+            'today_repeat_accounts' => (int) $totals->repeated];
+    }
+
+    private function dailyRuleStats(): array
+    {
+        $now = CarbonImmutable::now('Asia/Shanghai');
+        $window = [$now->startOfDay()->timestamp, $now->timestamp];
+        $stats = [];
+        if (Schema::hasTable('v2_subscription_control_event')) {
+            $pulls = (int) Cache::get('subscription_control:telemetry:pulls:' . $now->toDateString());
+            $stats['today_rule_hits'] = DB::table('v2_subscription_control_event')->whereBetween('created_at', $window)
+                ->groupBy('code')->selectRaw('code, COUNT(*) AS hits, COUNT(DISTINCT user_id) AS accounts')
+                ->orderByDesc('hits')->orderBy('code')->get()->map(static fn ($row) => [
+                    'code' => $row->code, 'hits' => (int) $row->hits, 'accounts' => (int) $row->accounts,
+                    // Scheduled scans and deferred burst alerts are not one event per pull.
+                    'pull_percent' => $pulls >= $row->hits && !in_array($row->code, ['online_ip_threshold','multi_ua_burst'], true)
+                        ? round(100 * $row->hits / $pulls, 3) : null,
+                ])->all();
+        }
+        if (Schema::hasTable('v2_subscription_control_case_review')) {
+            $reviews = DB::table('v2_subscription_control_case_review')->whereBetween('reviewed_at', $window)
+                ->whereIn('status', ['false_positive','confirmed_leak'])->groupBy('status')
+                ->selectRaw('status, COUNT(*) AS total')->pluck('total', 'status');
+            $stats['today_verdicts'] = ['false_positive' => (int) ($reviews['false_positive'] ?? 0),
+                'confirmed_leak' => (int) ($reviews['confirmed_leak'] ?? 0)];
+        }
+        return $stats;
     }
 
     public function unblockSourceIp(Request $request, SubscriptionSourceIpBlockService $service): JsonResponse

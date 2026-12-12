@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\MachineRiskEvent;
 use App\Models\ServerMachine;
 use App\Services\ServerMachine\MachineRiskAnalysis;
+use App\Services\ServerMachine\MachineRiskEventService;
 use App\Services\ServerMachine\MachineRiskCredentialActions;
 use App\Services\ServerMachine\MachineRiskSettings;
 use App\Services\ServerMachine\MachineRiskInvestigationService;
@@ -18,13 +19,16 @@ class MachineRiskController extends Controller
 {
     public function overview(Request $request, MachineRiskSettings $policy): JsonResponse
     {
-        $data = $request->validate(['machine_id' => ['nullable', 'integer', 'min:1'], 'status' => ['nullable', 'in:open,recovered,priority_review,after_reset']]);
+        $data = $request->validate(['machine_id' => ['nullable', 'integer', 'min:1'], 'status' => ['nullable', 'in:open,archived,recovered,priority_review,after_reset']]);
         $snapshot = $policy->snapshot();
         $events = []; $summary = ['open' => 0, 'recovered' => 0, 'priority_review' => 0, 'after_reset' => 0,
             'analyses_last_hour' => 0, 'waiting' => 0, 'following' => 0, 'next_budget_at' => null];
         if ($snapshot['available']) {
             $query = MachineRiskEvent::query()->when(isset($data['machine_id']), fn ($q) => $q->where('machine_id', $data['machine_id']));
-            $summary['open'] = (clone $query)->where('status', 'open')->count();
+            $states = app(MachineRiskEventService::class)->historyStates(clone $query);
+            $archived = array_keys(array_filter($states, static fn ($state) => $state !== 'still_failing'));
+            $summary['archived'] = count($archived);
+            $summary['open'] = (clone $query)->where('status', 'open')->whereIntegerNotInRaw('id', $archived)->count();
             $summary['recovered'] = (clone $query)->where('status', 'recovered')->count();
             $matched = (clone $query)->where('evidence->priority_review->kind', 'cross_machine_presence')->where('evidence->priority_review->state', 'matched');
             $repeat = (clone $matched)->where('evidence->priority_review->repeated', 'after_reset')
@@ -40,11 +44,14 @@ class MachineRiskController extends Controller
             $status = $data['status'] ?? null;
             if ($status === 'priority_review') $query = $priorityReview;
             elseif ($status === 'after_reset') $query = $repeat;
+            elseif ($status === 'archived') $query->where('status', 'open')->whereIntegerInRaw('id', $archived);
+            elseif ($status === 'open') $query->where('status', 'open')->whereIntegerNotInRaw('id', $archived);
             elseif ($status !== null) $query->where('status', $status);
             $rows = $query->with('investigation')->orderByDesc('detected_at')->limit(50)->get();
             $machines = ServerMachine::query()->whereIn('id', $rows->pluck('machine_id')->unique())
                 ->get(['id', 'name', 'is_active', 'token', 'load_status'])->keyBy('id');
-            $events = $rows->map(fn ($event) => $this->payload($event, false, $machines->get($event->machine_id), true))->all();
+            $events = $rows->map(fn ($event) => $this->payload($event, false, $machines->get($event->machine_id), true)
+                + ['history_state' => $states[$event->id] ?? null])->all();
         }
         $ready = false; $model = '';
         try {
@@ -68,7 +75,9 @@ class MachineRiskController extends Controller
     public function detail(int $id): JsonResponse
     {
         abort_unless(app(MachineRiskSettings::class)->available(), 409, 'migration_required');
-        return $this->success($this->payload(MachineRiskEvent::query()->findOrFail($id), true));
+        $event = MachineRiskEvent::query()->findOrFail($id);
+        $states = app(MachineRiskEventService::class)->historyStates(MachineRiskEvent::query()->whereKey($id));
+        return $this->success($this->payload($event, true) + ['history_state' => $states[$id] ?? null]);
     }
 
     public function uuidReviewChallenge(Request $request, int $id, MachineRiskUuidReview $service): JsonResponse

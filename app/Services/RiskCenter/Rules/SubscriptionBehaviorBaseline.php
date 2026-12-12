@@ -39,7 +39,8 @@ final class SubscriptionBehaviorBaseline
         if ($uaCategory !== null) {
             $uaCategory = trim($uaCategory) !== '' ? trim($uaCategory) : 'unknown';
         }
-        $region = $this->normalizeRegion($region);
+        // A managed exit describes our infrastructure, not the subscriber's location.
+        $region = $trustedEgress ? null : $this->normalizeRegion($region);
         $onlineRegions = $this->normalizeRegions($onlineRegions);
         $ipFingerprint = trim($ipFingerprint) !== '' ? trim($ipFingerprint) : 'invalid';
 
@@ -90,7 +91,7 @@ final class SubscriptionBehaviorBaseline
             $signals[] = 'behavior_combined_deviation';
         }
 
-        $state = $this->updateState($state, $now, $ipFingerprint, $uaCategory, $region, $interval);
+        $state = $this->updateState($state, $now, $trustedEgress ? null : $ipFingerprint, $uaCategory, $region, $interval);
         Cache::put($stateKey, $state, $window);
 
         if (!$mature || $score < $scoreThreshold || $signals === []) {
@@ -116,6 +117,24 @@ final class SubscriptionBehaviorBaseline
             'ip_count' => count($state['ip_counts']),
             'threshold' => $scoreThreshold,
         ];
+    }
+
+    public static function firstRefreshMismatch(int $userId, string $token, array $signals): bool
+    {
+        $weak = ['behavior_pull_burst', 'behavior_online_region_mismatch', 'behavior_combined_deviation'];
+        if (count($signals) !== count($weak) || array_diff($weak, $signals)) return false;
+
+        // observe() already suppresses the same wave for the configured event cooldown.
+        // Only a later independent event on this subscription may escalate.
+        $key = 'subscription_control:refresh_mismatch:' . $userId . ':' . hash('sha256', $token);
+        try {
+            $now = time();
+            if (Cache::add($key, $now, 86400)) return true;
+            $first = Cache::get($key);
+            return !is_int($first) || $first >= $now || $first <= $now - 86400;
+        } catch (\Throwable) {
+            return true;
+        }
     }
 
     private function normalizeState(mixed $raw, int $now): array
@@ -155,7 +174,7 @@ final class SubscriptionBehaviorBaseline
     private function updateState(
         array $state,
         int $now,
-        string $ipFingerprint,
+        ?string $ipFingerprint,
         ?string $uaCategory,
         ?string $region,
         ?int $interval
@@ -165,7 +184,9 @@ final class SubscriptionBehaviorBaseline
         if ($uaCategory !== null) {
             $state['ua_counts'] = $this->incrementCount($state['ua_counts'], $uaCategory);
         }
-        $state['ip_counts'] = $this->incrementCount($state['ip_counts'], $ipFingerprint);
+        if ($ipFingerprint !== null) {
+            $state['ip_counts'] = $this->incrementCount($state['ip_counts'], $ipFingerprint);
+        }
         if ($region !== null) {
             $state['region_counts'] = $this->incrementCount($state['region_counts'], $region);
         }

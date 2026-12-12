@@ -146,6 +146,41 @@ final class MachineRiskTest extends TestCase
         Bus::assertDispatchedTimes(RecordMachineRiskEventJob::class, 1);
     }
 
+    public function test_expired_investigation_only_archives_missing_evidence_and_never_marks_it_recovered(): void
+    {
+        $this->enable();
+        $at = time() - 15;
+        $a = str_repeat('a',32);
+        $b = str_repeat('b',32);
+        foreach ([$a,$b] as $ref) {
+            $this->report($at, ['unreachable','unreachable'], 1, installation: $ref);
+            $this->report($at+5, ['unreachable','unreachable'], 2, installation: $ref);
+        }
+        $jobs = Bus::dispatched(RecordMachineRiskEventJob::class);
+        [$first,$second] = $jobs->map(fn ($job) => app(MachineRiskEventService::class)->persist($job->episode))->all();
+        foreach ([$first,$second] as $event) $event->investigation()->update(['state'=>'expired']);
+        $ep = $jobs->first()->episode;
+        $key = 'machine_risk:edge:v2:'.$ep['authority_hash'].':'.$ep['probe_revision'].':'.$ep['installation_ref'];
+        $state = Cache::get($key);
+        $state['probe']['valid_until'] = time()-1;
+        Cache::put($key, $state, 60);
+        $controller = new MachineRiskController();
+        $list = fn ($status) => $controller->overview(Request::create('/risk/node-events','GET',['status'=>$status]),
+            app(MachineRiskSettings::class))->getData(true)['data'];
+        $open = $list('open');
+        self::assertSame(1,$open['summary']['open']);
+        self::assertSame(1,$open['summary']['archived']);
+        self::assertSame([$second->id],array_column($open['events'],'id'));
+        self::assertSame('still_failing',$open['events'][0]['history_state']);
+        self::assertSame([$first->id],array_column($list('archived')['events'],'id'));
+        self::assertSame('stale',$controller->detail($first->id)->getData(true)['data']['history_state']);
+        self::assertNull($first->fresh()->recovered_at);
+        self::assertSame('open',$first->fresh()->status);
+        $this->report($at+10, ['unreachable','unreachable'], 2, installation: $a);
+        self::assertSame(2,$list('open')['summary']['open']);
+        Bus::assertDispatchedTimes(RecordMachineRiskEventJob::class,2);
+    }
+
     public function test_installation_requires_new_rounds_after_a_config_change_or_tool_error(): void
     {
         $this->enable(); $id = str_repeat('c', 32); $at = time() - 24; $fail = ['unreachable', 'unreachable'];

@@ -6,6 +6,7 @@ use App\Jobs\SendEmailJob;
 use App\Jobs\SendTelegramJob;
 use App\Services\Plugin\InterceptResponseException;
 use App\Services\RiskCenter\Rules\SubscriptionUsageQuota;
+use App\Services\RiskCenter\Rules\SubscriptionBehaviorBaseline;
 use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
 use App\Services\RiskCenter\Rules\SubscriptionRotationFailed;
 use App\Services\NotificationSiteContextService;
@@ -587,7 +588,14 @@ trait SubscriptionChecks
         $action = $this->normalizeRiskAction('', 'online_ip_threshold');
         if (!$intercept && in_array($action, SubscriptionRiskResponsePolicy::ROTATIONS, true)) {
             try {
-                $applied = app(SubscriptionRuleRotation::class)->apply($user, 'online_ip_threshold', $action, $this->getConfig());
+                $applied = app(SubscriptionRuleRotation::class)->apply($user, 'online_ip_threshold', $action, $this->getConfig(),
+                    accountCooldown: $cooldown);
+                if ($cooldown && Cache::add("subscription_control:scan_rotation_held:{$user->id}", 1, 1800)) {
+                    $this->recordObservation('online_ip_threshold', $reason . '，账号冷却中，未重复重置', $user, $meta + [
+                        'action' => 'observe', 'credential_rotation_applied' => false,
+                        'online_ip_count' => $onlineIpCount, 'threshold' => $threshold,
+                    ]);
+                }
             } catch (\Throwable) {
                 Log::warning('[SubscriptionControl] Scheduled rotation not confirmed', ['user_id' => $user->id]);
                 return;
@@ -660,7 +668,11 @@ trait SubscriptionChecks
 
     private function recordedAction(string $code, array $meta): string
     {
-        if ($code === 'ua_blacklist' && ($meta['credential_rotation_applied'] ?? null) === false) return 'block';
+        if ($code === 'multi_ua_burst') return in_array($meta['action'] ?? '', ['throttle', 'reset_token_uuid'], true) ? $meta['action'] : 'observe';
+        if (($meta['credential_rotation_applied'] ?? null) === false) {
+            if (($meta['source'] ?? '') === 'scheduled_scan') return 'observe';
+            return ($meta['http_status'] ?? null) === 429 ? 'throttle' : 'block';
+        }
         // Background scans have no subscription request to deny.
         return ($meta['source'] ?? null) === 'scheduled_scan' && $code === 'online_ip_threshold' && !in_array($meta['action'] ?? '', SubscriptionRiskResponsePolicy::ROTATIONS, true)
             ? 'observe' : $this->normalizeRiskAction((string) ($meta['action'] ?? ''), $code);
@@ -670,6 +682,13 @@ trait SubscriptionChecks
     {
         $desired = SubscriptionRiskResponsePolicy::rotation($code, $this->getConfig());
         $meta['action'] = $this->normalizeRiskAction((string) ($meta['action'] ?? ''), $code);
+        if ($code === 'behavior_baseline_observation' && $desired !== null
+            && SubscriptionBehaviorBaseline::firstRefreshMismatch((int) $user->id, (string) $user->token, $meta['signals'] ?? [])) {
+            $meta['action'] = 'throttle';
+            $meta['credential_rotation_applied'] = false;
+            $status = 429;
+            $reason = '短时刷新且拉取地区与在线地区不一致，首次仅限流';
+        }
         if ($desired !== null && $meta['action'] === $desired) {
             $config = $this->getConfig();
             $response = SubscriptionRiskResponsePolicy::responseWithRotation($code, $config);
@@ -677,7 +696,7 @@ trait SubscriptionChecks
             $banIp = $response === 'block_and_ban_ip' && ($meta['permanent_source_ip_block_status'] ?? null) === 'pending'
                 ? $meta['permanent_source_ip_block_ip'] : null;
             try {
-                $applied = app(SubscriptionRuleRotation::class)->apply($user, $code, $desired, $config, $meta['quota_start'] ?? null, $banIp, $banStatus);
+                $applied = app(SubscriptionRuleRotation::class)->apply($user, $code, $desired, $config, $meta['quota_start'] ?? null, $banIp, $banStatus, $cooldown);
             } catch (\Throwable) {
                 $this->intercept(response('未确认凭据更新，请稍后重试。', 503, ['Cache-Control' => 'no-store']));
             }
@@ -687,7 +706,8 @@ trait SubscriptionChecks
                 $reason = '恶意 UA 命中，订阅来源 IP 已永久封禁';
             }
             $meta['credential_rotation_applied'] = $applied;
-            if (!$applied && $banStatus === null) $this->intercept(response('订阅请求已拒绝；未再次更新凭据。', $status,
+            if ($cooldown) $reason .= '，账号冷却中，未重复重置';
+            if (!$applied && !$cooldown && $banStatus === null) $this->intercept(response('订阅请求已拒绝；未再次更新凭据。', $status,
                 ['Cache-Control' => 'no-store'] + ($status === 429 ? ['Retry-After' => '60'] : [])));
         }
         $meta['http_status'] = $status;

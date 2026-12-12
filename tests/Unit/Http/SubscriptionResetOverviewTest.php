@@ -75,6 +75,7 @@ final class SubscriptionResetOverviewTest extends TestCase
             self::assertSame(1, $stats['recent_reset_count']);
             self::assertSame(2, $stats['today_reset_accounts']);
             self::assertSame(3, $stats['today_reset_count']);
+            self::assertSame(1, $stats['today_repeat_accounts']);
             $filtered = $this->stats(['email' => 'nobody@example.test', 'limit' => 1]);
             self::assertSame(0, $filtered['recent_reset_count']);
             self::assertSame(2, $filtered['today_reset_accounts']);
@@ -83,8 +84,32 @@ final class SubscriptionResetOverviewTest extends TestCase
             $next = $this->stats();
             self::assertSame(1, $next['today_reset_accounts']);
             self::assertSame(1, $next['today_reset_count']);
+            self::assertSame(0, $next['today_repeat_accounts']);
         } finally {
             CarbonImmutable::setTestNow();
         }
+    }
+
+    public function test_daily_rule_percent_and_manual_verdicts_exclude_missing_or_inapplicable_denominators(): void
+    {
+        (require database_path('migrations/2026_05_30_000001_create_subscription_control_event_table.php'))->up();
+        DB::statement('CREATE TABLE v2_subscription_control_case_review (status TEXT, reviewed_at INTEGER)');
+        $now = CarbonImmutable::now('Asia/Shanghai')->startOfDay();
+        foreach (['ua_reset','ua_reset','online_ip_threshold','multi_ua_burst'] as $i => $code) {
+            DB::table('v2_subscription_control_event')->insert(['event_id'=>"e-$i",'code'=>$code,'reason'=>'fixture',
+                'user_id'=>17,'action'=>'observe','created_at'=>$now->timestamp,'updated_at'=>$now->timestamp]);
+        }
+        foreach (['false_positive','confirmed_leak','watching'] as $status) {
+            DB::table('v2_subscription_control_case_review')->insert(['status'=>$status,'reviewed_at'=>$now->timestamp]);
+        }
+        DB::table('v2_subscription_control_case_review')->insert(['status'=>'false_positive','reviewed_at'=>$now->timestamp-1]);
+        $key = 'subscription_control:telemetry:pulls:'.$now->toDateString();
+        \Illuminate\Support\Facades\Cache::forget($key);
+        self::assertNull($this->stats()['today_rule_hits'][0]['pull_percent']);
+        \Illuminate\Support\Facades\Cache::put($key, 100, 60);
+        $stats = $this->stats(['limit'=>1,'email'=>'nobody@example.test']);
+        self::assertSame(['false_positive'=>1,'confirmed_leak'=>1],$stats['today_verdicts']);
+        self::assertSame(1,$stats['today_rule_hits'][0]['accounts']);
+        self::assertEquals([2,null,null], array_column($stats['today_rule_hits'],'pull_percent'));
     }
 }

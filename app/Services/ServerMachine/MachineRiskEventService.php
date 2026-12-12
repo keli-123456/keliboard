@@ -105,6 +105,51 @@ class MachineRiskEventService
         });
     }
 
+    // Archive is an admin view, not a recovery. Never close an episode or clear
+    // its cache on expiry: the same installation can still report a real recovery.
+    public function historyStates(\Illuminate\Database\Eloquent\Builder $query): array
+    {
+        $result = [];
+        $revision = app(MachineEntryProbe::class)->configuration()['revision'];
+        $query->where('status', 'open')
+            ->whereHas('investigation', fn ($q) => $q->whereIn('state', ['expired', 'context_changed']))
+            ->select(['id','machine_id','authority_hash','probe_revision','episode_key',
+                'evidence->collection_context->installation_ref as installation_ref'])
+            ->chunkById(100, function ($rows) use (&$result, $revision) {
+                $machines = ServerMachine::query()->whereIn('id', $rows->pluck('machine_id')->unique())
+                    ->get(['id', 'is_active', 'token'])->keyBy('id');
+                $keys = [];
+                foreach ($rows as $event) {
+                    $machine = $machines->get($event->machine_id);
+                    $ref = $event->installation_ref;
+                    if (!$machine?->is_active || $event->probe_revision !== $revision
+                        || !hash_equals($this->authority($machine), $event->authority_hash)) {
+                        $result[$event->id] = 'context_changed';
+                    } elseif (!is_string($ref) || !preg_match('/^[a-f0-9]{64}$/D', $ref)) {
+                        $result[$event->id] = 'legacy_identity';
+                    } else {
+                        $keys[$event->id] = "machine_risk:edge:v2:{$event->authority_hash}:{$revision}:{$ref}";
+                    }
+                }
+                if (!$keys) return;
+                $states = Cache::many(array_values(array_unique($keys)));
+                $now = time();
+                foreach ($rows as $event) {
+                    if (!isset($keys[$event->id])) continue;
+                    $state = $states[$keys[$event->id]] ?? [];
+                    $probe = $state['probe'] ?? [];
+                    $same = ($state['episode']['episode_key'] ?? null) === $event->episode_key;
+                    $result[$event->id] = match (true) {
+                        !$state || ($probe['valid_until'] ?? 0) < $now => 'stale',
+                        !$same => 'episode_changed',
+                        ($probe['status'] ?? '') === 'suspected_blocked' => 'still_failing',
+                        default => 'incomplete',
+                    };
+                }
+            });
+        return $result;
+    }
+
     public function snapshotForEvent(ServerMachine $machine, MachineRiskEvent $event): array
     {
         $unknown = ['entry_probe' => ['status' => 'unknown', 'checked_at' => null, 'valid_until' => null],

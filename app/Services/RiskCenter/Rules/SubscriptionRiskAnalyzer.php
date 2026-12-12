@@ -280,9 +280,9 @@ TEXT;
         }
 
         if ($this->configBool('enable_multi_ua_detection', false)) {
-            $window = $this->configInt('multi_ua_window_seconds', 600, 60);
+            $window = $this->configInt('multi_ua_window_seconds', 600, 1);
             $allowed = $this->configInt('multi_ua_allowed_count', 2, 1);
-            $categories = $this->rememberWindowValue(
+            $categories = $this->rememberClientFamily(
                 $this->cacheKey('ua', $userId, $token),
                 $client['category'],
                 $window
@@ -379,12 +379,11 @@ TEXT;
                 $trustedClient
             );
 
-            // Deterministic rules retain priority. Baseline anomalies are recorded only
-            // when the same request was otherwise allowed, and never change its result.
+            // Deterministic rules retain priority over the configured baseline action.
             if ($observation !== null && $decisions === []) {
                 $decisions[] = $this->decision(
                     'behavior_baseline_observation',
-                    '用户订阅行为偏离近期习惯，已记录观察样本',
+                    '用户订阅行为偏离近期习惯',
                     'observe',
                     array_merge($observation, [
                         'trusted_egress' => $trustedEgress,
@@ -504,6 +503,35 @@ TEXT;
         }
 
         return false;
+    }
+
+    private function rememberClientFamily(string $key, string $category, int $window): array
+    {
+        $store = Cache::getStore();
+        if (!$store instanceof \Illuminate\Cache\RedisStore) {
+            return Cache::lock($key . ':lock', 3)->block(1,
+                fn () => $this->rememberWindowValue($key, $category, $window));
+        }
+        // A separate key avoids interpreting the previous serialized array as a sorted set.
+        $lua = <<<'LUA'
+redis.replicate_commands()
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[2]) * 1000000)
+redis.call('ZADD', KEYS[1], now, ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+return redis.call('ZRANGE', KEYS[1], 0, -1)
+LUA;
+        try {
+            $categories = $store->connection()->eval($lua, 1, $store->getPrefix() . $key . ':families', $category, $window);
+            if (!is_array($categories)) throw new \RuntimeException('invalid family count');
+            sort($categories, SORT_STRING);
+            return $categories;
+        } catch (\Throwable) {
+            // Missing evidence must not imply a reset or bypass later access checks.
+            rescue(static fn () => logger()->warning('subscription_client_window_unavailable'), null, false);
+            return [];
+        }
     }
 
     private function rememberWindowValue(string $cacheKey, string $value, int $window): array

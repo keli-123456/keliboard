@@ -3,6 +3,12 @@
 namespace App\Services\RiskCenter;
 
 use App\Services\Plugin\InterceptResponseException;
+use App\Models\User;
+use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
+use App\Services\RiskCenter\Rules\SubscriptionUaBurst;
+use App\Services\UserService;
+use Illuminate\Foundation\Http\Events\RequestHandled;
+use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
 
 final class SubscriptionProtection
@@ -10,6 +16,56 @@ final class SubscriptionProtection
     use SubscriptionChecks;
 
     public function __construct(private array $config) {}
+
+    public function enterBurst(Request $request, ?User $user): bool
+    {
+        if (($this->config[SubscriptionUaBurst::SWITCH] ?? false) !== true || !$request->isMethod('GET') || !$user?->uuid
+            || !(new UserService())->isAvailable($user)) return false;
+        $token = $request->input('token', $request->route('token'));
+        if (!is_string($token) || $token === '' || !hash_equals((string) $user->token, $token)) return false;
+        $client = SubscriptionUaBurst::client((string) $request->userAgent());
+        if ($client === null) return false;
+
+        $user = clone $user;
+        $scope = SubscriptionUaBurst::scope($user);
+        $store = app(SubscriptionUaBurst::class);
+        try {
+            [$arrival, $count, $notice, $wave] = $store->sample($scope, 'enter', $client);
+        } catch (\Throwable) {
+            logger()->warning('subscription_burst_counter_unavailable');
+            return false;
+        }
+        $request->attributes->set('risk.burst.finish', function (bool $success, bool $limited) use ($store, $scope, $user, $arrival, $count, $notice, $wave) {
+            $audit = fn ($action, $reason, $n) => $this->recordObservation(SubscriptionUaBurst::CODE, $reason, $user,
+                ['action' => $action, 'hit_count' => $n, 'window_seconds' => 2, 'threshold' => $n >= 4 ? 4 : 3,
+                    'http_status' => $limited ? 429 : null, 'credential_rotation_applied' => $action === 'reset_token_uuid']);
+            if ($notice === 3) $audit($limited ? 'throttle' : 'observe', '订阅在两秒内出现三类客户端', $count);
+            if ($notice === 4 && !$wave) $audit('observe', '订阅在两秒内出现至少四类客户端，尚无成功拉取证据', $count);
+            if ($success) [, , , $wave] = $store->sample($scope, 'success', (string) $arrival);
+            if ($wave && app(SubscriptionRuleRotation::class)->apply($user, SubscriptionUaBurst::CODE, 'reset_token_uuid', $this->config, $wave, accountCooldown: $cooldown)) {
+                $audit('reset_token_uuid', '同一有效订阅在两秒内出现至少四类客户端且有成功拉取，已重置订阅和 UUID', max(4, $count));
+            } elseif ($notice === 4 && ($cooldown ?? false)) {
+                $audit($limited ? 'throttle' : 'observe', '订阅多 UA 突发，账号冷却中，未重复重置', $count);
+            }
+        });
+        return $count >= 3;
+    }
+
+    public static function finishBurst(RequestHandled $event): void
+    {
+        $attrs = $event->request->attributes;
+        $finish = $attrs->get('risk.burst.finish');
+        if (!$finish instanceof \Closure) return;
+        $attrs->remove('risk.burst.finish');
+        $response = $event->response;
+        $success = $response === $attrs->get('risk.burst.rendered') && $response->getStatusCode() === 200
+            && is_string($response->getContent()) && $response->getContent() !== '';
+        try {
+            $finish($success, $response === $attrs->get('risk.burst.limited'));
+        } catch (\Throwable) {
+            logger()->warning('subscription_burst_evidence_or_rotation_failed');
+        }
+    }
 
     private function getConfig(?string $key = null, mixed $default = null): mixed
     {

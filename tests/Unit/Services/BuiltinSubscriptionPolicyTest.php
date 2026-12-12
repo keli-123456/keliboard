@@ -26,6 +26,7 @@ use Tests\TestCase;
 final class BuiltinSubscriptionPolicyTest extends TestCase
 {
     use InteractsWithInMemoryDatabase;
+    use \Tests\Support\WithBurstRedis;
     private const SOURCE = 'plugins:enabled:list';
 
     protected function setUp(): void
@@ -347,6 +348,137 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         catch (InterceptResponseException $e) { return $e->getResponse()->getStatusCode(); }
     }
 
+    public function test_burst_response_evidence_and_rotation_receipt(): void
+    {
+        $this->withBurstRedis(function ($redis) {
+            $user = $this->installRotationFixture([]);
+            $admin = new SubscriptionControlController();
+            $view = $admin->policy()->getData(true)['data'];
+            self::assertFalse($view['fields']['enable_multi_ua_burst']['default']);
+            self::assertSame(200, $admin->savePolicy(Request::create('/', 'POST', ['revision' => $view['revision'],
+                'rules' => ['enable_multi_ua_burst' => true]]))->getStatusCode());
+            $controller = new class extends ClientController {
+                public function doSubscribe(Request $request, $user, $servers = null) { return response('subscription'); }
+            };
+            $pull = function ($ua) use ($controller, $user) {
+                $r = Request::create('/subscribe', 'GET', ['token' => $user->token], [], [], ['HTTP_USER_AGENT' => $ua]);
+                $r->setUserResolver(fn () => $user);
+                $res = $controller->subscribe($r);
+                return new \Illuminate\Foundation\Http\Events\RequestHandled($r, $res);
+            };
+            $a = $pull('ClashforWindows/0.19.23');
+            $retry = $pull('ClashforWindows/0.20');
+            $b = $pull('Shadowrocket/2');
+            $c = $pull('v2rayNG/1');
+            $d = $pull('Surge/5');
+            $base = 'ua-test:risk:ua-burst:{'.\App\Services\RiskCenter\Rules\SubscriptionUaBurst::scope($user).'}:';
+            self::assertSame(4, $redis->zCard($base.'classes'));
+            self::assertSame(1, $redis->zCard($base.'intervals'));
+            self::assertSame([200,200,200,429,429], array_map(fn ($e) => $e->response->getStatusCode(), [$a,$retry,$b,$c,$d]));
+            $finish = \App\Services\RiskCenter\SubscriptionProtection::finishBurst(...);
+            $finish($c);
+            $finish($d);
+            $finish(new \Illuminate\Foundation\Http\Events\RequestHandled($b->request, response('denied', 403)));
+            self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+            self::assertSame($a->response, $a->request->attributes->get('risk.burst.rendered'));
+            self::assertSame('subscription', $a->response->getContent());
+            $finish($a);
+            self::assertNotFalse($redis->hGet($base.'state', 'ok'));
+            self::assertGreaterThanOrEqual((int) $redis->zRange($base.'intervals', 0, 0)[0], (int) $redis->hGet($base.'state', 'ok'));
+            $finish($a);
+            $finish($retry);
+            self::assertSame(['reset_token_uuid'], DB::table(SubscriptionRuleRotation::TABLE)->pluck('action')->all());
+            self::assertNotSame($user->token, $user->fresh()->token);
+            self::assertNotSame($user->uuid, $user->fresh()->uuid);
+        });
+    }
+
+    public function test_burst_client_class_ignores_versions_and_retry_but_not_known_platforms(): void
+    {
+        $client = \App\Services\RiskCenter\Rules\SubscriptionUaBurst::client(...);
+        self::assertSame($client('ClashforWindows/0.19.23'), $client('ClashForWindows/0.20 retry'));
+        self::assertSame('mihomo:linux', $client('Clash.Meta/1.2 (Linux)'));
+        self::assertSame('mihomo:android', $client('mihomo/2 (Linux; Android)'));
+        self::assertSame('edge:windows', $client('Mozilla/5.0 (Windows NT 10.0) Chrome/121 Safari/537 Edg/121'));
+        self::assertSame('sparkle:?', $client('Sparkle/1.2.3'));
+        self::assertNull($client('invented-agent/123'));
+        self::assertNull($client('ClashFake/1.0'));
+    }
+
+    public function test_burst_denied_requests_never_rotate_and_invalid_subscriptions_cannot_join(): void
+    {
+        $this->withBurstRedis(function ($redis) {
+            $user = $this->installRotationFixture(['enable_source_ip_denylist' => true, 'source_ip_deny_cidrs' => '192.0.2.19/32']);
+            $access = fn ($method, $token, $ua) => Request::create('/subscribe', $method, ['token'=>$token], [], [],
+                ['REMOTE_ADDR'=>'192.0.2.19','HTTP_USER_AGENT'=>$ua]);
+            $r = $access('GET', $user->token, 'Surge/1');
+            self::assertFalse(SubscriptionPolicy::engine()->enterBurst($r, $user));
+            SubscriptionPolicy::change(fn ($old) => $old + ['enable_multi_ua_burst' => true]);
+            foreach ([[$access('HEAD',$user->token,'Surge/1'),$user],[$access('GET','wrong','Surge/1'),$user],
+                [$r,(clone $user)->forceFill(['banned'=>true])],[$r,null]] as [$req,$who]) {
+                self::assertFalse(SubscriptionPolicy::engine()->enterBurst($req, $who));
+                self::assertFalse($req->attributes->has('risk.burst.finish'));
+            }
+            self::assertSame(0,$redis->dbSize());
+            foreach (['Surge/1','Shadowrocket/2','v2rayNG/1','Happ/1'] as $ua) {
+                $r = $access('GET',$user->token,$ua);
+                $r->setUserResolver(fn () => $user);
+                try { (new ClientController())->subscribe($r); self::fail('Existing IP rule must still deny'); }
+                catch (InterceptResponseException $e) { $res = $e->getResponse(); }
+                self::assertSame(403,$res->getStatusCode());
+                \App\Services\RiskCenter\SubscriptionProtection::finishBurst(new \Illuminate\Foundation\Http\Events\RequestHandled($r,$res));
+            }
+            $events = array_filter(Cache::get('subscription_control:recent_events'),fn ($e) => $e['code']==='multi_ua_burst');
+            self::assertSame(['observe','observe'], array_column($events,'action'));
+            self::assertSame([4,3], array_column($events,'hit_count'));
+            self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+            self::assertSame([$user->token,$user->uuid], [$user->fresh()->token,$user->fresh()->uuid]);
+        });
+    }
+
+    public function test_first_refresh_mismatch_throttles_and_a_later_wave_uses_configured_rotation(): void
+    {
+        $user = $this->installRotationFixture(['response_behavior_baseline' => 'reset_token_uuid']);
+        $engine = SubscriptionPolicy::engine();
+        $intercept = new \ReflectionMethod($engine, 'interceptRiskDecision');
+        $signals = ['behavior_online_region_mismatch', 'behavior_pull_burst', 'behavior_combined_deviation'];
+        $apply = function () use ($engine, $user, $signals, $intercept) {
+            try {
+                $intercept->invoke($engine, 'behavior_baseline_observation', 'fixture', 403, $user,
+                    ['action' => 'reset_token_uuid', 'signals' => $signals]);
+                self::fail('Request must be denied');
+            } catch (InterceptResponseException $e) { return $e->getResponse()->getStatusCode(); }
+        };
+        self::assertSame(429, $apply());
+        self::assertSame('throttle', Cache::get('subscription_control:recent_events')[0]['action']);
+        self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+        self::assertSame('original-link', $user->fresh()->token);
+        Cache::put('subscription_control:refresh_mismatch:'.$user->id.':'.hash('sha256', $user->token), time()-1801, 600);
+        self::assertSame(403, $apply());
+        self::assertSame(['reset_token_uuid'], DB::table(SubscriptionRuleRotation::TABLE)->pluck('action')->all());
+        self::assertNotSame('original-uuid', $user->fresh()->uuid);
+        self::assertFalse(\App\Services\RiskCenter\Rules\SubscriptionBehaviorBaseline::firstRefreshMismatch(
+            1, 'new-token', [...$signals, 'behavior_new_risky_ua']));
+    }
+
+    public function test_cross_rule_cooldown_does_not_suppress_a_verified_ban_or_record_a_second_rotation(): void
+    {
+        $u = $this->installRotationFixture(['enable_ua_reset_token'=>true, 'ua_reset_keywords'=>'old-client',
+            'response_legacy_ua'=>'reset_token_uuid', 'enable_ua_blacklist'=>true, 'ua_blacklist'=>'synthetic-probe',
+            'enable_source_ip_denylist'=>true, 'source_ip_deny_cidrs'=>'',
+            'response_malicious_ua'=>['response'=>'block_and_ban_ip','credentials'=>'reset_token_uuid']]);
+        self::assertSame(403, $this->pullAs($u, '127.0.0.1', 'old-client'));
+        $current = $u->fresh();
+        self::assertSame(403, $this->pullAs($current, '8.8.8.8'));
+        self::assertSame(['ua_reset'], DB::table(SubscriptionRuleRotation::TABLE)->pluck('rule_code')->all());
+        self::assertSame('block', Cache::get('subscription_control:recent_events')[0]['action']);
+        self::assertSame('8.8.8.8', SubscriptionPolicy::decode(SubscriptionPolicy::row()->config)['source_ip_deny_cidrs']);
+        self::assertSame([$current->token,$current->uuid], [$u->refresh()->token,$u->uuid]);
+        DB::table(SubscriptionRuleRotation::TABLE)->update(['applied_at'=>time()-1800]);
+        self::assertSame(403, $this->pullAs($current, '1.1.1.1'));
+        self::assertSame(2, DB::table(SubscriptionRuleRotation::TABLE)->count());
+    }
+
     public static function rotations(): array
     {
         return [['reset_subscription', true, false], ['reset_uuid', false, true], ['reset_token_uuid', true, true]];
@@ -548,7 +680,8 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         $rules = ['enable_rate_limit' => true, 'rate_limit_requests' => 30, 'rate_limit_window' => 300];
         $rev = $admin->policy()->getData(true)['data']['revision'];
         self::assertSame(200, $admin->savePolicy(Request::create('/', 'POST', ['revision' => $rev, 'rules' => $rules]))->getStatusCode());
-        self::assertSame(array_replace($before, $rules), $admin->policy()->getData(true)['data']['rules']);
+        self::assertSame(array_replace($before, $rules), SubscriptionPolicy::decode(SubscriptionPolicy::row()->config));
+        self::assertSame(array_replace($before, $rules) + ['enable_multi_ua_burst' => false], $admin->policy()->getData(true)['data']['rules']);
         self::assertSame($originalCache, Cache::get(self::SOURCE));
         $effective = app(\App\Services\SubscriptionAiAutomationService::class)->settings();
         self::assertFalse($effective['ai_auto_enabled']);
