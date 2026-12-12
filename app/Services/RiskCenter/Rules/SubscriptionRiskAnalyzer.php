@@ -245,7 +245,8 @@ TEXT;
         string $token,
         string $clientIp,
         string $userAgent,
-        array $context = []
+        array $context = [],
+        ?\Closure $deferBaseline = null
     ): array {
         $client = $this->classifyUserAgent($userAgent);
         $decisions = [];
@@ -362,7 +363,8 @@ TEXT;
             }
         }
 
-        if ($this->configBool('enable_behavior_baseline_observation', false)) {
+        // An earlier decision must not train the baseline or consume its event cooldown.
+        if ($decisions === [] && $this->configBool('enable_behavior_baseline_observation', false)) {
             $region = $this->resolveRegionKey($clientIp);
             $onlineRegions = $this->resolveOnlineRegions((array) ($context['online_ips'] ?? []));
             $whitelistedClient = $this->isWhitelistedClient($client, $userAgent);
@@ -376,11 +378,11 @@ TEXT;
                 $onlineRegions,
                 $trustedEgress,
                 (bool) ($client['risky'] ?? false),
-                $trustedClient
+                $trustedClient,
+                $deferBaseline
             );
 
-            // Deterministic rules retain priority over the configured baseline action.
-            if ($observation !== null && $decisions === []) {
+            if ($observation !== null) {
                 $decisions[] = $this->decision(
                     'behavior_baseline_observation',
                     '用户订阅行为偏离近期习惯',

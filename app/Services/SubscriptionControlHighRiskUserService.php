@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace App\Services;
 
+use App\Services\RiskCenter\Ipv4Observation;
+use App\Services\RiskCenter\ObservationDelivery;
+use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
+use App\Services\RiskCenter\SubscriptionPolicy;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -12,6 +16,7 @@ final class SubscriptionControlHighRiskUserService
 {
     private const EVENT_TABLE = 'v2_subscription_control_event';
     private const USER_TABLE = 'v2_user';
+    private const NODE_RECEIPTS = 'v2_machine_risk_credential_action';
     private const SITE_TABLE = 'v2_site';
     private const CASE_MODEL_VERSION = '1.2.0';
     private const BLOCKING_ACTIONS = ['block', 'empty', 'throttle', 'reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid'];
@@ -56,6 +61,59 @@ final class SubscriptionControlHighRiskUserService
         $overview = $reviewService->calibrateOverview($overview, $limit);
 
         return $reviewService->attachOverview($overview);
+    }
+
+    // Review only. Do not feed these overlapping windows into the case score.
+    public function accountProfile(int $userId): ?array
+    {
+        if ($userId < 1 || !SubscriptionPolicy::builtin()) return null;
+
+        return DB::transaction(function () use ($userId) {
+            $user = DB::table(self::USER_TABLE)->where('id', $userId)
+                ->where('is_admin', false)->where('is_staff', false)->first(['site_id']);
+            if (!$user) return null;
+
+            $config = SubscriptionPolicy::decode(SubscriptionPolicy::row()->config);
+            $retention = max(3, min(30, (int) ($config['event_retention_days'] ?? 14)));
+            $now = now()->timestamp;
+            $events = Schema::hasTable(self::EVENT_TABLE) ? DB::table(self::EVENT_TABLE)->where('user_id', $userId) : null;
+            $resets = Schema::hasTable(SubscriptionRuleRotation::TABLE)
+                ? DB::table(SubscriptionRuleRotation::TABLE)->where('user_id', $userId) : null;
+            $node = Schema::hasTable(self::NODE_RECEIPTS) ? DB::table(self::NODE_RECEIPTS)
+                ->where('user_id', $userId)->where('site_id', (int) ($user->site_id ?? 0)) : null;
+            $rounds = null;
+            if (Ipv4Observation::auditReady()) {
+                ['online' => $online, 'fault' => $fault] = ObservationDelivery::reviewExpressions();
+                $rounds = DB::table(Ipv4Observation::D.' as d')
+                    ->join(Ipv4Observation::R.' as r', 'r.id', '=', 'd.round_id')
+                    ->where('d.user_id', $userId)->where('r.sealed_at', '<=', $now)->whereRaw($fault)
+                    ->selectRaw("COUNT(*) AS hits, COUNT(CASE WHEN $online THEN 1 END) AS verified");
+            }
+
+            $windows = [];
+            foreach ([1, 7, 30] as $days) {
+                $range = [$now - $days * 86400 + 1, $now];
+                // Pruning also applies to subscription receipts. Never label partial totals as a full window.
+                $summary = $events && $days <= $retention ? (clone $events)->whereBetween('created_at', $range)
+                    ->selectRaw("COUNT(*) AS events, COUNT(DISTINCT NULLIF(ua_category,'')) AS clients,
+                        COUNT(DISTINCT NULLIF(client_ip,'')) AS ips, COUNT(DISTINCT NULLIF(region,'')) AS regions")
+                    ->first() : null;
+                $observed = $rounds ? (clone $rounds)->whereBetween('r.fault_at', $range)->first() : null;
+                $windows[] = [
+                    'days' => $days,
+                    'events' => $summary ? (int) $summary->events : null,
+                    'clients' => $summary ? (int) $summary->clients : null,
+                    'ips' => $summary ? (int) $summary->ips : null,
+                    'regions' => $summary ? (int) $summary->regions : null,
+                    'subscription_resets' => $resets && $days <= $retention
+                        ? (clone $resets)->whereBetween('applied_at', $range)->count() : null,
+                    'node_resets' => $node ? (clone $node)->whereBetween('rotated_at', $range)->count() : null,
+                    'observation_rounds' => $observed ? (int) $observed->hits : null,
+                    'online_rounds' => $observed ? (int) $observed->verified : null,
+                ];
+            }
+            return ['user_id' => $userId, 'retention_days' => $retention, 'windows' => $windows];
+        });
     }
 
     /** @return array<string, mixed> */

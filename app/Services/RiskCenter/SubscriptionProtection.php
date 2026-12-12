@@ -51,6 +51,28 @@ final class SubscriptionProtection
         return $count >= 3;
     }
 
+    private static function delivered(RequestHandled $event, string $attribute): bool
+    {
+        $response = $event->response;
+        return $response === $event->request->attributes->get($attribute) && $response->getStatusCode() === 200
+            && is_string($response->getContent()) && $response->getContent() !== '';
+    }
+
+    public static function finishBaseline(RequestHandled $event): void
+    {
+        $attrs = $event->request->attributes;
+        $learn = $attrs->get('risk.baseline.learn');
+        if (!$learn instanceof \Closure) return;
+        $attrs->remove('risk.baseline.learn');
+        try {
+            if (self::delivered($event, 'risk.baseline.rendered')) $learn();
+        } catch (\Throwable) {
+            logger()->warning('subscription_baseline_learning_failed');
+        } finally {
+            $attrs->remove('risk.baseline.rendered');
+        }
+    }
+
     public static function finishBurst(RequestHandled $event): void
     {
         $attrs = $event->request->attributes;
@@ -58,8 +80,7 @@ final class SubscriptionProtection
         if (!$finish instanceof \Closure) return;
         $attrs->remove('risk.burst.finish');
         $response = $event->response;
-        $success = $response === $attrs->get('risk.burst.rendered') && $response->getStatusCode() === 200
-            && is_string($response->getContent()) && $response->getContent() !== '';
+        $success = self::delivered($event, 'risk.burst.rendered');
         try {
             $finish($success, $response === $attrs->get('risk.burst.limited'));
         } catch (\Throwable) {

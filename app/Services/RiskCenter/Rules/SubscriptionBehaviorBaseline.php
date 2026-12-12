@@ -28,7 +28,8 @@ final class SubscriptionBehaviorBaseline
         array $onlineRegions = [],
         bool $trustedEgress = false,
         bool $riskyClient = false,
-        bool $trustedClient = false
+        bool $trustedClient = false,
+        ?\Closure $deferLearning = null
     ): ?array {
         $now = time();
         $window = $this->configInt('behavior_baseline_window_seconds', 2592000, 86400);
@@ -37,7 +38,8 @@ final class SubscriptionBehaviorBaseline
         $scoreThreshold = $this->configInt('behavior_baseline_score_threshold', self::MIN_THROTTLE_SCORE,
             $enforcing ? self::MIN_THROTTLE_SCORE : 1);
         $stateKey = $this->stateKey($userId, $token);
-        $state = $this->normalizeState(Cache::get($stateKey), $now);
+        $previous = Cache::get($stateKey);
+        $state = $this->normalizeState($previous, $now);
         $priorObservations = (int) $state['observations'];
         $mature = $priorObservations >= $minimumObservations;
 
@@ -62,20 +64,21 @@ final class SubscriptionBehaviorBaseline
             ? (float) $state['average_interval_seconds']
             : null;
 
-        $score = 0;
+        $uaScore = $networkScore = $timingScore = 0;
+        $unfamiliarRiskyUa = $mature && $newUa && $stableUa && ($riskyClient || !$trustedClient);
         $signals = [];
         if ($mature && $newUa && $stableUa) {
-            $score += ($riskyClient || !$trustedClient) ? 35 : 10;
-            $signals[] = ($riskyClient || !$trustedClient)
-                ? 'behavior_new_risky_ua'
-                : 'behavior_new_ua';
+            $uaScore = $unfamiliarRiskyUa ? 35 : 10;
+            $signals[] = $unfamiliarRiskyUa ? 'behavior_new_risky_ua' : 'behavior_new_ua';
         }
+        // A single change of network can explain all three facts. Keep the
+        // evidence for review, but count only the strongest one towards risk.
         if ($mature && $newRegion && $stableRegion) {
-            $score += 30;
+            $networkScore = 30;
             $signals[] = 'behavior_new_region';
         }
         if ($mature && $newIp && $stableIp) {
-            $score += 10;
+            $networkScore = max($networkScore, 10);
             $signals[] = 'behavior_new_ip';
         }
         if (
@@ -85,22 +88,40 @@ final class SubscriptionBehaviorBaseline
             && $averageInterval >= 120
             && $interval <= min(15, max(5, (int) floor($averageInterval * 0.15)))
         ) {
-            $score += 25;
+            $timingScore = 25;
             $signals[] = 'behavior_pull_burst';
         }
-        if ($mature && $region !== null && $onlineRegions !== [] && !in_array($region, $onlineRegions, true)) {
-            $score += 20;
+        $mismatch = $region !== null && $onlineRegions !== [] && !in_array($region, $onlineRegions, true);
+        if ($mature && $mismatch) {
+            $networkScore = max($networkScore, 20);
             $signals[] = 'behavior_online_region_mismatch';
         }
-        if (count($signals) >= 2) {
+        $score = $uaScore + $networkScore + $timingScore;
+        if (count(array_filter([$uaScore, $networkScore, $timingScore])) >= 2) {
             $score += 15;
             $signals[] = 'behavior_combined_deviation';
         }
 
-        $state = $this->updateState($state, $now, $trustedEgress ? null : $ipFingerprint, $uaCategory, $region, $interval);
-        Cache::put($stateKey, $state, $window);
-
-        if (!$mature || $score < $scoreThreshold || $signals === []) {
+        // Suppressed events must not train the baseline or extend its lifetime.
+        // Only a clean response may commit, even if an admin raised the trigger.
+        $reportable = $mature && $score >= $scoreThreshold && $signals !== [];
+        if (!$reportable && ($mismatch || $timingScore > 0 || $unfamiliarRiskyUa || $score >= self::MIN_THROTTLE_SCORE
+            || ($uaCategory !== null && $riskyClient))) {
+            return null;
+        }
+        // Include this pull in the event evidence, not in the stored history.
+        $next = $this->updateState($state, $now, $trustedEgress ? null : $ipFingerprint, $uaCategory, $region, $interval);
+        if (!$reportable) {
+            if ($deferLearning === null) {
+                Cache::put($stateKey, $next, $window);
+            } else {
+                $deferLearning(static function () use ($stateKey, $previous, $next, $window) {
+                    // Skip contention and stale snapshots instead of waiting on the request path.
+                    Cache::lock($stateKey . ':learn', 5)->get(static function () use ($stateKey, $previous, $next, $window) {
+                        if (Cache::get($stateKey) === $previous) Cache::put($stateKey, $next, $window);
+                    });
+                });
+            }
             return null;
         }
 
@@ -115,11 +136,11 @@ final class SubscriptionBehaviorBaseline
             'signals' => $signals,
             'hit_count' => $priorObservations + 1,
             'ua_category' => $uaCategory,
-            'ua_categories' => array_keys($state['ua_counts']),
+            'ua_categories' => array_keys($next['ua_counts']),
             'region' => $region,
-            'regions' => array_keys($state['region_counts']),
+            'regions' => array_keys($next['region_counts']),
             'online_regions' => $onlineRegions,
-            'ip_count' => count($state['ip_counts']),
+            'ip_count' => count($next['ip_counts']),
             'threshold' => $scoreThreshold,
         ];
     }

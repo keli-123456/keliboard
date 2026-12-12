@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Unit\Services;
 
 use App\Services\RiskCenter\Rules\SubscriptionRiskAnalyzer;
+use App\Services\RiskCenter\Rules\SubscriptionBehaviorBaseline as BuiltinBaseline;
 use Illuminate\Support\Facades\Cache;
 use Plugin\SubscriptionControl\Services\SubscriptionBehaviorBaseline;
 use Tests\TestCase;
@@ -150,10 +151,67 @@ final class SubscriptionBehaviorBaselineTest extends TestCase
             ]);
             for ($i=0; $i<3; $i++) $rule->observe(17, $token, 'home', 'mobile', 'home');
             $event = $threshold === 80
-                ? $rule->observe(17, $token, 'away', 'mobile', 'away', ['home'])
+                ? $rule->observe(17, $token, 'away', 'script', 'home', ['away'])
                 : $rule->observe(17, $token, 'home', 'new-app', 'home');
             self::assertSame($score, $event['risk_score'] ?? null);
         }
+    }
+
+    public function test_same_network_change_keeps_three_facts_but_counts_as_one_dimension(): void
+    {
+        $analyzer = $this->matureAnalyzer();
+        $event = $analyzer->inspectSubscriptionPull(17, 'sample', '192.0.2.2', 'ClashforWindows/0.19.23',
+            ['online_ips' => ['192.0.2.1']])[0]['meta'];
+        self::assertSame(30, $event['risk_score']);
+        self::assertSame(['behavior_new_region', 'behavior_new_ip', 'behavior_online_region_mismatch'], $event['signals']);
+    }
+
+    public function test_observed_throttled_and_suppressed_hits_do_not_change_mature_samples(): void
+    {
+        foreach (['observe', 'reset_token_uuid'] as $action) {
+            $rule = new BuiltinBaseline(['response_behavior_baseline' => $action]);
+            $key = 'subscription_control:behavior_baseline:17:'.hash('sha256', $action);
+            for ($i=0; $i<8; $i++) $rule->observe(17, $action, 'old', 'mobile', 'home');
+            $original = array_replace(Cache::get($key), ['last_seen_at'=>time()-2, 'average_interval_seconds'=>300]);
+            Cache::put($key, $original, 600);
+            $first = $rule->observe(17, $action, 'new', 'script', 'away', ['home']);
+            self::assertSame(105, $first['risk_score']);
+            for ($i=0; $i<10; $i++) {
+                self::assertNull($rule->observe(17, $action, 'new', 'script', 'away', ['home']));
+            }
+            self::assertSame($original, Cache::get($key));
+            self::assertSame(85, $rule->observe(17, $action, 'new', 'script', 'home', ['home'])['risk_score']);
+            self::assertSame($original, Cache::get($key));
+        }
+    }
+
+    public function test_another_rule_takes_priority_without_training_or_consuming_baseline_cooldown(): void
+    {
+        $normal = $this->matureAnalyzer();
+        $key = 'subscription_control:behavior_baseline:17:'.hash('sha256', 'sample');
+        $original = Cache::get($key);
+        $guard = new SubscriptionRiskAnalyzer([
+            'enable_client_ua_whitelist'=>true, 'enable_behavior_baseline_observation'=>true,
+            'behavior_baseline_min_observations'=>3, 'behavior_baseline_score_threshold'=>1,
+            'enable_ip_intelligence'=>false, 'ip_region_overrides'=>['192.0.2.1'=>'region-a'],
+        ]);
+        $decision = $guard->inspectSubscriptionPull(17, 'sample', '192.0.2.1', 'curl/8');
+        self::assertSame(['client_ua_not_allowed'], array_column($decision,'code'));
+        self::assertSame($original, Cache::get($key));
+        $next = $normal->inspectSubscriptionPull(17, 'sample', '192.0.2.1', 'curl/8');
+        self::assertSame(['behavior_new_risky_ua'], $next[0]['meta']['signals']);
+    }
+
+    public function test_high_trigger_does_not_teach_a_risky_deviation_and_clean_pulls_still_train(): void
+    {
+        $rule = new BuiltinBaseline(['behavior_baseline_score_threshold'=>95]);
+        $key = 'subscription_control:behavior_baseline:17:'.hash('sha256', 'sample');
+        for ($i=0; $i<8; $i++) $rule->observe(17,'sample','old','mobile','home');
+        $original = Cache::get($key);
+        self::assertNull($rule->observe(17, 'sample', 'new', 'script', 'away'));
+        self::assertSame($original, Cache::get($key));
+        self::assertNull($rule->observe(17, 'sample', 'old', 'mobile', 'home'));
+        self::assertSame(9, Cache::get($key)['observations']);
     }
 
     public static function independentSignals(): array

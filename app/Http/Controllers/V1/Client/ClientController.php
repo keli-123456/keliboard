@@ -72,7 +72,8 @@ class ClientController extends Controller
             return $response;
         }
         $token = $request->input('token', $request->route('token'));
-        if ($request->isMethod('GET') && is_string($token) && $token !== '' && hash_equals((string)$user->token,$token)) {
+        $validSubscription = $request->isMethod('GET') && is_string($token) && $token !== '' && hash_equals((string)$user->token,$token);
+        if ($validSubscription) {
             try {
                 if (\App\Services\RiskCenter\Ipv4Observation::supported()) {
                     $request->attributes->set('observation.offers', \App\Services\RiskCenter\Ipv4Observation::offers($user));
@@ -82,6 +83,9 @@ class ClientController extends Controller
             }
         }
         $response = $this->doSubscribe($request, $user);
+        if ($validSubscription && $request->attributes->has('risk.baseline.learn')) {
+            $request->attributes->set('risk.baseline.rendered', $response);
+        }
         if ($request->attributes->has('risk.burst.finish')) $request->attributes->set('risk.burst.rendered', $response);
         return $response;
     }

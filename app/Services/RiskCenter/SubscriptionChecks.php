@@ -152,6 +152,7 @@ trait SubscriptionChecks
             }
 
             $riskDecisionHalted = false;
+            $learnBaseline = null;
             $servers = $this->applyRiskDecisions(
                 $servers,
                 $user,
@@ -166,7 +167,10 @@ trait SubscriptionChecks
                         'expired_at' => $user->expired_at,
                         'transfer_enable' => $user->transfer_enable,
                         'used_traffic' => (int) $user->u + (int) $user->d,
-                    ]
+                    ],
+                    static function (\Closure $learn) use (&$learnBaseline): void {
+                        $learnBaseline = $learn;
+                    }
                 ),
                 $ip,
                 $userAgent,
@@ -180,6 +184,7 @@ trait SubscriptionChecks
 
             // A UA match alone is not proof of leakage; only the configured rule action applies.
             if ($this->getConfig('enable_ua_reset_token', false) && $this->isResetUA($userAgentLower)) {
+                $learnBaseline = null;
                 $this->respondToBehaviorRisk('ua_reset', '客户端标识异常', $user, [
                     'client_ip' => $ip,
                     'user_agent' => $userAgent,
@@ -191,6 +196,7 @@ trait SubscriptionChecks
                 $onlineIpThreshold = max(1, (int) $this->getConfig('online_ip_threshold', 10));
                 $onlineIpCount = app(UserOnlineService::class)->getOnlineCount((int) $user->id);
                 if ($onlineIpCount > $onlineIpThreshold) {
+                    $learnBaseline = null;
                     $this->handleOnlineIpThreshold(
                         $user,
                         $onlineIpCount,
@@ -211,6 +217,7 @@ trait SubscriptionChecks
                     (int) $user->id, $ip, (int) $this->getConfig('ip_limit_count', 3), (int) $this->getConfig('ip_limit_window', 600)
                 ));
                 if (!$admitted) {
+                    $learnBaseline = null;
                     $this->respondToBehaviorRisk('ip_limit', '订阅请求来源数量超限', $user, [
                         'client_ip' => $ip,
                         'user_agent' => $userAgent,
@@ -244,6 +251,9 @@ trait SubscriptionChecks
                 }
             }
             $this->recordPullTelemetry('allowed');
+            if ($learnBaseline !== null) {
+                $request->attributes->set('risk.baseline.learn', $learnBaseline);
+            }
 
         } catch (InterceptResponseException $e) {
             $sampleOutcome = $aiBlocked ? 'ai_blocked' : 'legacy_blocked';

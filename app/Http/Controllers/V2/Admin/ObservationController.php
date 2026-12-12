@@ -4,6 +4,7 @@ namespace App\Http\Controllers\V2\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Services\RiskCenter\Ipv4Observation as Watch;
+use App\Services\RiskCenter\ObservationDelivery;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -17,13 +18,7 @@ final class ObservationController extends Controller
         if (!Watch::auditReady()) return $this->success(['available'=>false]);
         $view = $in['view'] ?? 'rounds';
         $data = ['available'=>true];
-        $delivery = 'COALESCE(d.renewed_at,d.first_at)';
-        $verified = '(CASE WHEN d.renewed_at IS NULL THEN d.online_at ELSE d.renewed_online_at END)';
-        $inWindow = "$delivery >= r.ready_at AND (r.fault_at IS NULL OR $delivery < r.fault_at)";
-        $online = "$inWindow AND $verified > $delivery AND (r.fault_at IS NULL OR $verified < r.fault_at)";
-        $valid = "r.evidence_issue IS NULL AND $inWindow";
-        $fault = "$valid AND r.sealed_at IS NOT NULL AND r.fault_at IS NOT NULL";
-        $normal = "$valid AND r.fault_at IS NULL AND r.healthy_through >= $delivery + ".Watch::NORMAL_SECONDS;
+        ['verified'=>$verified, 'online'=>$online, 'fault'=>$fault, 'normal'=>$normal] = ObservationDelivery::reviewExpressions();
         if ($view === 'monitor' || $view === 'rounds') {
             $data['bindings'] = DB::table(Watch::B.' as b')->useWritePdo()->leftJoin(Watch::R.' as r','r.id','=','b.round_id')
                 ->orderBy('b.id')->get(['b.node_id','b.member_id','b.service_id','b.enabled','b.state','b.valid_until',

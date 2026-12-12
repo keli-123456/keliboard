@@ -26,6 +26,8 @@ class EventServiceProvider extends ServiceProvider
             \App\Services\RiskCenter\ObservationDelivery::finish(...));
         $this->app['events']->listen(\Illuminate\Foundation\Http\Events\RequestHandled::class,
             \App\Services\RiskCenter\SubscriptionProtection::finishBurst(...));
+        $this->app['events']->listen(\Illuminate\Foundation\Http\Events\RequestHandled::class,
+            \App\Services\RiskCenter\SubscriptionProtection::finishBaseline(...));
 
         $this->app['events']->listen('cache:clearing', function ($store) {
             $this->app->make(\App\Services\CacheQueueIsolation::class)->assertSafeToClear($store);

@@ -14,6 +14,7 @@ use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
 use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
 use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
 use App\Services\ServerMachine\MachineRiskCredentialActions;
+use App\Services\SubscriptionControlHighRiskUserService;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -462,16 +463,20 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         return [
             'new IP only' => ['new', 'home', [], false, null, 200],
             'new IP and burst' => ['new', 'home', [], true, 50, 429],
-            'new region and IP' => ['new', 'away', [], false, 55, 429],
+            'new region and IP' => ['new', 'away', [], false, null, 200],
             'burst and mismatch' => ['old', 'home', ['away'], true, 60, 429],
-            'new region and mismatch' => ['old', 'away', ['home'], false, 65, 429],
-            'new region, IP and mismatch' => ['new', 'away', ['home'], false, 75, 403],
+            'new region and mismatch' => ['old', 'away', ['home'], false, null, 200],
+            'new region, IP and mismatch' => ['new', 'away', ['home'], false, null, 200],
+            'new region, IP and burst' => ['new', 'away', [], true, 70, 429],
+            'new risky UA, IP and mismatch' => ['new', 'home', ['away'], false, 70, 429, 'script'],
+            'new risky UA and region' => ['new', 'away', ['home'], false, 80, 403, 'script'],
+            'three independent dimensions' => ['new', 'away', ['home'], true, 105, 403, 'script'],
         ];
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('baselinePulls')]
     public function test_mature_baseline_scores_and_real_receipts(string $ip, string $region, array $online,
-        bool $burst, ?int $score, int $status): void
+        bool $burst, ?int $score, int $status, string $client = 'mobile'): void
     {
         $rules = ['enable_behavior_baseline_observation' => true, 'response_behavior_baseline' => 'reset_token_uuid'];
         $user = $this->installRotationFixture($rules);
@@ -483,13 +488,104 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
             $key = 'subscription_control:behavior_baseline:'.$user->id.':'.hash('sha256', $user->token);
             Cache::put($key, array_replace(Cache::get($key), ['last_seen_at'=>time()-1, 'average_interval_seconds'=>300]), 600);
         }
-        $hit = $baseline->observe($user->id, $user->token, $ip, 'mobile', $region, $online);
+        $hit = $baseline->observe($user->id, $user->token, $ip, $client, $region, $online);
         self::assertSame($score, $hit['risk_score'] ?? null);
+        self::assertSame($status, $hit === null ? 200 : $this->baselineResponse($user, $hit['risk_score'], $hit['signals']));
         if ($hit !== null) {
-            self::assertSame($status, $this->baselineResponse($user, $hit['risk_score'], $hit['signals']));
             self::assertSame($status === 429 ? 'throttle' : 'reset_token_uuid', Cache::get('subscription_control:recent_events')[0]['action']);
         }
         self::assertSame($status === 403 ? 1 : 0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+    }
+
+    public function test_only_successfully_delivered_subscriptions_train_once_and_a_late_response_cannot_rewind_learning(): void
+    {
+        $user = $this->installRotationFixture(['enable_behavior_baseline_observation' => true]);
+        $key = 'subscription_control:behavior_baseline:'.$user->id.':'.hash('sha256', $user->token);
+        $client = new class extends ClientController {
+            public int $status = 200;
+            public string $body = 'fixture';
+            public function doSubscribe(Request $request, $user, $servers = null) { return response($this->body, $this->status); }
+        };
+        $pull = function (string $ua = 'Sparkle/1', ?string $token = null) use ($client, $user) {
+            $r = Request::create('/subscribe', 'GET', ['token'=>$token ?? $user->token], [], [], ['HTTP_USER_AGENT'=>$ua]);
+            $r->setUserResolver(fn () => $user);
+            return new \Illuminate\Foundation\Http\Events\RequestHandled($r, $client->subscribe($r));
+        };
+        $finish = \App\Services\RiskCenter\SubscriptionProtection::finishBaseline(...);
+        foreach ([403, 429, 500] as $status) {
+            $client->status = $status;
+            $finish($pull());
+        }
+        $client->status = 200;
+        $client->body = '';
+        $finish($pull());
+        $client->body = 'fixture';
+        $finish($pull('Sparkle/1', 'wrong'));
+        $replaced = $pull();
+        $finish(new \Illuminate\Foundation\Http\Events\RequestHandled($replaced->request, response('unrelated', 200)));
+        $late = $pull('Surge/1');
+        $ok = $pull();
+        self::assertFalse(Cache::has($key));
+        $finish($ok);
+        $finish($ok);
+        $finish($late);
+        self::assertSame(1, Cache::get($key)['observations']);
+        self::assertSame(['sparkle'=>1], Cache::get($key)['ua_counts']);
+        $finish($pull());
+        self::assertSame(2, Cache::get($key)['observations']);
+    }
+
+    public function test_later_observe_only_ua_rule_and_rate_limit_never_train_the_baseline(): void
+    {
+        $user = $this->installRotationFixture(['enable_behavior_baseline_observation'=>true, 'enable_ua_reset_token'=>true,
+            'ua_reset_keywords'=>'Sparkle', 'response_legacy_ua'=>'observe', 'enable_rate_limit'=>true,
+            'rate_limit_requests'=>1, 'rate_limit_window'=>300]);
+        $client = new class extends ClientController {
+            public function doSubscribe(Request $request, $user, $servers = null) { return response('fixture'); }
+        };
+        foreach (['Sparkle/1'=>200, 'Surge/1'=>429] as $ua=>$expected) {
+            $r = Request::create('/subscribe', 'GET', ['token'=>$user->token], [], [], ['HTTP_USER_AGENT'=>$ua]);
+            $r->setUserResolver(fn () => $user);
+            try { $res = $client->subscribe($r); }
+            catch (InterceptResponseException $e) { $res = $e->getResponse(); }
+            self::assertSame($expected, $res->getStatusCode());
+            \App\Services\RiskCenter\SubscriptionProtection::finishBaseline(new \Illuminate\Foundation\Http\Events\RequestHandled($r, $res));
+            self::assertFalse(Cache::has('subscription_control:behavior_baseline:'.$user->id.':'.hash('sha256', $user->token)));
+        }
+    }
+
+    public function test_isolated_redis_skips_contended_or_stale_learning_and_preserves_a_clean_baseline(): void
+    {
+        $this->withBurstRedis(function () {
+            Cache::setDefaultDriver('redis');
+            $key = 'subscription_control:behavior_baseline:17:'.hash('sha256','sample');
+            $rule = new SubscriptionBehaviorBaseline(['behavior_baseline_min_observations'=>3]);
+            $pending = [];
+            $defer = static function (\Closure $learn) use (&$pending) { $pending[] = $learn; };
+            foreach (['busy','late','current'] as $name) {
+                $rule->observe(17, 'sample', $name, 'mobile', 'home', deferLearning: $defer);
+            }
+            self::assertCount(3, $pending);
+            Cache::lock($key.':learn', 5)->get($pending[0]);
+            self::assertFalse(Cache::has($key));
+            $pending[2]();
+            $pending[1]();
+            self::assertSame(['current'=>1], Cache::get($key)['ip_counts']);
+            for ($i=0; $i<2; $i++) {
+                $rule->observe(17, 'sample', 'current', 'mobile', 'home', deferLearning: $defer);
+                $pending[3+$i]();
+            }
+            $snapshot = Cache::get($key);
+            self::assertSame(3, $snapshot['observations']);
+            $event = $rule->observe(17, 'sample', 'new', 'script', 'away', ['home'], riskyClient:true, deferLearning:$defer);
+            self::assertSame(80, $event['risk_score']);
+            self::assertSame(2, $event['ip_count']);
+            self::assertContains('away', $event['regions']);
+            self::assertContains('script', $event['ua_categories']);
+            self::assertNull($rule->observe(17, 'sample', 'new', 'script', 'away', ['home'], riskyClient:true, deferLearning:$defer));
+            self::assertCount(5, $pending);
+            self::assertSame($snapshot, Cache::get($key));
+        });
     }
 
     public function test_redis_medium_evidence_is_scoped_expires_and_respects_custom_cooldown(): void
@@ -840,6 +936,67 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         self::assertCount(2, Cache::get('subscription_control:rate_limit:' . $other->id));
         self::assertFalse(SubscriptionPolicy::aiEnabled());
         self::assertSame(['first', 'synthetic-first', false], [$first->refresh()->uuid, $first->token, (bool) $first->banned]);
+    }
+
+    public function test_review_profile_uses_actual_receipts_and_sealed_rounds_without_exposing_sources(): void
+    {
+        $user = $this->installRotationFixture(['event_retention_days' => 14]);
+        $service = new SubscriptionControlHighRiskUserService();
+        $missing = $service->accountProfile($user->id)['windows'][0];
+        self::assertNull($missing['events']);
+        self::assertNull($missing['node_resets']);
+        self::assertNull($missing['observation_rounds']);
+        self::assertSame(0, $missing['subscription_resets']);
+        self::assertNull($service->accountProfile(9999));
+        (require database_path('migrations/2026_05_30_000001_create_subscription_control_event_table.php'))->up();
+        (require database_path('migrations/2026_11_20_000001_create_machine_risk_credential_actions.php'))->up();
+        (require database_path('migrations/2026_12_12_180000_create_ipv4_observation_rounds.php'))->up();
+        (require database_path('migrations/2026_12_12_230000_add_ipv4_observation_evidence.php'))->up();
+        $now = now()->timestamp;
+        foreach ([60, 120, 86460, 31 * 86400, -600, 60] as $i => $age) {
+            $uid = $i === 5 ? 9999 : $user->id;
+            DB::table('v2_subscription_control_event')->insert(['event_id' => "ev$i", 'code' => 'behavior_baseline',
+                'reason' => 'fixture', 'action' => 'reset_uuid', 'user_id' => $uid, 'ua_category' => 'client',
+                'client_ip' => '192.0.2.1', 'region' => $i === 2 ? 'GB' : 'US',
+                'created_at' => $now - $age, 'updated_at' => $now - $age]);
+            if ($i !== 1) DB::table(SubscriptionRuleRotation::TABLE)->insert(['user_id' => $uid,
+                'rule_code' => 'behavior_baseline', 'action' => 'reset_uuid', 'applied_at' => $now - $age,
+                'expires_at' => $now + 10]);
+            DB::table('v2_machine_risk_credential_action')->insert(['event_id' => $i + 1, 'user_id' => $uid,
+                'site_id' => $i === 1 ? 99 : (int) $user->site_id, 'policy_revision' => 2, 'leak_review_id' => 3,
+                'action' => 'reset_both', 'pre_epoch' => "before$i", 'post_epoch' => 'after', 'rotated_at' => $now - $age]);
+            $id = DB::table('v2_risk_observer_round')->insertGetId(['observer_id' => 1, 'ip' => "192.0.2.$i",
+                'seed' => 'seed', 'instance_id' => 1, 'installation_id' => 'private', 'opened_at' => $now - $age - 600,
+                'ready_at' => $now - $age - 300, 'fault_at' => $now - $age, 'sealed_at' => $now - $age + 5,
+                'evidence_issue' => $i === 2 ? 'legacy' : null]);
+            DB::table('v2_risk_observer_delivery')->insert(['round_id' => $id, 'user_id' => $uid,
+                'first_at' => $now - $age - 30, 'online_at' => $now - $age - 10,
+                'renewed_at' => $i === 1 ? $now - $age - 5 : null]);
+        }
+        $request = Request::create('/profile');
+        $request->setUserResolver(fn () => (object) ['is_admin' => true]);
+        $response = (new SubscriptionControlController())->accountProfile($request, $user->id, $service);
+        self::assertTrue($response->headers->hasCacheControlDirective('no-store'));
+        self::assertStringNotContainsString('192.0.2.', $response->getContent());
+        self::assertStringNotContainsString('original-link', $response->getContent());
+        $profile = $response->getData(true)['data'];
+        self::assertSame(14, $profile['retention_days']);
+        [$day, $week, $month] = $profile['windows'];
+        self::assertSame(['days' => 1, 'events' => 2, 'clients' => 1, 'ips' => 1, 'regions' => 1,
+            'subscription_resets' => 1, 'node_resets' => 1, 'observation_rounds' => 2, 'online_rounds' => 1], $day);
+        self::assertSame([7, 3, 2, 2, 2], [$week['days'], $week['events'], $week['regions'],
+            $week['subscription_resets'], $week['observation_rounds']]);
+        self::assertSame([30, null, null, 2], [$month['days'], $month['events'], $month['subscription_resets'], $month['node_resets']]);
+        DB::table('v2_user')->where('id', $user->id)->update(['is_staff' => true]);
+        self::assertNull($service->accountProfile($user->id));
+    }
+
+    public function test_account_profile_rejects_non_admin(): void
+    {
+        $request = Request::create('/profile');
+        $request->setUserResolver(fn () => (object) ['is_admin' => false]);
+        $this->expectException(\Symfony\Component\HttpKernel\Exception\HttpException::class);
+        (new SubscriptionControlController())->accountProfile($request, 1, new SubscriptionControlHighRiskUserService());
     }
 
     public function test_legacy_event_and_node_receipt_readback_across_both_owners(): void

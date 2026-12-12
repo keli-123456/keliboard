@@ -5,6 +5,7 @@ namespace App\Http\Controllers\V2\Admin;
 use App\Http\Controllers\Controller;
 use App\Jobs\GenerateSubscriptionControlAiReviewJob;
 use App\Services\SubscriptionControlAiAdvisorService;
+use App\Services\SubscriptionControlHighRiskUserService;
 use App\Services\SubscriptionControlCaseReviewService;
 use App\Services\SubscriptionAiAutomationService;
 use App\Services\SubscriptionAiBenchmarkService;
@@ -279,6 +280,14 @@ class SubscriptionControlController extends Controller
         } catch (\RuntimeException $exception) {
             return $this->advisorFailure($exception->getMessage());
         }
+    }
+
+    public function accountProfile(Request $request, int $userId, SubscriptionControlHighRiskUserService $service): JsonResponse
+    {
+        abort_unless($request->user()?->is_admin, 403);
+        $profile = $service->accountProfile($userId);
+        abort_if($profile === null, 404);
+        return $this->success($profile)->header('Cache-Control', 'private, no-store');
     }
 
     public function reviewHighRiskCase(

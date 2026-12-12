@@ -13,6 +13,19 @@ use Symfony\Component\Yaml\Yaml;
 
 final class ObservationDelivery
 {
+    /** Shared by the observation roster and account review. Aliases: delivery d, round r. */
+    public static function reviewExpressions(): array
+    {
+        $delivery = 'COALESCE(d.renewed_at,d.first_at)';
+        $verified = '(CASE WHEN d.renewed_at IS NULL THEN d.online_at ELSE d.renewed_online_at END)';
+        $inWindow = "$delivery >= r.ready_at AND (r.fault_at IS NULL OR $delivery < r.fault_at)";
+        $online = "$inWindow AND $verified > $delivery AND (r.fault_at IS NULL OR $verified < r.fault_at)";
+        $valid = "r.evidence_issue IS NULL AND $inWindow";
+        $fault = "$valid AND r.sealed_at IS NOT NULL AND r.fault_at IS NOT NULL";
+        $normal = "$valid AND r.fault_at IS NULL AND r.healthy_through >= $delivery + ".Ipv4Observation::NORMAL_SECONDS;
+        return compact('delivery', 'verified', 'online', 'fault', 'normal');
+    }
+
     public static function supportsRenderer(string $class): bool
     {
         return $class === 'App\\Protocols\\'.class_basename($class)
