@@ -104,6 +104,22 @@ class MachineFailoverObserverTest extends TestCase
 
     private function observe(): array { return $this->observer->observe($this->policy->id); }
 
+    public function test_review_reader_pins_the_accepted_installation_and_never_opens_a_failover_plan(): void
+    {
+        Schema::create('v2_machine_owned_instance',function (Blueprint $t) {
+            $t->id(); $t->integer('active_policy_id'); $t->string('installation_id'); $t->string('version')->nullable();
+            $t->string('binary_sha256')->nullable(); $t->string('ip');
+        });
+        DB::table('v2_machine_owned_instance')->insert(['active_policy_id'=>$this->policy->id,'ip'=>'8.8.8.8','installation_id'=>$this->installation]);
+        $read = fn () => $this->observer->observationNodeSample($this->policy,$this->clock);
+        $this->report(true); self::assertSame('ipv4_reachable',$read()['reason']);
+        $this->tick(); $this->report(false); $this->report(true,[],str_repeat('b',32),'9.9.9.9');
+        $raw=$read(); self::assertSame('ipv4_all_failed',$raw['reason']); self::assertSame($this->installation,$raw['installation_id']);
+        self::assertSame(['8.8.8.8'],$raw['ipv4']);
+        $this->tick(400); self::assertSame('unknown',$read()['state']);
+        self::assertSame(0,Observation::count()); self::assertSame(0,Plan::count()); Http::assertNothingSent(); Bus::assertNothingDispatched();
+    }
+
     private function baseline(): void { $this->report(true); $this->observe(); $this->tick(); }
 
     private function trigger(): void

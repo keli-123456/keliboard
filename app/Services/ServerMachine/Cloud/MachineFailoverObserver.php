@@ -192,6 +192,13 @@ class MachineFailoverObserver
         return $this->present($row);
     }
 
+    /** Read the accepted source's actual Agent report, never offline inference or a replacement plan. */
+    public function observationNodeSample(Policy $policy, int $now): array
+    {
+        $read = fn () => MachineFailoverAcceptedReports::forObservation($policy->id, fn () => $this->capture($policy,$now));
+        return class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::withEvidence($read) : $read();
+    }
+
     public function history(int $id, int $revision): array
     {
         if (!$this->available()) return ['available' => false, 'execution_enabled' => false, 'observations' => [], 'plans' => []];

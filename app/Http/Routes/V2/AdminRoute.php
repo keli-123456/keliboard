@@ -553,6 +553,8 @@ class AdminRoute
                 $router->post('/node-events/{id}/uuid-review', [MachineRiskController::class, 'confirmUuidReview'])->whereNumber('id');
                 $router->get('/subscription-control/overview', [SubscriptionControlController::class, 'overview']);
                 $router->get('/subscription-control/policy', [SubscriptionControlController::class, 'policy']);
+                $router->get('/ipv4-observation', [\App\Http\Controllers\V2\Admin\ObservationController::class, 'index']);
+                $router->post('/ipv4-observation', [\App\Http\Controllers\V2\Admin\ObservationController::class, 'configure']);
                 $router->post('/subscription-control/policy', [SubscriptionControlController::class, 'savePolicy']);
                 $router->get('/subscription-control/source-ip-blocks', [SubscriptionControlController::class, 'sourceIpBlocks']);
                 $router->post('/subscription-control/source-ip-blocks/unblock', [SubscriptionControlController::class, 'unblockSourceIp']);

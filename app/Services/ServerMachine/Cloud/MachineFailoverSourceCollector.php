@@ -10,6 +10,7 @@ use App\Models\MachineFailoverMember as Member;
 use App\Models\MachineFailoverObservation as Observation;
 use App\Models\MachineFailoverPolicy as Policy;
 use Illuminate\Support\Facades\DB;
+use App\Services\RiskCenter\Ipv4Observation;
 
 /** No queue, execution ticket, heartbeat or provider call participates in the sampling clock. */
 final class MachineFailoverSourceCollector
@@ -66,6 +67,22 @@ final class MachineFailoverSourceCollector
                 }
             }
         }
+        // Review-only readers also run for explicitly selected members whose service automation is off.
+        // They do not enter collectLocked(), which can make a failover plan.
+        try {
+            if (Ipv4Observation::supported()) {
+                foreach (DB::table(Ipv4Observation::B)->useWritePdo()->where('enabled',true)->pluck('policy_id') as $id) {
+                    $key = "observer:$id"; $now = now()->timestamp;
+                    if (($this->next[$key] ?? 0) > $now) { $next[$key] = $this->next[$key]; continue; }
+                    try {
+                        $policy = Policy::query()->useWritePdo()->findOrFail($id);
+                        $sample = $this->observer->observationNodeSample($policy,$now);
+                        Ipv4Observation::sample((int)$id,(int)$policy->revision,$now,(int)$policy->failure_threshold,$sample);
+                        $next[$key] = max($now+1, min($now+(int)$sample['interval'], (int)($sample['checked_at'] ?? 0)+(int)$sample['interval']));
+                    } catch (\Throwable $e) { $errors[$key] = $e::class; }
+                }
+            }
+        } catch (\Throwable $e) { $errors['observer:roster'] = $e::class; }
         $this->next = $next;
         return ['checked' => $checked, 'errors' => $errors];
     }

@@ -31,6 +31,9 @@ abstract class AbstractProtocol
     protected array $subscriptionInfo;
 
     private ?array $generationEvidence = null;
+    private array $observationNodes = [];
+
+    public function observationNodes(): array { return $this->observationNodes; }
 
     public function observeGeneratedNodes(bool $enabled): void
     {
@@ -42,6 +45,10 @@ abstract class AbstractProtocol
     /** Called only after a renderer actually adds a node, never for input candidates. */
     protected function noteGeneratedNode(array $server): void
     {
+        if (isset($server['_observation_round'])) {
+            $this->observationNodes[(int)$server['id']] = ['id'=>(int)$server['_observation_round'],'ip'=>$server['host']];
+            return;
+        }
         if ($this->generationEvidence === null) return;
         try {
             if (count($this->generationEvidence['nodes']) >= \App\Services\ServerMachine\SubscriptionRenderEvidence::NODES) {

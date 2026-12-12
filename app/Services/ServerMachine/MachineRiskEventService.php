@@ -147,6 +147,8 @@ class MachineRiskEventService
         if (!$event) {
             // An old episode can recover, but it cannot be created or evaluated again.
             if (!$current || !$fresh) return null;
+            // Observation rounds are attribution for human review, never automatic credential evidence.
+            if (\App\Services\RiskCenter\Ipv4Observation::reviewOnlyEpisode((int)$machine->id,$episode['installation_ref'] ?? null,$episode['detected_at'])) return null;
             $evidence = $this->evidence($machine, $episode, $snapshot['settings']['overlap']['window_minutes'] * 60);
             $action = $snapshot['settings']['overlap']['action'];
             if ($action !== 'review' && $recoveredAt === null && MachineRiskOverlap::hasActionCandidate($evidence['priority_review'] ?? [])) {

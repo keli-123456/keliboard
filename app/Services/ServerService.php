@@ -47,10 +47,18 @@ class ServerService
      * @param User $user
      * @return array
      */
-    public static function getAvailableServers(User $user): array
+    public static function getAvailableServers(User $user, array $observationOffers = []): array
     {
         $servers = Server::whereJsonContains('group_ids', (string) $user->group_id)
-            ->where('show', true)
+            ->where(function ($q) use ($observationOffers) {
+                $q->where(function ($ordinary) {
+                    $ordinary->where('show', true);
+                    if (\App\Services\RiskCenter\Ipv4Observation::supported()) {
+                        $ordinary->whereNotIn('id', \Illuminate\Support\Facades\DB::table(\App\Services\RiskCenter\Ipv4Observation::B)->select('node_id'));
+                    }
+                });
+                if ($observationOffers) $q->orWhere(fn ($hidden) => $hidden->where('show',false)->whereIntegerInRaw('id',array_keys($observationOffers)));
+            })
             ->when(self::hasServerEnabledColumn(), function ($query) {
                 $query->where('enabled', true);
             })
@@ -76,7 +84,14 @@ class ServerService
             return $server;
         })->values()->toArray();
 
-        return \App\Services\ServerMachine\Cloud\MachineEntryDomainNodes::forSubscription($servers);
+        $servers = \App\Services\ServerMachine\Cloud\MachineEntryDomainNodes::forSubscription($servers);
+        foreach ($servers as &$server) {
+            if ($offer = $observationOffers[$server['id']] ?? null) {
+                $server['host'] = $offer['ip'];
+                $server['_observation_round'] = $offer['id'];
+            }
+        }
+        return $servers;
     }
 
     /**

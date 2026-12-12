@@ -64,13 +64,23 @@ class ClientController extends Controller
             return response('', 403, ['Content-Type' => 'text/plain']);
         }
 
+        $token = $request->input('token', $request->route('token'));
+        if ($request->isMethod('GET') && is_string($token) && $token !== '' && hash_equals((string)$user->token,$token)) {
+            try {
+                if (\App\Services\RiskCenter\Ipv4Observation::supported()) {
+                    $request->attributes->set('observation.offers', \App\Services\RiskCenter\Ipv4Observation::offers($user));
+                }
+            } catch (\Throwable) {
+                logger()->warning('observation_offers_unavailable');
+            }
+        }
         return $this->doSubscribe($request, $user);
     }
 
     public function doSubscribe(Request $request, $user, $servers = null)
     {
         if ($servers === null) {
-            $servers = ServerService::getAvailableServers($user);
+            $servers = ServerService::getAvailableServers($user, $request->attributes->get('observation.offers',[]));
             $servers = HookManager::filter('client.subscribe.servers', $servers, $user, $request);
         }
 
@@ -83,6 +93,10 @@ class ClientController extends Controller
 
         $protocolClassName = app('protocols.manager')->matchProtocolClassName($clientInfo['name'] ?: $clientInfo['flag'])
             ?? General::class;
+
+        if ($request->attributes->get('observation.offers') && !\App\Services\RiskCenter\ObservationDelivery::supportsRenderer($protocolClassName)) {
+            $servers = array_values(array_filter($servers, static fn ($s) => !isset($s['_observation_round'])));
+        }
 
         $serversFiltered = $this->filterServers(
             servers: $servers,
@@ -99,7 +113,8 @@ class ClientController extends Controller
         }
 
         // Freeze bounded real-node IDs before synthetic website/status entries are added.
-        $entryCandidates = array_map(static fn (array $server): array => ['id' => $server['id'] ?? null], array_slice($serversFiltered, 0, 17));
+        $ordinary = $request->attributes->get('observation.offers') ? array_filter($serversFiltered,static fn ($s) => !isset($s['_observation_round'])) : $serversFiltered;
+        $entryCandidates = array_map(static fn (array $server): array => ['id' => $server['id'] ?? null], array_slice($ordinary, 0, 17));
         $websiteUrl = app(WebsiteProxyEndpointService::class)->urlForSubscription($user, $request);
         $navigationUrl = app(SiteNavigationService::class)->urlForSubscription($user, $request);
         if (!$native) {
@@ -126,6 +141,9 @@ class ClientController extends Controller
             }
         } catch (\Throwable) {}
         $response = $protocolInstance->handle();
+        if ($offers = $request->attributes->get('observation.offers')) {
+            \App\Services\RiskCenter\ObservationDelivery::rendered($request,$user,$protocolInstance,$response,$offers);
+        }
         try {
             if (is_object($response) && method_exists($response, 'getStatusCode') && $response->getStatusCode() >= 200 && $response->getStatusCode() < 300) {
                 app(\App\Services\SubscriptionAiBehaviorService::class)->captureResponse($user, $entryCandidates);
