@@ -28,7 +28,7 @@ final class MachineEntryDomainNodes
 
     public function choices(int $node): array
     {
-        Server::query()->findOrFail($node,['id']);
+        if ($node) Server::query()->findOrFail($node,['id']);
         $choices = [];
         $bindings = Binding::query()->whereNotNull('active_service_id')->get();
         $sets = DnsSet::query()->whereIn('service_id',$bindings->pluck('active_service_id'))->get()->keyBy('id');
@@ -50,6 +50,10 @@ final class MachineEntryDomainNodes
         return $registry->locked(fn () => DB::transaction(function () use ($node,$expected,$setId,$revision,$admin,$registry) {
             $registry->actor($admin);
             Server::query()->lockForUpdate()->findOrFail($node);
+            if (Schema::hasTable(\App\Services\Node\NodeAddressSource::TABLE)
+                && DB::table(\App\Services\Node\NodeAddressSource::TABLE)->where('node_id',$node)->exists()) {
+                throw new CloudException('config_changed');
+            }
             $view = $this->choices($node);
             if ((int)$view['bound'] !== $expected) throw new CloudException('config_changed');
             $query = DB::table(self::TABLE)->where('node_id',$node);

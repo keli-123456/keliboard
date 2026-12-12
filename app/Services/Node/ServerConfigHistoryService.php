@@ -44,11 +44,13 @@ final class ServerConfigHistoryService
         }
         if (isset($values['rate'])) $values['rate'] = (float) $values['rate'];
         if (isset($values['port'])) $values['port'] = (string) $values['port'];
+        if (Schema::hasTable(NodeAddressSource::TABLE)) $values['address_source'] = NodeAddressSource::current((int)$server->id);
         return $this->canonical($values);
     }
 
     public function hash(array $snapshot): string
     {
+        if (($snapshot['address_source'] ?? null) === NodeAddressSource::CUSTOM) unset($snapshot['address_source']);
         return hash_hmac('sha256', json_encode($this->canonical($snapshot), JSON_THROW_ON_ERROR), (string) config('app.key'));
     }
 
@@ -63,7 +65,23 @@ final class ServerConfigHistoryService
     {
         $copy = clone $server;
         $copy->fill(array_intersect_key($payload, array_flip(self::FIELDS)));
-        return $this->snapshot($copy);
+        $after = $this->snapshot($copy);
+        if (isset($payload['address_source'])) {
+            $current = $after['address_source'] ?? NodeAddressSource::CUSTOM;
+            abort_if(isset($payload['address_expected']) && !hash_equals(NodeAddressSource::fingerprint($current),$payload['address_expected']),
+                409,'地址来源已被修改，请重新打开节点');
+            $after['address_source'] = NodeAddressSource::canonical($payload['address_source']);
+        }
+        if (($after['address_source']['mode'] ?? null) === 'report') {
+            abort_unless((int)($after['machine_id'] ?? 0) === (int)$after['address_source']['machine_id'],422,'绑定机器已变化，请重新选择地址来源');
+        }
+        return $this->canonical($after);
+    }
+
+    private function draftHash(array $after, array $payload): string
+    {
+        if (($payload['address_source']['mode'] ?? null) === 'service') $after['address_source']['revision'] = $payload['address_source']['revision'] ?? null;
+        return $this->hash($after);
     }
 
     public function preview(Server $server, array $payload): array
@@ -73,23 +91,36 @@ final class ServerConfigHistoryService
         $after = $this->proposed($server, $payload);
         $changes = $this->changes($before, $after);
         return ['server_id' => (int) $server->id, 'base_hash' => $this->hash($before),
-            'draft_hash' => $this->hash($after), 'changes' => $changes, 'impact' => $this->impact($changes)];
+            'draft_hash' => $this->draftHash($after,$payload), 'changes' => $changes, 'impact' => $this->impact($changes)];
     }
 
     public function persist(?int $id, array $payload, ?int $actorId, ?int $sourceId = null): Server
     {
+        if (!isset($payload['address_source'])) return $this->saveTransaction($id,$payload,$actorId,$sourceId);
+        $registry = app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry::class);
+        $registry->actor((int)$actorId);
+        if (($payload['address_source']['mode'] ?? null) === 'service' || ($id && NodeAddressSource::current($id)['mode'] === 'service')) {
+            return $registry->locked(fn () => $this->saveTransaction($id,$payload,$actorId,$sourceId,true));
+        }
+        return $this->saveTransaction($id,$payload,$actorId,$sourceId);
+    }
+
+    private function saveTransaction(?int $id, array $payload, ?int $actorId, ?int $sourceId, bool $domainLocked = false): Server
+    {
         $this->available();
         $eventId = null;
         $groupChanged = false;
-        $server = DB::transaction(function () use ($id, $payload, $actorId, $sourceId, &$eventId, &$groupChanged): Server {
+        $server = DB::transaction(function () use ($id, $payload, $actorId, $sourceId, $domainLocked, &$eventId, &$groupChanged): Server {
             $server = $id ? Server::query()->lockForUpdate()->findOrFail($id) : new Server();
             $before = $id ? $this->snapshot($server) : [];
+            abort_if(isset($payload['address_source']) && !$domainLocked && ($before['address_source']['mode'] ?? null) === 'service',
+                409,'地址来源已被修改，请重新打开节点');
             if (isset($payload['expected_config_hash'])) {
                 abort_unless(hash_equals($this->hash($before), $payload['expected_config_hash']), 409, '配置已被修改，请重新打开节点并查看差异。');
             }
             $after = $this->proposed($server, $payload);
             if (isset($payload['expected_draft_hash'])) {
-                abort_unless(hash_equals($this->hash($after), $payload['expected_draft_hash']), 409, '待保存配置与预览不一致，请重新查看差异。');
+                abort_unless(hash_equals($this->draftHash($after,$payload), $payload['expected_draft_hash']), 409, '待保存配置与预览不一致，请重新查看差异。');
             }
             $changes = $this->changes($before, $after);
             if ($id && $changes === []) return $server;
@@ -107,8 +138,10 @@ final class ServerConfigHistoryService
                     ($params['type'] ?? $server->type) === 'trusttunnel' ? 'tls_settings' : 'tls');
             }
             $server->fill($params)->save();
+            if (isset($payload['address_source'])) NodeAddressSource::apply($server,$payload['address_source'],(int)$actorId);
             $after = $this->snapshot($server->fresh());
-            $eventId = (string) Str::uuid();
+            $subscriptionOnly = $id && !array_filter($changes,static fn ($c) => !str_starts_with($c['field'],'address_source.'));
+            $eventId = $subscriptionOnly ? null : (string) Str::uuid();
             $groupChanged = ($before['group_ids'] ?? []) !== ($after['group_ids'] ?? []);
             $this->record($server, $after, $changes, $sourceId ? 'restore' : 'save', $actorId, $eventId, $sourceId);
             return $server;
@@ -173,8 +206,14 @@ final class ServerConfigHistoryService
             abort(422, '历史快照无法解密，未修改当前配置。');
         }
         abort_unless(is_array($payload), 422, '历史快照格式不正确。');
+        if (($payload['address_source']['mode'] ?? null) === 'service') {
+            $set = collect(app(\App\Services\ServerMachine\Cloud\MachineEntryDomainNodes::class)->choices((int)$server->id)['choices'])
+                ->firstWhere('id',$payload['address_source']['set_id']);
+            abort_unless($set,409,'历史记录集不再受托管，未恢复');
+            $payload['address_source']['revision'] = (int)$set['revision'];
+        }
         // Re-run today's complete form validation, including protocol compatibility checks.
-        return ServerSave::validateSnapshot(array_intersect_key($payload, array_flip(self::FIELDS)));
+        return ServerSave::validateSnapshot(array_intersect_key($payload, array_flip([...self::FIELDS,'address_source'])));
     }
 
     public function changes(array $before, array $after): array
@@ -186,7 +225,7 @@ final class ServerConfigHistoryService
                 ? !in_array(explode('.', $path)[0], ['code', 'spectific_key', 'ips', 'excludes'], true)
                 : in_array(substr($path, 18), self::PUBLIC_SETTINGS, true);
             if (is_array($old) || is_array($new)) {
-                $canDescend = $path === 'protocol_settings' || in_array($path, ['protocol_settings.tls', 'protocol_settings.tls_settings',
+                $canDescend = $path === 'address_source' || $path === 'protocol_settings' || in_array($path, ['protocol_settings.tls', 'protocol_settings.tls_settings',
                     'protocol_settings.ech', 'protocol_settings.bandwidth', 'protocol_settings.obfs', 'protocol_settings.network_settings',
                     'protocol_settings.network_settings.masquerade'], true);
                 if ($canDescend) {

@@ -85,6 +85,7 @@ class ServerService
         })->values()->toArray();
 
         $servers = \App\Services\ServerMachine\Cloud\MachineEntryDomainNodes::forSubscription($servers);
+        $servers = \App\Services\Node\NodeAddressSource::project($servers);
         foreach ($servers as &$server) {
             if ($offer = $observationOffers[$server['id']] ?? null) {
                 $server['host'] = $offer['ip'];

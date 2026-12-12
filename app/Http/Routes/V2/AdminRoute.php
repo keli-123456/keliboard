@@ -170,6 +170,7 @@ class AdminRoute
                 $router->get('/cloud/failover/services/dns', [\App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class, 'fetch']);
                 $entry = \App\Http\Controllers\V2\Admin\Server\MachineFailoverDnsController::class;
                 $router->get('/cloud/failover/services/dns/entry/node', [$entry,'entryNode']);
+                $router->get('/cloud/failover/services/dns/entry/address-options', [$entry,'addressOptions']);
                 $router->post('/cloud/failover/services/dns/entry/bind', [$entry,'entryBind']);
                 $router->get('/cloud/failover/services/dns/entry/status', [$entry,'entryStatus']);
                 $router->post('/cloud/failover/services/dns/entry/start', [$entry,'entryStart']);

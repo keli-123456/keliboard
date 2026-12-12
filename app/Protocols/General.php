@@ -270,6 +270,7 @@ class General extends AbstractProtocol
     {
         $name = rawurlencode($server['name']);
         $credentials = base64_encode("{$password}:{$password}");
-        return "socks://{$credentials}@{$server['host']}:{$server['port']}#{$name}\r\n";
+        $host = Helper::wrapIPv6($server['host']);
+        return "socks://{$credentials}@{$host}:{$server['port']}#{$name}\r\n";
     }
 }

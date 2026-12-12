@@ -44,6 +44,8 @@ final class Ipv4Observation
             ->whereColumn('p.machine_id','m.machine_id')->whereColumn('p.revision','m.policy_revision')
             ->where('m.enabled',true)->where('n.enabled',true)->where('n.show',false)
             ->whereNull('p.dns_credential_id')
+            ->when(Schema::hasTable(\App\Services\Node\NodeAddressSource::TABLE), fn ($q) =>
+                $q->whereNotExists(fn ($bound) => $bound->selectRaw('1')->from(\App\Services\Node\NodeAddressSource::TABLE.' as ra')->whereColumn('ra.node_id','n.id')))
             ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('v2_machine_failover_dns_set as ds')->whereColumn('ds.service_id','s.id'))
             ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('v2_node_entry_domain as ed')->whereColumn('ed.node_id','n.id'));
     }

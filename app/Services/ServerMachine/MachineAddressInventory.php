@@ -173,6 +173,7 @@ class MachineAddressInventory
                 $ips[$ip] = ['ip' => $ip, 'observed' => false];
             }
         }
+        $reportedPublic = $fields;
         foreach (array_slice((array) ($status['local'] ?? []), 0, 24) as $value) {
             if (($ip = MachineEntryProbe::publicIp($value)) !== null && count($ips) < self::LIMIT - 1) $ips[$ip] = ['ip' => $ip, 'observed' => false];
         }
@@ -180,7 +181,7 @@ class MachineAddressInventory
             $fields['panel_seen'] = $observed;
             $ips[$observed] ??= ['ip' => $observed, 'observed' => true];
         }
-        return ['installation_id' => $installation, 'at' => $now, 'ips' => $ips,
+        return ['installation_id' => $installation, 'at' => $now, 'ips' => $ips, 'reported_public' => $reportedPublic,
             'ip_observation' => app(MachineIpHistory::class)->observe($previous, $fields, $now)];
     }
 

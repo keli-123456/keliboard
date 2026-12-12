@@ -69,6 +69,57 @@ final class ServerConfigHistoryTest extends TestCase
                 'congestion_control' => 'bbr']])->fresh();
     }
 
+    public function test_reported_address_is_transactional_pinned_and_never_uses_another_agents_address(): void
+    {
+        $node=$this->node(); $node->update(['machine_id'=>17]);
+        DB::statement('CREATE TABLE v2_server_machine(id integer primary key, token text, is_active integer)');
+        DB::table('v2_server_machine')->insert(['id'=>17,'token'=>'local-fixture','is_active'=>1]);
+        DB::statement('CREATE TABLE v2_node_entry_domain(node_id integer primary key,set_id integer,hostname text,admin_id integer)');
+        (require database_path('migrations/2026_12_12_210000_create_node_report_address.php'))->up();
+        $registry=$this->createMock(\App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry::class);
+        $registry->expects($this->never())->method('locked');
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry::class,$registry);
+        $a=str_repeat('a',32);$b=str_repeat('b',32);
+        $machine=\App\Models\ServerMachine::findOrFail(17);
+        $inventory=app(\App\Services\ServerMachine\MachineAddressInventory::class);
+        $at=now()->timestamp;
+        $inventory->record($machine,$a,['public_ipv4'=>'8.8.8.8','public_ipv6'=>'2606:4700::1111'],$at);
+        $inventory->record($machine,$b,['public_ipv4'=>'9.9.9.9','panel_seen'=>'1.0.0.1'],$at);
+        $payload=['address_source'=>['mode'=>'report','machine_id'=>17,'installation_id'=>$a,'family'=>'ipv4']];
+        $preview=$this->service->preview($node,$payload);
+        $this->assertSame('panel_subscription',$preview['impact']);
+        $this->assertSame(0,DB::table('v2_node_report_address')->count());
+        $this->service->persist($node->id,$payload+['expected_config_hash'=>$preview['base_hash'],'expected_draft_hash'=>$preview['draft_hash']],9);
+        $this->assertSame([], $this->published);
+        $default=['id'=>$node->id,'machine_id'=>17,'host'=>'manual.test','cache_key'=>'old','sni'=>'fixed.test'];
+        $other=['id'=>$node->id+1,'host'=>'other.test'];
+        $read=fn()=>\App\Services\Node\NodeAddressSource::project([$default,$other]);
+        $before=$read();
+        $this->assertSame(['8.8.8.8','other.test'],array_column($before,'host'));
+        $inventory->record($machine,$a,['public_ipv4'=>'1.1.1.1'],$at+1);
+        $this->assertSame('1.1.1.1',$read()[0]['host']);
+        $this->assertNotSame($before[0]['cache_key'],$read()[0]['cache_key']);
+        $this->assertSame('fixed.test',$read()[0]['sni']);
+        $this->assertSame('test.example.com',$node->fresh()->host);
+        $inventory->record($machine,$a,['public_ipv4'=>'10.0.0.1','panel_seen'=>'4.4.4.4','local'=>['1.1.1.1']],$at+2);
+        $this->assertSame([$other],$read());
+        $inventory->record($machine,$a,['public_ipv6'=>'2606:4700::1111'],$at+3);
+        $this->service->persist($node->id,['address_source'=>array_replace($payload['address_source'],['family'=>'ipv6'])],9);
+        $this->assertSame('2606:4700::1111',$read()[0]['host']);
+        try {
+            $this->service->persist($node->id,['name'=>'must roll back','address_source'=>array_replace($payload['address_source'],['installation_id'=>str_repeat('c',32)])],9);
+            self::fail('unreported installation accepted');
+        } catch (HttpException $e) {self::assertSame(422,$e->getStatusCode());}
+        $this->assertSame('HY2 Test',$node->fresh()->name);
+        try {
+            $this->service->preview($node,['machine_id'=>18]);
+            self::fail('rebound machine silently reused the old installation');
+        } catch (HttpException $e) {self::assertSame(422,$e->getStatusCode());}
+        $this->service->persist($node->id,['address_source'=>['mode'=>'custom'],'host'=>'manual.test'],9);
+        $this->assertSame([$default,$other],$read());
+        $this->assertSame(0,DB::table('v2_node_report_address')->count());
+    }
+
     public function test_preview_is_read_only_redacted_and_uses_model_casts(): void
     {
         $server = $this->node();

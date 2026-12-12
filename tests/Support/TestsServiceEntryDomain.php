@@ -108,7 +108,13 @@ trait TestsServiceEntryDomain
             'service_revision'=>$svc->revision,'context_hash'=>$b->context_hash,'binding_id'=>$b->id]);
         DB::table('v2_server')->insert(['id'=>101,'machine_id'=>$source['machine']->id,'enabled'=>true,'type'=>'hysteria','port'=>8443,'server_port'=>8443]);
         self::assertNull(app(MachineEntryDomainNodes::class)->choices(101)['bound']);
-        app(MachineEntryDomainNodes::class)->bind(101,0,$set->id,$set->revision,$admin);
+        if ($mode==='retain') {
+            (require database_path('migrations/2026_12_12_210000_create_node_report_address.php'))->up();
+            $node=\App\Models\Server::findOrFail(101);
+            DB::table('v2_node_report_address')->insert(['node_id'=>101,'machine_id'=>$source['machine']->id,'installation_id'=>str_repeat('a',32),'family'=>'ipv4']);
+            DB::transaction(fn()=>\App\Services\Node\NodeAddressSource::apply($node,['mode'=>'service','set_id'=>$set->id,'revision'=>$set->revision],$admin));
+            self::assertSame(0,DB::table('v2_node_report_address')->count());
+        } else app(MachineEntryDomainNodes::class)->bind(101,0,$set->id,$set->revision,$admin);
         $subscriptions=fn()=>MachineEntryDomainNodes::forSubscription([['id'=>101,'host'=>'manual.test','sni'=>'fixed.test'],['id'=>102,'host'=>$set->hostname]]);
         $keys=fn()=>array_column(MachineEntryDomainNodes::forSubscription([['id'=>101,'host'=>'manual.test','cache_key'=>'101'],
             ['id'=>102,'host'=>$set->hostname,'cache_key'=>'102']]),'cache_key');

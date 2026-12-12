@@ -44,6 +44,14 @@ class MachineFailoverDnsController extends Controller
         });
     }
 
+    public function addressOptions(Request $r)
+    {
+        return $this->run($r,['node_id','machine_id'],function () use ($r) {
+            $r->validate(['node_id'=>'sometimes|integer|min:0','machine_id'=>'sometimes|integer|min:0']);
+            return \App\Services\Node\NodeAddressSource::options($r->integer('node_id'),$r->integer('machine_id'));
+        });
+    }
+
     public function entryStart(Request $r, \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $change)
     {
         return $this->run($r,['service_id','service_revision','set_id','set_revision','hostname','zone','zone_name','withdraw','confirmed'],function ($admin) use ($r,$change) {
