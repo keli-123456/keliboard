@@ -14,6 +14,7 @@ class TicketAiBusinessContextService
         '支付失败', '付款失败', '未到账', '没到账', '补偿', '赔偿',
         '密码', '验证码', '修改邮箱', '更换邮箱', '注销账号', '删除账号',
         '封禁', '解封', '封号', '解除风控', '重置订阅', '重置凭证',
+        '解除黑名单', '移出黑名单', '解除账号限制',
         'token', 'uuid', '隐私', '起诉', '律师', '报警',
         'refund', 'chargeback', 'unauthorized payment', 'password', 'verification code',
         'change email', 'delete account', 'unban', 'account suspension',
@@ -49,7 +50,8 @@ class TicketAiBusinessContextService
     ): array {
         $latestMessage = $this->latestUserMessage($conversation);
         $question = TicketAiAccountEvidenceService::question($conversation, $subject);
-        $operationalRequiresHuman = (bool) ($operations['requires_human'] ?? false);
+        $operationalRequiresHuman = (bool) ($operations['requires_human'] ?? false)
+            || ($operations['status'] ?? '') === 'unavailable';
         $scopeMismatch = ($accountEvidence['status'] ?? null) === 'scope_mismatch';
         $requiresHuman = $this->requiresHumanReview($question) || $operationalRequiresHuman
             || $scopeMismatch || (bool) ($accountEvidence['requires_human'] ?? false);
@@ -173,7 +175,30 @@ class TicketAiBusinessContextService
             }
         }
 
-        return false;
+        // A request for operator action or a restoration ETA is not a request for client-side steps.
+        $target = '(?:节点|线路|服务器|服务端|机房)';
+        $action = '(?:修复|修好|重启|恢复|下架|移除)';
+        $request = '(?:请(?:你们)?|麻烦(?:你们)?|帮忙|帮我|你们|尽快|赶紧)(?:尽快|马上|立即|协助|帮忙|帮我|排查并|检查并){0,3}';
+        return preg_match("/{$request}{$action}[^。！？\n]{0,16}{$target}"
+            . "|{$target}[^。！？\n]{0,20}(?:{$request}{$action}|恢复时间)"
+            . '|(?:什么时候|何时|多久|几点|多长时间)(?:才|可以|能够|能|会|能否|才能|能正常)?(?:恢复|修好|修复)'
+            . '|\b(?:please (?:fix|restart) (?:the |your )?(?:server|node)|restoration eta)\b/iu', $message) === 1;
+    }
+
+    public static function claimsServiceAction(string $draft): bool
+    {
+        // Exclude only the qualified phrase; a later commitment must still be held.
+        $text = preg_replace([
+            '/[\s\p{Cf}*]+/u',
+            '/(?:是否|有没有|未能|尚未|没有|不代表|无法|不能|不能够|不)(?:已经?|承诺|保证)?(?:恢复|修复|修好)/u',
+        ], ['', '。'], strip_tags($draft));
+        if ($text === null) {
+            return true;
+        }
+
+        return preg_match('/(?:已经?|正在|将会|将于|我们会|保证|预计|承诺|一定会|很快|马上|即将|尽快|稍后会)[^。；，！？]{0,16}(?:修复|修好|恢复|处理完|解决问题|转交|提交给|上报给|反馈给)'
+            . '|(?:分钟|小时|天)(?:内|后)[^。；，！？]{0,8}(?:恢复|修复|修好|可用|能用)'
+            . '|(?:we(?:will|have|are|[’\x27](?:ll|ve|re))|willbe|hasbeen|havebeen)(?:soon|already|currently)?(?:fix|repair|resolv|restor|escalat|forward)/iu', $text) !== 0;
     }
 
     /** @return array<int, string> */

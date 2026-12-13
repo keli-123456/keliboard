@@ -58,6 +58,12 @@ final class TicketAiOperationalContextService
 
         $incidents = $this->activeIncidents($scope, $intents, $checkedAt);
         [$status, $requiresHuman, $summary] = $this->summarize($tools, $incidents);
+        $nodeAdvisory = $status === 'degraded' && !$requiresHuman
+            && !in_array('payment_health', $intents, true)
+            && $this->onlyNodeWarnings($tools, $incidents);
+        if ($nodeAdvisory) {
+            $summary = '该账号仍有在线节点。节点总体状态不能确认用户所选线路是否可用，也不能确定本次连接问题的原因。';
+        }
 
         return [
             'mode' => 'backend_verified_read_only',
@@ -65,6 +71,7 @@ final class TicketAiOperationalContextService
             'intents' => $intents,
             'status' => $status,
             'requires_human' => $requiresHuman,
+            'node_status_advisory' => $nodeAdvisory,
             'customer_safe_summary' => $summary,
             'tools' => $tools,
             'active_incidents' => $incidents,
@@ -363,6 +370,26 @@ final class TicketAiOperationalContextService
         }
 
         return ['unknown', false, '当前运行状态证据不足，不能据此判断是客户端还是服务端问题。'];
+    }
+
+    private function onlyNodeWarnings(array $tools, array $incidents): bool
+    {
+        $nodes = $tools['eligible_nodes'] ?? [];
+        if (empty($nodes['available']) || ($nodes['online_count'] ?? 0) < 1) {
+            return false;
+        }
+        foreach ($tools as $name => $tool) {
+            if ($name !== 'eligible_nodes' && !in_array($tool['status'], ['healthy', 'disabled'], true)) {
+                return false;
+            }
+        }
+        foreach ($incidents as $incident) {
+            if ($incident['type'] !== 'infrastructure_nodes_offline' || $incident['severity'] !== 'warning') {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private function safeDomainReason(string $reason): string

@@ -125,6 +125,19 @@ final class TicketAiConversationServiceTest extends TestCase
         $this->assertSame('low_confidence', $state->handoff_reason);
     }
 
+    public function test_short_request_for_a_human_stops_further_automatic_troubleshooting(): void
+    {
+        $service = new TicketAiConversationService();
+        foreach (['人工', '你们人工在哪？'] as $request) {
+            [$ticket, $source] = $this->ticketWithMessage($request);
+            $this->assertSame('user_requested_human', $service->preflight($ticket, $source)['reason']);
+            $next = $this->message($ticket, (int) $ticket->user_id, '小火箭连接还是超时');
+            $this->assertFalse($service->preflight($ticket, $next)['allow']);
+        }
+        [$ticket, $source] = $this->ticketWithMessage('我人工选择节点后能用，自动选择不行');
+        $this->assertTrue($service->preflight($ticket, $source)['allow']);
+    }
+
     public function test_an_explicit_human_request_in_the_subject_is_respected(): void
     {
         [$ticket, $source] = $this->ticketWithMessage('请帮忙处理');

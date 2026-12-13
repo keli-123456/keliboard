@@ -79,7 +79,10 @@ class TicketAiAutoReplyService
         if (strtolower((string) ($result['risk'] ?? '')) !== 'low') {
             return 'risk_not_low';
         }
-        if ((bool) ($result['needs_human'] ?? true)) {
+        if ((bool) ($result['needs_human'] ?? true)
+            || !empty($result['operational_evidence']['requires_human'])
+            || ($result['operational_evidence']['status'] ?? '') === 'unavailable'
+            || TicketAiBusinessContextService::claimsServiceAction((string) $result['draft'])) {
             return 'needs_human';
         }
         $confidence = $result['confidence'] ?? null;

@@ -68,7 +68,7 @@ class TicketAiConversationService
             $this->handoff($state, $sourceMessage, 'attachment');
             return ['allow' => false, 'reason' => 'attachment', 'handoff' => true];
         }
-        if ($this->containsAny(mb_strtolower((string) $ticket->subject) . ' ' . $this->normalizedMessage($sourceMessage), self::HUMAN_REQUEST_PATTERNS)) {
+        if ($this->requestsHuman($ticket, $sourceMessage)) {
             $this->handoff($state, $sourceMessage, 'user_requested_human');
             return ['allow' => false, 'reason' => 'user_requested_human', 'handoff' => true];
         }
@@ -110,7 +110,7 @@ class TicketAiConversationService
             }
             if ((int) $message->user_id === (int) $ticket->user_id
                 && ($business->requiresHumanReview((string) $ticket->subject . "\n" . (string) $message->message)
-                    || $this->containsAny(mb_strtolower((string) $ticket->subject) . ' ' . $this->normalizedMessage($message), self::HUMAN_REQUEST_PATTERNS))) {
+                    || $this->requestsHuman($ticket, $message))) {
                 return false;
             }
         }
@@ -690,6 +690,13 @@ class TicketAiConversationService
             'agent_user_id' => $state->agent_user_id,
             'agent_domain_id' => $state->agent_domain_id,
         ];
+    }
+
+    private function requestsHuman(Ticket $ticket, TicketMessage $message): bool
+    {
+        $text = mb_strtolower(trim((string) $ticket->subject)) . "\n" . $this->normalizedMessage($message);
+        return $this->containsAny($text, self::HUMAN_REQUEST_PATTERNS)
+            || preg_match('/^(?:请问)?(?:你们)?人工(?:在哪[里儿]?|在吗|呢)?[\pP\h]*$/mu', $text) === 1;
     }
 
     private function normalizedMessage(TicketMessage $message): string

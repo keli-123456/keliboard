@@ -37,6 +37,18 @@ final class TicketAiAutoReplyServiceTest extends TestCase
         ])));
     }
 
+    public function test_troubleshooting_is_not_a_promise_of_recovery(): void
+    {
+        $this->bindSettings();
+        foreach ([
+            '请检查切换后是否已经恢复正常，若仍失败请贴出具体报错。',
+            '暂时无法承诺修复时间。请先比较同一网络下两条线路的表现。',
+            '您已更新订阅但没有恢复，请提供一次连接的具体错误文字。',
+        ] as $draft) {
+            $this->assertNull($this->service()->rejectionReason($this->safeResult(['draft' => $draft])), $draft);
+        }
+    }
+
     public function test_rejects_low_confidence_missing_knowledge_and_disallowed_category(): void
     {
         $this->bindSettings();

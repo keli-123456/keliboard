@@ -30,9 +30,8 @@ final class TicketAiOperationalContextServiceTest extends TestCase
         $this->createIncidentTable();
     }
 
-    public function test_builds_healthy_privacy_safe_snapshot_for_current_tenant(): void
+    private function healthyProxy(int $now): void
     {
-        $now = time();
         DB::table('v2_server_machine')->insert([
             'id' => 1,
             'is_active' => 1,
@@ -47,6 +46,12 @@ final class TicketAiOperationalContextServiceTest extends TestCase
             'created_at' => $now,
             'updated_at' => $now,
         ]);
+    }
+
+    public function test_builds_healthy_privacy_safe_snapshot_for_current_tenant(): void
+    {
+        $now = time();
+        $this->healthyProxy($now);
         DB::table('v2_server')->insert([
             'id' => 7,
             'type' => 'vless',
@@ -94,6 +99,75 @@ final class TicketAiOperationalContextServiceTest extends TestCase
         $this->assertStringContainsString('只能证明当前状态', $context['customer_safe_summary']);
     }
 
+    private function nodes(int $total, int $online, int $stale = 0): User
+    {
+        $now = time();
+        for ($i = 1; $i <= $total; $i++) {
+            DB::table('v2_server')->insert(['id' => $i, 'type' => 'vless', 'group_ids' => '[3]']);
+            if ($i <= $online + $stale) {
+                Cache::put(CacheKey::get('SERVER_VLESS_LAST_CHECK_AT', $i), $now);
+            }
+            if ($i <= $online) {
+                Cache::put(CacheKey::get('SERVER_VLESS_LAST_PUSH_AT', $i), $now);
+            }
+        }
+        $user = new User();
+        $user->group_id = 3;
+        return $user;
+    }
+
+    public function test_partial_offline_is_only_advisory_for_the_account_with_online_nodes(): void
+    {
+        $service = new TicketAiOperationalContextService();
+        $user = $this->nodes(46, 38);
+        $scope = ['type' => 'platform'];
+        $turns = [['role' => 'user', 'content' => 'iPad 小火箭导入成功，节点不能连接']];
+        $unconfigured = $service->build($user, $scope, $turns);
+        $this->assertSame('unconfigured', $unconfigured['tools']['subscription_proxy']['status']);
+        $this->assertFalse($unconfigured['node_status_advisory']);
+        $this->healthyProxy(time());
+        $partial = $service->build($user, $scope, $turns);
+        $this->assertSame('degraded', $partial['status']);
+        $this->assertTrue($partial['node_status_advisory']);
+        $this->assertFalse($partial['requires_human']);
+        $this->assertSame(38, $partial['tools']['eligible_nodes']['online_count']);
+        $this->assertSame(8, $partial['tools']['eligible_nodes']['offline_count']);
+        $this->assertStringContainsString('不能确认用户所选线路', $partial['customer_safe_summary']);
+
+        DB::table('v2_ai_diagnostic_incident')->insert([
+            'fingerprint' => str_repeat('c', 64), 'scope_key' => 'platform', 'scope_type' => 'platform',
+            'finding_key' => 'infrastructure_nodes_offline', 'module' => 'infrastructure',
+            'severity' => 'warning', 'status' => 'open', 'last_seen_at' => time(),
+        ]);
+        $this->assertTrue($service->build($user, $scope, $turns)['node_status_advisory']);
+        $this->assertFalse($service->build($user, $scope, $turns, '网站打不开')['node_status_advisory']);
+        DB::table('v2_ai_diagnostic_incident')->update(['finding_key' => 'infrastructure_domain_unhealthy']);
+        $this->assertFalse($service->build($user, $scope, $turns)['node_status_advisory']);
+        DB::table('v2_ai_diagnostic_incident')->update(['finding_key' => 'infrastructure_nodes_offline', 'severity' => 'critical']);
+        $critical = $service->build($user, $scope, $turns);
+        $this->assertTrue($critical['requires_human']);
+        $this->assertFalse($critical['node_status_advisory']);
+
+        $user->group_id = 4;
+        $other = $service->build($user, $scope, $turns);
+        $this->assertSame('unconfigured', $other['tools']['eligible_nodes']['status']);
+        $this->assertSame('unavailable', $other['status']);
+        $this->assertFalse($other['node_status_advisory']);
+        $this->assertTrue($other['requires_human']);
+    }
+
+    public function test_no_online_nodes_including_stale_reports_still_requires_review(): void
+    {
+        $context = (new TicketAiOperationalContextService())->build(
+            $this->nodes(3, 0, 1), ['type' => 'platform'], [], '所有节点无法连接'
+        );
+        $this->assertSame(1, $context['tools']['eligible_nodes']['stale_count']);
+        $this->assertSame(2, $context['tools']['eligible_nodes']['offline_count']);
+        $this->assertSame('unavailable', $context['status']);
+        $this->assertFalse($context['node_status_advisory']);
+        $this->assertTrue($context['requires_human']);
+    }
+
     public function test_unavailable_subscription_proxy_requires_human_without_exposing_endpoint(): void
     {
         $now = time();
@@ -114,14 +188,15 @@ final class TicketAiOperationalContextServiceTest extends TestCase
         ]);
 
         $context = (new TicketAiOperationalContextService())->build(
-            null,
+            $this->nodes(2, 1),
             ['type' => 'platform', 'domain' => 'main.example.test'],
-            [['role' => 'user', 'content' => '订阅链接提示 Network Error']],
+            [['role' => 'user', 'content' => '更新节点的订阅链接提示 Network Error']],
             ''
         );
         $serialized = json_encode($context, JSON_UNESCAPED_UNICODE);
 
         $this->assertSame('unavailable', $context['status']);
+        $this->assertFalse($context['node_status_advisory']);
         $this->assertTrue($context['requires_human']);
         $this->assertSame(1, $context['tools']['subscription_proxy']['configured_count']);
         $this->assertSame(0, $context['tools']['subscription_proxy']['healthy_count']);

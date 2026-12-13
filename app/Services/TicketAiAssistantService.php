@@ -494,6 +494,9 @@ class TicketAiAssistantService
                     );
                 }
             }
+            if (TicketAiBusinessContextService::claimsServiceAction($result['draft'])) {
+                $result['needs_human'] = true;
+            }
             $suggestion = $this->persistSuggestion($scopeFields, $ticket, $adminId, $settings, $result, $instruction);
 
             if ($completion !== null) {
@@ -1314,6 +1317,14 @@ class TicketAiAssistantService
         unset($context['business']);
         $verifiedOperations = (array) ($context['operations'] ?? []);
         unset($context['operations']);
+        // Keep the full diagnostic evidence for staff, not as a diagnosis of the customer's route.
+        $nodeAdvisory = $automatic && !empty($verifiedOperations['node_status_advisory'])
+            && empty($verifiedOperations['requires_human']) && empty($verifiedBusiness['requires_human'])
+            && ($verifiedOperations['status'] ?? '') === 'degraded';
+        if ($nodeAdvisory) {
+            $verifiedOperations['tools']['eligible_nodes'] = ['available' => true, 'has_online_nodes' => true];
+            unset($verifiedOperations['active_incidents']);
+        }
         $context['support_progress'] ??= TicketAiConversationService::progress(
             (array) ($context['conversation'] ?? []), (string) ($context['ticket']['subject'] ?? '')
         );
@@ -1355,7 +1366,7 @@ class TicketAiAssistantService
         if ($automatic && ($systemPrompt === '' || trim($systemPrompt) === $this->defaultSystemPrompt())) {
             $systemPrompt = '你是当前站点的自动客服。结合后端核验事实和知识依据，直接回答用户的最新问题。'
                 . '没有足够排错信息时先问清具体缺失项，不要猜测原因或重复询问已有信息。'
-                . '不得承诺退款、补偿、封号、解封或支付处理结果；敏感问题和已核验的服务故障仍须人工核查。'
+                . '不得承诺退款、补偿、封号、解封或支付处理结果；敏感问题和需要后台干预的故障仍须人工核查。'
                 . '回答简洁、礼貌、可执行，只输出 JSON：summary, category, sentiment, risk, needs_human, confidence, draft, knowledge_refs。';
         }
 
@@ -1376,9 +1387,9 @@ class TicketAiAssistantService
                     . '前文关于“只生成审核草稿”的描述只适用于人工助手模式，不适用于本次任务；其他安全边界和站点限制仍须遵守。'
                     . 'needs_human 表示问题确实需要人工权限或人工调查，不表示所有 AI 回复都要审核。'
                     . '普通客户端排错、订阅使用和已有核验记录的解释，依据充分时应直接给出可执行答复，不要无故转人工。'
-                    . '仅缺少客户端版本、错误文字等可由用户补充的信息时，明确追问最多 3 项尚缺信息，不要把缺少排错信息当成必须转人工；'
+                    . '仅缺少客户端版本、错误文字等可由用户补充的信息时，只追问一个关键项，不要把缺少排错信息当成必须转人工；'
                     . '这种安全追问可设置 risk=low、needs_human=false，confidence 表示追问是否恰当，不能谎称已确定故障原因。'
-                    . '涉及退款、账号安全、提现、封禁、隐私或已核验的服务侧故障，以及确实无法可靠处理的问题，仍须保留人工核查。'
+                    . '涉及退款、账号安全、提现、封禁、隐私、确需后台干预的故障或无法安全处理的问题，仍须保留人工核查。'
                 : '本次工作模式是 admin_review_draft：仅生成供管理员审核的草稿，不自动发送；继续遵守所有风险与人工核查限制。',
         ];
         $messages[] = [
@@ -1406,6 +1417,12 @@ class TicketAiAssistantService
                 . '。只能把 checked_at 附近的状态描述为“当前状态”，不得据此否定用户此前遇到的故障。'
                 . 'status=unavailable 或 requires_human=true 时，必须明确说明检测到的服务侧异常并设置 needs_human=true，'
                 . '不要让用户反复重置订阅、重复下单，也不要把问题直接归因于客户端。'
+                . ($nodeAdvisory
+                    ? 'node_status_advisory=true 仅是节点总体情况，不代表用户所选节点故障。不得仅凭此提高风险、归为服务器故障或转人工，不罗列节点统计。'
+                        . '若无其他风险，普通连接问题按客户端连接或订阅与节点处理，可逆排查或追问关键缺项用 risk=low、needs_human=false。'
+                        . '例如导入成功但无法连接，可先确认同一网络下另一条线路能否打开同一网页；延迟正常不代表实际访问成功。'
+                    : '')
+                . '不得声称已转交、正在修复或已恢复，不承诺修复结果和时间。需要后台操作、确认故障原因或恢复时间时转人工。'
                 . 'status=healthy 只表示当前未发现持续异常，仍需结合用户错误和知识库给出下一步。',
         ];
         $messages[] = [
@@ -1416,7 +1433,7 @@ class TicketAiAssistantService
                 . 'client/version 指应用及应用版本，core/core_version 指内核及内核版本，platform/platform_version 指操作系统及版本，error 指具体报错。'
                 . '结合多轮对话给出尚未尝试的下一步；只追问一个真正缺失的关键项，无法继续时转人工。'
                 . ($automatic
-                    ? '若仅缺少用户可补充的排错信息，先具体追问，不应仅因此设置 needs_human=true；涉及无法核验的账户结论、敏感操作或服务侧异常时仍须人工核查。'
+                    ? '若仅缺少用户可补充的排错信息，先具体追问，不应仅因此设置 needs_human=true；涉及无法核验的账户结论、敏感操作或确需人工介入的服务故障时仍须人工核查。'
                     : '若核验数据或知识依据不足，必须指出具体缺失项并设置 needs_human=true，')
                 . '不得输出看似正确但无法核验的通用答案。',
         ];

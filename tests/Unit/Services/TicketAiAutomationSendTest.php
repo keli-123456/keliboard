@@ -14,6 +14,7 @@ use App\Models\TicketAiSuggestion;
 use App\Models\TicketMessage;
 use App\Services\TicketAiAssistantService;
 use App\Services\TicketAiAutoReplyService;
+use App\Services\TicketAiBusinessContextService;
 use App\Services\TicketAiContextService;
 use App\Services\TicketAiConversationService;
 use App\Services\TicketAiOfficialLookup;
@@ -173,7 +174,7 @@ final class TicketAiAutomationSendTest extends TestCase
         $this->assertFalse(TicketAiSuggestion::where('model', TicketAiOfficialLookup::REPLY_MODEL)->exists());
     }
 
-    private function retryWorker(TicketMessage $source, bool $vision = false): TicketAiAutoReplyService
+    private function retryWorker(TicketMessage $source, bool $vision = false, array $operations = []): TicketAiAutoReplyService
     {
         Crypt::swap(new Encrypter(str_repeat('a', 32), 'AES-256-CBC'));
         Log::swap(new \Psr\Log\NullLogger());
@@ -181,8 +182,11 @@ final class TicketAiAutomationSendTest extends TestCase
             'ticket_ai_api_key' => Crypt::encryptString('sk-test'), 'ticket_ai_knowledge_enable' => false,
             'ticket_ai_vision_enable' => $vision, 'ticket_ai_auto_reply_require_knowledge' => false]);
         $context = $this->createMock(TicketAiContextService::class);
-        $context->method('build')->willReturn(['scope' => ['type' => 'platform'], 'business' => ['requires_human' => false],
-            'conversation' => [['role' => 'user', 'content' => $source->message]]]);
+        $conversation = [['role' => 'user', 'content' => $source->message]];
+        $scope = ['type' => 'platform'];
+        $business = $operations ? (new TicketAiBusinessContextService())->build(null, $scope, [], [], $conversation, $operations)
+            : ['requires_human' => false];
+        $context->method('build')->willReturn(compact('scope', 'business', 'operations', 'conversation'));
         Http::preventStrayRequests();
         return new TicketAiAutoReplyService(new TicketAiAssistantService($context));
     }
@@ -206,6 +210,64 @@ final class TicketAiAutomationSendTest extends TestCase
             'draft' => '请检查更新订阅时的网络连接。', 'category' => '客户端连接', 'risk' => 'low',
             'needs_human' => false, 'confidence' => 0.96, 'knowledge_refs' => [],
         ])]]]];
+    }
+
+    public static function nodeReplyScenarios(): array
+    {
+        return [
+            'safe comparison' => [[], [], null],
+            'one clarification' => [['draft' => '请问同一网络下其他节点也无法访问同一网页吗？'], [], null],
+            'medium remains medium' => [['risk' => 'medium'], [], 'risk_not_low'],
+            'manual review is binding' => [['needs_human' => true], [], 'needs_human'],
+            'real incident' => [['category' => '服务器故障'], [], 'needs_human'],
+            'unsupported repair claim' => [['draft' => '工程师已经修复了线路，请重试。'], [], 'needs_human'],
+            'unsupported deadline' => [['draft' => '预计十分钟内恢复。'], [], 'needs_human'],
+            'critical overrides low risk' => [[], ['requires_human' => true], 'risk_not_low'],
+            'unavailable overrides low risk' => [[], ['status' => 'unavailable'], 'risk_not_low'],
+        ];
+    }
+
+    #[DataProvider('nodeReplyScenarios')]
+    public function test_automatic_node_triage_preserves_real_escalations(array $answer, array $overrides, ?string $held): void
+    {
+        [$ticket, $source] = $this->fixture();
+        $source->update(['message' => 'iPad 小火箭导入成功但不能连接。']);
+        $operations = $overrides + [
+            'status' => 'degraded', 'node_status_advisory' => true, 'requires_human' => false,
+            'customer_safe_summary' => '该账号仍有在线节点。',
+            'tools' => ['eligible_nodes' => ['status' => 'degraded', 'online_count' => 38, 'offline_count' => 8]],
+            'active_incidents' => [['type' => 'infrastructure_nodes_offline', 'severity' => 'warning']],
+        ];
+        $worker = $this->retryWorker($source, operations: $operations);
+        $draft = $answer['draft'] ?? '请保持同一网络，选择另一条线路打开同一网页，对比两次结果。';
+        Http::fake(['https://ai.example.test/v1/chat/completions' => function ($request) use ($answer, $draft, $overrides) {
+            $system = collect($request->data()['messages'])->first(
+                fn ($message) => str_starts_with($message['content'], 'verified_operational_context')
+            )['content'];
+            if ($overrides === []) {
+                $this->assertStringContainsString('不得仅凭此提高风险', $system);
+                $this->assertStringContainsString('has_online_nodes', $system);
+                $this->assertStringNotContainsString('offline_count', $system);
+                $this->assertStringNotContainsString('infrastructure_nodes_offline', $system);
+            } else {
+                $this->assertStringNotContainsString('不得仅凭此提高风险', $system);
+            }
+            $payload = $this->answerPayload();
+            $reply = &$payload['choices'][0]['message']['content'];
+            $reply = json_encode($answer + ['draft' => $draft] + json_decode($reply, true));
+            return Http::response($payload);
+        }]);
+        $worker->process($ticket->id, $source->id, true);
+        $worker->process($ticket->id, $source->id, true);
+        Http::assertSentCount(1);
+        $sent = TicketMessage::where('is_auto_reply', true);
+        if ($held === null) {
+            $this->assertSame($draft, $sent->sole()->message);
+            $this->assertSame('sent', TicketAiConversationEvent::sole()->event);
+        } else {
+            $this->assertFalse($sent->exists());
+            $this->assertSame($held, TicketAiConversation::sole()->handoff_reason);
+        }
     }
 
     public function test_transient_requests_are_released_twice_and_eventual_success_is_sent_once(): void
@@ -636,7 +698,11 @@ final class TicketAiAutomationSendTest extends TestCase
 
     public function test_sensitive_source_or_subject_is_blocked_even_when_the_model_claims_low_risk(): void
     {
-        foreach ([['subject' => '申请退款'], ['message' => 'Please unban my account']] as $changes) {
+        foreach ([
+            ['subject' => '申请退款'], ['message' => 'Please unban my account'],
+            ['message' => '节点连不上，请帮我解除黑名单'],
+            ['message' => '请排查并修复上述失效的线路'], ['subject' => '这些节点什么时候能恢复？'],
+        ] as $changes) {
             [$ticket, $source, $suggestion] = $this->fixture();
             if (isset($changes['subject'])) {
                 $ticket->subject = $changes['subject'];
@@ -647,6 +713,25 @@ final class TicketAiAutomationSendTest extends TestCase
             }
             $this->assertNull($this->send($ticket, $source, $suggestion));
         }
+    }
+
+    public function test_send_rechecks_service_promises_and_operational_holds(): void
+    {
+        foreach ([
+            ['工程师正在修复，半小时内恢复。', []],
+            ['节点已修复。', []],
+            ['We will fix this shortly.', []],
+            ['请检查是否已经恢复，如仍异常我们会在今晚修复。', []],
+            ['我们无法承诺修复时间，但后台已经转交运维。', []],
+            ['先对比另一条线路的访问结果。', ['status' => 'degraded', 'requires_human' => true]],
+            ['先对比另一条线路的访问结果。', ['status' => 'unavailable']],
+        ] as [$draft, $evidence]) {
+            [$ticket, $source, $suggestion] = $this->fixture();
+            $suggestion->update(['draft' => $draft]);
+            $this->assertNull($this->send($ticket, $source, $suggestion,
+                $this->approval($suggestion) + ['operational_evidence' => $evidence]));
+        }
+        $this->assertFalse(TicketMessage::where('is_auto_reply', true)->exists());
     }
 
     public function test_a_human_reply_during_generation_stays_in_control_after_the_user_replies(): void
