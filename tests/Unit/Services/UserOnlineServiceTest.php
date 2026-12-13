@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Tests\Unit\Services;
 
 use App\Services\UserOnlineService;
+use Illuminate\Contracts\Redis\Factory;
+use Illuminate\Redis\Connections\Connection;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 final class UserOnlineServiceTest extends TestCase
@@ -125,6 +128,73 @@ final class UserOnlineServiceTest extends TestCase
             'ALIVE_IP_ACTIVE_COUNTS',
             ['104875', '120220'],
         ], $normalized);
+    }
+
+    private function realtimeRedis(): Connection
+    {
+        config([
+            'cache.default' => 'redis',
+            'cache.stores.redis' => ['driver' => 'redis', 'connection' => 'cache'],
+        ]);
+        UserOnlineService::markRealtimeIndexReady();
+
+        $connection = $this->createMock(Connection::class);
+        $redis = $this->createStub(Factory::class);
+        $redis->method('connection')->willReturn($connection);
+        app()->instance('redis', $redis);
+
+        return $connection;
+    }
+
+    public function test_realtime_summary_sums_id_keyed_device_counts_across_batches_without_changing_users(): void
+    {
+        $ids = array_map('strval', [1, ...range(10001, 15035)]);
+        $batches = array_chunk($ids, 1000);
+        $this->realtimeRedis()->expects($this->exactly(7))->method('command')
+            ->willReturnCallback(function (string $command, array $parameters) use ($ids, &$batches): array {
+                if ($command === 'zrangebyscore') {
+                    $this->assertSame('ALIVE_IP_ACTIVE_USERS', $parameters[0]);
+                    return $ids;
+                }
+
+                $this->assertSame('hmget', $command);
+                $fields = array_shift($batches);
+                $this->assertSame(['ALIVE_IP_ACTIVE_COUNTS', $fields], $parameters);
+                $counts = [];
+                foreach ($fields as $id) {
+                    $counts[$id] = $id >= 10001 && $id <= 11020 ? '2' : '1';
+                }
+
+                return $counts;
+            });
+
+        $summary = UserOnlineService::getRealtimeSummary();
+        $this->assertSame(5036, $summary['online_users']);
+        $this->assertSame(6056, $summary['online_devices']);
+        $this->assertSame($summary, UserOnlineService::getRealtimeSummary());
+    }
+
+    public static function deviceCountReplies(): array
+    {
+        return [
+            'by user ID, out of order' => [[8 => null, 2 => '4', 9 => false, 1 => '0', 99 => '3', 7 => '-1']],
+            'missing field must not fall back to another user ID' => [[99 => '3', 1 => '0', 2 => '4', 7 => '-1']],
+            'by position' => [['3', null, '4', '0', false, '-1']],
+        ];
+    }
+
+    #[DataProvider('deviceCountReplies')]
+    public function test_device_counts_respect_reply_shape_and_missing_fields(array $reply): void
+    {
+        $this->realtimeRedis()->expects($this->once())->method('command')
+            ->with('hmget', ['ALIVE_IP_ACTIVE_COUNTS', ['99', '8', '2', '1', '9', '7']])
+            ->willReturn($reply);
+
+        $method = new \ReflectionMethod(UserOnlineService::class, 'getRealtimeCountsForUserIds');
+        $this->assertSame(
+            [99 => 3, 2 => 4, 1 => 0, 7 => 0],
+            $method->invoke(null, [99, 8, 2, 1, 9, 7, '99', 0])
+        );
     }
 
     public function test_extract_alive_ips_deduplicates_same_ip_across_nodes(): void

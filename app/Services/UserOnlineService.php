@@ -731,8 +731,10 @@ class UserOnlineService
                 continue;
             }
 
+            // HMGET may return a positional list or a map keyed by positive user IDs.
+            $positional = array_is_list($rawCounts);
             foreach ($chunk as $index => $userId) {
-                $value = $rawCounts[$index] ?? null;
+                $value = $rawCounts[$positional ? $index : $userId] ?? null;
                 if ($value === null || $value === false) {
                     continue;
                 }
