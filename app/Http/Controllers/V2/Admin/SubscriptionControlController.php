@@ -177,7 +177,7 @@ class SubscriptionControlController extends Controller
                 'recent_event_count' => count($events),
                 'recent_reset_count' => $resetCount,
                 'last_trigger_at' => $events[0]['created_at'] ?? null,
-            ] + $this->dailyResetStats($now) + $this->dailyRuleStats($now) + $ipIntelligenceStats,
+            ] + DB::transaction(fn () => $this->dailyResetStats($now) + $this->dailyRuleStats($now)) + $ipIntelligenceStats,
             'recent_events' => $events,
         ]);
     }
@@ -194,15 +194,42 @@ class SubscriptionControlController extends Controller
             'as_of' => 'required|integer|min:1',
             'page' => 'required|integer|min:1|max:1000000',
             'per_page' => 'required|integer|in:6,12,24',
-            'filter' => 'required|in:all,multiple,reset',
+            'filter' => 'required|in:all,multiple,reset,repeat,leak',
             'user_id' => 'sometimes|integer|min:1|max:2147483647|prohibits:email',
             'email' => 'sometimes|string|email|max:254',
         ]);
-        $now = CarbonImmutable::now('Asia/Shanghai');
         $until = (int) $input['as_of'];
-        abort_unless($until >= $now->startOfDay()->timestamp && $until <= $now->timestamp, 409);
-        $result = $activity->page($now->startOfDay()->timestamp, $until, (int) $input['page'],
+        $result = $activity->page($this->activityStart($until), $until, (int) $input['page'],
             (int) $input['per_page'], $input['filter'], $request->integer('user_id') ?: null, $input['email'] ?? null);
+        return $this->success($result)->header('Cache-Control', 'private, no-store');
+    }
+
+    private function activityStart(int $until): int
+    {
+        $now = CarbonImmutable::now('Asia/Shanghai');
+        $start = $now->startOfDay()->timestamp;
+        abort_unless($until >= $start && $until <= $now->timestamp, 409);
+        return $start;
+    }
+
+    public function activityDetail(Request $request, int $userId, SubscriptionAccountActivity $activity): JsonResponse
+    {
+        abort_unless($request->user()?->is_admin, 403);
+        $input = $request->validate([
+            'as_of' => 'required|integer|min:1',
+            'days' => 'required|integer|in:1,7,30',
+            'view' => 'required|in:profile,events,receipts,reviews',
+            'page' => 'required|integer|min:1|max:1000000',
+        ]);
+        $until = (int) $input['as_of'];
+        $start = $this->activityStart($until);
+        abort_unless(SubscriptionPolicy::builtin(), 409);
+        $config = SubscriptionPolicy::decode(SubscriptionPolicy::row()->config);
+        $retention = max(3, min(30, (int) ($config['event_retention_days'] ?? 14)));
+        $result = DB::transaction(fn () => $activity->detail(
+            $userId, $start, $until, (int) $input['days'], $retention, $input['view'], (int) $input['page']
+        ));
+        abort_if($result === null, 404);
         return $this->success($result)->header('Cache-Control', 'private, no-store');
     }
 
@@ -229,10 +256,7 @@ class SubscriptionControlController extends Controller
         $stats = [];
         if (Schema::hasTable('v2_subscription_control_event')) {
             $stats['as_of'] = $now->timestamp;
-            $totals = DB::table('v2_subscription_control_event')->whereBetween('created_at', $window)
-                ->selectRaw('COUNT(*) AS events, COUNT(DISTINCT user_id) AS accounts')->first();
-            $stats['today_events'] = (int) $totals->events;
-            $stats['today_event_accounts'] = (int) $totals->accounts;
+            $stats += SubscriptionAccountActivity::comparison(...$window);
             $pulls = (int) Cache::get('subscription_control:telemetry:pulls:' . $now->toDateString());
             $stats['today_rule_hits'] = DB::table('v2_subscription_control_event')->whereBetween('created_at', $window)
                 ->groupBy('code')->selectRaw('code, COUNT(*) AS hits, COUNT(DISTINCT user_id) AS accounts')

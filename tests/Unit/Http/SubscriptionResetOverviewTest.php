@@ -93,17 +93,18 @@ final class SubscriptionResetOverviewTest extends TestCase
         $activity = new SubscriptionAccountActivity();
         $until = $start + 60;
         $all = $activity->page($start, $until, 1, 6, 'all', null);
-        self::assertSame([3, 2, 1, 6], array_column($all['items'], 'user_id'));
-        self::assertSame(['receipt+only@example.test', null, 'current@example.test', null], array_column($all['items'], 'email'));
+        self::assertSame([3, 2, 6, 1], array_column($all['items'], 'user_id'));
+        self::assertSame(['high', 'watch', 'watch', 'normal'], array_column($all['items'], 'level'));
+        self::assertSame(['receipt+only@example.test', null, null, 'current@example.test'], array_column($all['items'], 'email'));
         self::assertSame([2, 1, 0, 0], array_column($all['items'], 'resets'));
         self::assertSame([0, 2, 1, 1], array_column($all['items'], 'families'));
-        self::assertSame([0, 2, 60, 3], array_column($all['items'], 'events'));
+        self::assertSame([0, 2, 3, 60], array_column($all['items'], 'events'));
         self::assertSame(2, $all['items'][0]['timeline'][0]['hits']);
         self::assertTrue($all['items'][1]['timeline'][0]['receipt']);
-        self::assertSame(60, $all['items'][2]['timeline'][0]['hits']);
-        self::assertSame(2, $all['items'][2]['ips']);
-        self::assertSame(1, $all['items'][2]['regions']);
-        self::assertSame(1, $all['items'][2]['clients']);
+        self::assertSame(60, $all['items'][3]['timeline'][0]['hits']);
+        self::assertSame(2, $all['items'][3]['ips']);
+        self::assertSame(1, $all['items'][3]['regions']);
+        self::assertSame(1, $all['items'][3]['clients']);
         self::assertDoesNotMatchRegularExpression('/private|192\.0|region-example/', json_encode($all));
         self::assertSame([2, 6], array_column($activity->page($start, $until, 1, 6, 'multiple', null)['items'], 'user_id'));
         self::assertSame(2, $activity->page($start, $until, 2, 1, 'reset', null)['items'][0]['user_id']);
@@ -123,8 +124,49 @@ final class SubscriptionResetOverviewTest extends TestCase
         foreach (['private@example.test', 'admin@example.test', 'staff@example.test'] as $email) {
             self::assertSame(0, $activity->page($start, $until, 1, 6, 'all', null, $email)['total']);
         }
+        $event(6, 'subscription_leak_guard', 45);
+        $leak = $activity->page($start, $until, 1, 1, 'leak', null);
+        self::assertSame(['all'=>4, 'multiple'=>2, 'repeat'=>1, 'reset'=>2, 'leak'=>1], $leak['counts']);
+        self::assertSame([6], array_column($leak['items'], 'user_id'));
+        self::assertSame('high', $leak['items'][0]['level']);
+        self::assertSame([3], array_column($activity->page($start, $until, 1, 6, 'repeat', null)['items'], 'user_id'));
+        $detail = fn ($id, $view, $days = 1, $page = 1) => $activity->detail($id, $start, $until, $days, 14, $view, $page);
+        self::assertNull($detail(4, 'profile'));
+        self::assertNull($detail(5, 'events'));
+        self::assertSame('retention', $detail(2, 'profile', 30)['unavailable']);
+        self::assertSame(60, $detail(1, 'profile')['summary']['events']);
+        self::assertSame(61, $detail(1, 'profile', 7)['summary']['events']);
+        self::assertSame(3, count($detail(1, 'profile')['items']));
+        self::assertSame(10, count($detail(1, 'events', 1, 2)['items']));
+        self::assertSame([true, false, false], array_column($detail(2, 'events')['items'], 'receipt'));
+        self::assertSame(1, $detail(2, 'receipts')['total']);
+        self::assertSame(0, $detail(1, 'receipts')['total']);
+        self::assertDoesNotMatchRegularExpression('/private|192\.0|region-example/', json_encode($detail(1, 'profile')));
+        self::assertSame('reviews', $detail(2, 'reviews')['unavailable']);
+        DB::statement('CREATE TABLE v2_subscription_control_case_review (id INTEGER, user_id INTEGER, status TEXT, reviewed_at INTEGER, note TEXT)');
+        DB::statement("INSERT INTO v2_subscription_control_case_review VALUES (1,1,'confirmed_leak',$start,'private'),(2,2,'watching',$start,'private')");
+        self::assertSame([['id'=>2,'status'=>'watching','stamp'=>$start]], $detail(2, 'reviews')['items']);
         DB::statement('DROP TABLE ' . SubscriptionRuleRotation::TABLE);
+        self::assertSame('receipts', $detail(2, 'receipts')['unavailable']);
+        self::assertNull($activity->page($start, $until, 1, 6, 'all', 1)['counts']['repeat']);
         self::assertNull($activity->page($start, $until, 1, 6, 'all', 1)['items'][0]['resets']);
+    }
+
+    public function test_comparison_uses_beijing_midnight_same_second_and_empty_buckets(): void
+    {
+        (require database_path('migrations/2026_05_30_000001_create_subscription_control_event_table.php'))->up();
+        $start = CarbonImmutable::parse('2026-12-13 00:00:00', 'Asia/Shanghai')->timestamp;
+        foreach ([-86401, -86400, -86399, -79200, -79199, -1, 0, 7200, 7201] as $i => $offset) {
+            DB::table('v2_subscription_control_event')->insert(['event_id'=>"e-$i", 'code'=>'rate_limit', 'reason'=>'fixture',
+                'user_id'=>$offset === 0 ? null : $i % 2, 'action'=>'throttle', 'created_at'=>$start+$offset, 'updated_at'=>$start+$offset]);
+        }
+        $stats = SubscriptionAccountActivity::comparison($start, $start + 7200);
+        self::assertSame([1, 0, 1], array_column($stats['hourly'], 'today'));
+        self::assertSame([2, 0, 1], array_column($stats['hourly'], 'yesterday'));
+        self::assertSame(2, $stats['today_events']);
+        self::assertSame(3, $stats['yesterday_events']);
+        self::assertSame(1, $stats['today_event_accounts']);
+        self::assertSame(2, $stats['yesterday_event_accounts']);
     }
 
     public function test_unavailable_receipts_are_not_reported_as_an_empty_day(): void
@@ -136,6 +178,43 @@ final class SubscriptionResetOverviewTest extends TestCase
         $stats = $this->stats();
         self::assertSame(0, $stats['today_reset_accounts']);
         self::assertSame(0, $stats['today_reset_count']);
+    }
+
+    public function test_detail_endpoint_uses_recorded_threshold_from_one_event_and_never_uses_another_account(): void
+    {
+        config(['risk_center.builtin_subscription' => true]);
+        (require database_path('migrations/2026_12_10_230000_create_subscription_risk_policy.php'))->up();
+        (require database_path('migrations/2026_05_30_000001_create_subscription_control_event_table.php'))->up();
+        DB::table('v2_subscription_risk_policy')->insert(['id'=>1, 'is_enabled'=>1, 'ai_gate_enabled'=>0,
+            'config'=>'{"event_retention_days":7,"online_ip_threshold":18}', 'import_digest'=>'fixture']);
+        DB::statement('CREATE TABLE v2_user (id INTEGER PRIMARY KEY, is_admin INTEGER, is_staff INTEGER, email TEXT)');
+        DB::statement("INSERT INTO v2_user VALUES (11,0,0,'test@example.test'),(12,1,0,NULL)");
+        $stamp = CarbonImmutable::now('Asia/Shanghai')->startOfDay()->timestamp;
+        foreach ([[11,14,9],[11,6,4],[12,35,20]] as $i => [$id,$count,$threshold]) {
+            DB::table('v2_subscription_control_event')->insert(['event_id'=>"e-$i", 'code'=>'online_ip_threshold',
+                'reason'=>'private', 'user_id'=>$id, 'online_ip_count'=>$count, 'threshold'=>$threshold,
+                'action'=>'observe', 'created_at'=>$stamp, 'updated_at'=>$stamp]);
+        }
+        $controller = new SubscriptionControlController();
+        $detail = static function (int $id, bool $admin, int $asOf, int $days = 1) use ($controller) {
+            $request = Request::create('/', 'GET', ['as_of'=>$asOf, 'days'=>$days, 'page'=>1, 'view'=>'profile']);
+            $request->setUserResolver(static fn () => (object) ['is_admin'=>$admin]);
+            return $controller->activityDetail($request, $id, new SubscriptionAccountActivity());
+        };
+        $response = $detail(11, true, $stamp);
+        self::assertTrue($response->headers->hasCacheControlDirective('no-store'));
+        $profile = $response->getData(true)['data'];
+        self::assertSame([['code'=>'online_ip_threshold', 'value'=>6, 'threshold'=>4]], $profile['evidence']);
+        self::assertSame(2, $profile['summary']['events']);
+        self::assertSame('retention', $detail(11, true, $stamp, 30)->getData(true)['data']['unavailable']);
+        foreach ([[11,false,$stamp,403],[11,true,$stamp-1,409],[12,true,$stamp,404]] as [$id,$admin,$asOf,$status]) {
+            try {
+                $detail($id, $admin, $asOf);
+                self::fail('Expected restricted detail response');
+            } catch (HttpException $error) {
+                self::assertSame($status, $error->getStatusCode());
+            }
+        }
     }
 
     public function test_beijing_day_receipts_are_independent_of_sample_and_email_filter(): void
