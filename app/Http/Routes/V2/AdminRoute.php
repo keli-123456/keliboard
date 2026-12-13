@@ -553,6 +553,8 @@ class AdminRoute
                 $router->post('/node-events/{id}/uuid-review/challenge', [MachineRiskController::class, 'uuidReviewChallenge'])->whereNumber('id');
                 $router->post('/node-events/{id}/uuid-review', [MachineRiskController::class, 'confirmUuidReview'])->whereNumber('id');
                 $router->get('/subscription-control/overview', [SubscriptionControlController::class, 'overview']);
+                // Keep email searches out of URLs and access logs.
+                $router->post('/subscription-control/account-activity', [SubscriptionControlController::class, 'accountActivity']);
                 $router->get('/subscription-control/policy', [SubscriptionControlController::class, 'policy']);
                 $router->get('/subscription-control/high-risk-users/{userId}/profile', [SubscriptionControlController::class, 'accountProfile'])->whereNumber('userId');
                 $router->get('/ipv4-observation', [\App\Http\Controllers\V2\Admin\ObservationController::class, 'index']);

@@ -10,6 +10,7 @@ use App\Services\SubscriptionControlCaseReviewService;
 use App\Services\SubscriptionAiAutomationService;
 use App\Services\SubscriptionAiBenchmarkService;
 use App\Services\RiskCenter\SubscriptionPolicy;
+use App\Services\RiskCenter\SubscriptionAccountActivity;
 use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
 use App\Services\RiskCenter\Rules\SubscriptionUaBurst;
 use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
@@ -169,13 +170,14 @@ class SubscriptionControlController extends Controller
         $resetCount = count(array_filter($events, fn(array $event) => in_array((string) ($event['action'] ?? ''), ['reset_token', 'reset_token_uuid', 'reset_subscription', 'reset_uuid'], true)));
         $ipIntelligenceStats = $this->ipIntelligenceStats($events);
 
+        $now = CarbonImmutable::now('Asia/Shanghai');
         return $this->success([
             'stats' => [
                 'blocked_today' => $blockedToday,
                 'recent_event_count' => count($events),
                 'recent_reset_count' => $resetCount,
                 'last_trigger_at' => $events[0]['created_at'] ?? null,
-            ] + $this->dailyResetStats() + $this->dailyRuleStats() + $ipIntelligenceStats,
+            ] + $this->dailyResetStats($now) + $this->dailyRuleStats($now) + $ipIntelligenceStats,
             'recent_events' => $events,
         ]);
     }
@@ -185,13 +187,31 @@ class SubscriptionControlController extends Controller
         return $this->success($service->list());
     }
 
-    private function dailyResetStats(): array
+    public function accountActivity(Request $request, SubscriptionAccountActivity $activity): JsonResponse
+    {
+        abort_unless($request->user()?->is_admin, 403);
+        $input = $request->validate([
+            'as_of' => 'required|integer|min:1',
+            'page' => 'required|integer|min:1|max:1000000',
+            'per_page' => 'required|integer|in:6,12,24',
+            'filter' => 'required|in:all,multiple,reset',
+            'user_id' => 'sometimes|integer|min:1|max:2147483647|prohibits:email',
+            'email' => 'sometimes|string|email|max:254',
+        ]);
+        $now = CarbonImmutable::now('Asia/Shanghai');
+        $until = (int) $input['as_of'];
+        abort_unless($until >= $now->startOfDay()->timestamp && $until <= $now->timestamp, 409);
+        $result = $activity->page($now->startOfDay()->timestamp, $until, (int) $input['page'],
+            (int) $input['per_page'], $input['filter'], $request->integer('user_id') ?: null, $input['email'] ?? null);
+        return $this->success($result)->header('Cache-Control', 'private, no-store');
+    }
+
+    private function dailyResetStats(CarbonImmutable $now): array
     {
         if (!Schema::hasTable(SubscriptionRuleRotation::TABLE)) {
             return ['today_reset_accounts' => null, 'today_reset_count' => null];
         }
 
-        $now = CarbonImmutable::now('Asia/Shanghai');
         $accounts = DB::table(SubscriptionRuleRotation::TABLE)
             ->whereBetween('applied_at', [$now->startOfDay()->timestamp, $now->timestamp])
             ->groupBy('user_id')->selectRaw('COUNT(*) AS rotations');
@@ -203,12 +223,16 @@ class SubscriptionControlController extends Controller
             'today_repeat_accounts' => (int) $totals->repeated];
     }
 
-    private function dailyRuleStats(): array
+    private function dailyRuleStats(CarbonImmutable $now): array
     {
-        $now = CarbonImmutable::now('Asia/Shanghai');
         $window = [$now->startOfDay()->timestamp, $now->timestamp];
         $stats = [];
         if (Schema::hasTable('v2_subscription_control_event')) {
+            $stats['as_of'] = $now->timestamp;
+            $totals = DB::table('v2_subscription_control_event')->whereBetween('created_at', $window)
+                ->selectRaw('COUNT(*) AS events, COUNT(DISTINCT user_id) AS accounts')->first();
+            $stats['today_events'] = (int) $totals->events;
+            $stats['today_event_accounts'] = (int) $totals->accounts;
             $pulls = (int) Cache::get('subscription_control:telemetry:pulls:' . $now->toDateString());
             $stats['today_rule_hits'] = DB::table('v2_subscription_control_event')->whereBetween('created_at', $window)
                 ->groupBy('code')->selectRaw('code, COUNT(*) AS hits, COUNT(DISTINCT user_id) AS accounts')
