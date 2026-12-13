@@ -146,6 +146,21 @@ final class TicketAiConversationServiceTest extends TestCase
         $this->assertFalse($service->isDuplicateDraft($ticket, '请更换客户端后再试。'));
     }
 
+    public function test_known_details_and_prior_questions_prevent_reworded_followups_without_blocking_new_questions(): void
+    {
+        [$ticket] = $this->ticketWithMessage('Windows 上用 Clash Verge 2.3.1，更新订阅超时');
+        $this->message($ticket, 999, '请补充完整错误文字。', true);
+        $next = $this->message($ticket, (int) $ticket->user_id, '仍然连不上');
+        $service = new TicketAiConversationService();
+        $this->assertNull($service->clarification($ticket, $next));
+        $this->assertTrue($service->isDuplicateDraft($ticket, '请告诉我客户端名称和应用版本。'));
+        $this->assertTrue($service->isDuplicateDraft($ticket, '麻烦提供一下完整报错内容？'));
+        $this->assertFalse($service->isDuplicateDraft($ticket, '换一个网络后，可以正常更新吗？'));
+        $this->assertFalse($service->isDuplicateDraft($ticket, '请检查客户端版本是否已更新。'));
+        [$other] = $this->ticketWithMessage('连接失败');
+        $this->assertFalse($service->isDuplicateDraft($other, '请告诉我客户端名称和应用版本。'));
+    }
+
     public function test_attachment_requires_human_review(): void
     {
         [$ticket, $source] = $this->ticketWithMessage('请看截图');

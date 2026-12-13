@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Exceptions\TicketAiProviderException;
 use App\Services\TicketAiAutoReplyService;
 use App\Services\TicketAiConversationService;
 use Illuminate\Bus\Queueable;
@@ -17,7 +18,8 @@ class ProcessTicketAiAutoReplyJob implements ShouldQueue
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
     public int $tries = 3;
-    public int $timeout = 150;
+    // The suggestion budget is 70s; Redis reserves the job for 90s.
+    public int $timeout = 80;
     public array $backoff = [10, 30];
 
     public function __construct(
@@ -25,12 +27,20 @@ class ProcessTicketAiAutoReplyJob implements ShouldQueue
         private int $sourceMessageId,
         private bool $isNewTicket
     ) {
-        $this->onQueue('ticket_ai');
+        $this->onConnection('redis')->onQueue('ticket_ai');
     }
 
     public function handle(TicketAiAutoReplyService $service): void
     {
-        $service->process($this->ticketId, $this->sourceMessageId, $this->isNewTicket);
+        $attempt = $this->attempts();
+        try {
+            $service->process($this->ticketId, $this->sourceMessageId, $this->isNewTicket, $attempt >= $this->tries);
+        } catch (TicketAiProviderException $error) {
+            if ($attempt >= $this->tries || !$this->job || !$error->retryable()) {
+                throw $error;
+            }
+            $this->release(max($this->backoff[$attempt - 1], $error->retryAfter ?? 0));
+        }
     }
 
     public function failed(?Throwable $exception): void
@@ -47,7 +57,8 @@ class ProcessTicketAiAutoReplyJob implements ShouldQueue
             app(TicketAiConversationService::class)->recordFailure(
                 $this->ticketId,
                 $this->sourceMessageId,
-                'provider_retries_exhausted'
+                $exception instanceof TicketAiProviderException && $exception->retryable()
+                    ? 'provider_retries_exhausted' : 'automation_exception'
             );
         } catch (Throwable) {
         }

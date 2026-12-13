@@ -27,22 +27,19 @@ class TicketAiAutoReplyService
         $this->conversation ??= app(TicketAiConversationService::class);
     }
 
-    public function process(int $ticketId, int $sourceMessageId, bool $isNewTicket): void
+    public function process(int $ticketId, int $sourceMessageId, bool $isNewTicket, bool $lastAttempt = false): void
     {
         if (!$this->isEnabled($isNewTicket)) {
             return;
         }
 
+        $lock = Cache::lock('ticket_ai_auto_reply:' . $ticketId, 180);
+        if (!$lock->get()) {
+            // A newer message can arrive while a superseded generation still owns the lock.
+            throw new \RuntimeException('ticket_ai_busy');
+        }
         try {
-            $lock = Cache::lock('ticket_ai_auto_reply:' . $ticketId, 180);
-            if (!$lock->get()) {
-                return;
-            }
-            try {
-                $this->processLocked($ticketId, $sourceMessageId);
-            } finally {
-                $lock->release();
-            }
+            $this->processLocked($ticketId, $sourceMessageId, $lastAttempt);
         } catch (\Throwable $e) {
             $providerError = $e instanceof TicketAiProviderException ? $e : null;
             Log::warning('ticket AI auto-reply failed', [
@@ -52,7 +49,7 @@ class TicketAiAutoReplyService
                 'provider_response_issue' => $providerError?->responseIssue,
             ]);
 
-            if ($this->shouldRetry($e)) {
+            if ($providerError?->retryable()) {
                 throw $e;
             } else {
                 try {
@@ -66,6 +63,8 @@ class TicketAiAutoReplyService
                     ]);
                 }
             }
+        } finally {
+            $lock->release();
         }
     }
 
@@ -120,7 +119,7 @@ class TicketAiAutoReplyService
         return null;
     }
 
-    private function processLocked(int $ticketId, int $sourceMessageId): void
+    private function processLocked(int $ticketId, int $sourceMessageId, bool $lastAttempt): void
     {
         $ticket = Ticket::query()->find($ticketId);
         $sourceMessage = TicketMessage::query()
@@ -160,9 +159,10 @@ class TicketAiAutoReplyService
         $isClarification = $clarification !== null;
         $result = $isClarification
             ? $this->assistant->suggestClarification($ticket, $clarification)
-            : $this->assistant->suggest($ticket, null, null, $sourceMessageId);
+            : $this->assistant->suggest($ticket, null, null, $sourceMessageId, $lastAttempt);
         $suggestionId = isset($result['suggestion_id']) ? (int) $result['suggestion_id'] : null;
         if (!$isClarification && $suggestionId && ($result['risk'] ?? null) === 'medium'
+            && empty($result['image_analysis']['text_only'])
             && (bool) admin_setting('ticket_ai_vision_enable', false)
             && app(TicketAiVisionService::class)->isClarifiableFailure($result['image_analysis'] ?? null, $sourceMessageId)
             && !$this->conversation->hasImageClarification($ticket)) {
@@ -197,7 +197,8 @@ class TicketAiAutoReplyService
             (int) $suggestionId,
             (string) $result['category'],
             (string) $result['draft'],
-            $isClarification || ($result['image_analysis']['status'] ?? null) === 'ready',
+            $isClarification || ($result['image_analysis']['status'] ?? null) === 'ready'
+                || ($result['image_analysis']['text_only'] ?? false) === true,
             $result
         );
         if (!$sent) {
@@ -263,16 +264,5 @@ class TicketAiAutoReplyService
             static fn (mixed $category): string => trim((string) $category),
             is_array($value) ? $value : []
         ))));
-    }
-
-    private function shouldRetry(\Throwable $exception): bool
-    {
-        if (!$exception instanceof TicketAiProviderException) {
-            return false;
-        }
-
-        return in_array($exception->errorCode(), [
-            'connection', 'timeout', 'rate_limited', 'upstream',
-        ], true);
     }
 }

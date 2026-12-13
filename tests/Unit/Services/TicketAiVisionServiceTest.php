@@ -72,6 +72,70 @@ final class TicketAiVisionServiceTest extends TestCase
         $this->assertTrue($service->verifySupport(array_merge($settings, ['api_key' => 'other-key']))['supported']);
     }
 
+    public function test_throttle_does_not_cache_a_negative_capability_or_evict_verified_vision(): void
+    {
+        [$ticket] = $this->fixture();
+        $provider = $this->createMock(TicketAiProviderClient::class);
+        $calls = 0;
+        $provider->expects($this->exactly(3))->method('complete')->willReturnCallback(function ($settings, $messages) use (&$calls) {
+            if (++$calls !== 2) throw new \App\Exceptions\TicketAiProviderException('rate_limited', retryAfter: 25);
+            return $this->completion(['code' => $this->readProbeCode($messages[1]['content'][1]['image_url']['url'])]);
+        });
+        $vision = new TicketAiVisionService($provider);
+        $setting = $this->settings();
+        $result = $vision->analyze($ticket, $setting);
+        $this->assertSame('vision_rate_limited', $result['analysis']['reason']);
+        $this->assertSame(25, $result['completions'][0]['retry_after']);
+        $this->assertSame('unverified', $vision->status($setting));
+        $this->assertTrue($vision->verifySupport($setting)['supported']);
+        $this->assertSame('rate_limited', $vision->verifySupport($setting, true)['reason']);
+        $this->assertSame('ready', $vision->status($setting));
+    }
+
+    public function test_diagnostics_use_fresh_synthetic_images_and_verify_the_second_random_code(): void
+    {
+        $provider = $this->createMock(TicketAiProviderClient::class);
+        $calls = 0;
+        $provider->expects($this->exactly(4))->method('complete')->willReturnCallback(function ($settings, $messages) use (&$calls) {
+            $url = $messages[1]['content'][1]['image_url']['url'];
+            if (++$calls % 2) {
+                return $this->completion(['code' => $this->readProbeCode($url)]);
+            }
+            $this->assertStringStartsWith('data:image/jpeg;base64,', $url);
+            $image = imagecreatefromstring(base64_decode(explode(',', $url)[1]));
+            $code = 'E';
+            for ($n = 0; $n < 5; $n++) {
+                foreach (range(0, 9) as $digit) {
+                    $glyph = imagecreatetruecolor(9, 15);
+                    imagestring($glyph, 5, 0, 0, (string) $digit, 0xffffff);
+                    $matches = true;
+                    for ($y = 0; $y < 15 && $matches; $y++) {
+                        for ($x = 0; $x < 9; $x++) {
+                            $pixel = imagecolorat($image, 15 + (13 + $n) * 9 + $x, 85 + $y);
+                            if ((($pixel & 255) < 128) !== (imagecolorat($glyph, $x, $y) > 0)) {
+                                $matches = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ($matches) { $code .= $digit; break; }
+                }
+            }
+            $this->assertSame(6, strlen($code));
+            $this->assertStringNotContainsString($code, json_encode([$messages[0], $messages[1]['content'][0]]));
+            $result = $this->observations();
+            $result['observations']['error_text'] = $calls === 2 ? 'Connection timed out ' . $code : 'Connection timed out';
+            return $this->completion($result);
+        });
+        $service = new TicketAiVisionService($provider);
+        $this->assertNull($service->diagnose($this->settings())['reason']);
+        $failed = $service->diagnose($this->settings());
+        $this->assertSame('screenshot', $failed['stage']);
+        $this->assertSame('vision_code_mismatch', $failed['reason']);
+        $this->assertSame('unverified', $service->status($this->settings()));
+        $this->assertStringNotContainsString('data:image', json_encode($failed));
+    }
+
     public function test_failed_draft_image_probe_does_not_replace_a_verified_live_capability(): void
     {
         $provider = $this->createMock(TicketAiProviderClient::class);

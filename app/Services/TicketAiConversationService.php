@@ -161,7 +161,7 @@ class TicketAiConversationService
             return null;
         }
         $state = $this->stateFor($ticket);
-        if (!$state || (int) $state->follow_up_count >= 1) {
+        if (!$state || (int) $state->follow_up_count >= 1 || (int) $state->auto_reply_count > 0) {
             return null;
         }
 
@@ -182,7 +182,9 @@ class TicketAiConversationService
         if (!$this->containsAny($combined, self::PROBLEM_PATTERNS)) {
             return null;
         }
-        if ($this->containsAny($combined, self::DETAIL_PATTERNS)) {
+        if ($this->containsAny($combined, self::DETAIL_PATTERNS)
+            || self::progress([], $combined)['provided'] !== []
+            || TicketMessage::where('ticket_id', $ticket->id)->where('id', '<', $sourceMessage->id)->exists()) {
             return null;
         }
 
@@ -193,6 +195,46 @@ class TicketAiConversationService
             . '请不要发送订阅链接、Token、UUID、密码或验证码。';
     }
 
+    // Keep only field names, never user text or assistant guesses, in the progress hint.
+    public static function progress(array $conversation, string $subject): array
+    {
+        $user = [$subject];
+        $asked = [];
+        foreach ($conversation as $turn) {
+            if (($turn['role'] ?? '') === 'user') {
+                $user[] = $turn['content'];
+            } elseif (($turn['role'] ?? '') === 'assistant') {
+                $asked = array_merge($asked, self::questions($turn['content']));
+            }
+        }
+        $text = implode("\n", $user);
+        $patterns = [
+            'client' => '/clash|小火箭|shadowrocket|karing|v2ray|sing-?box|loon|stash|hiddify|nekobox|surge/iu',
+            'platform' => '/windows|安卓|android|ios|iphone|ipad|macos|苹果|linux/iu',
+            'version' => '/\bv?\d{1,3}\.\d{1,3}(?:\.\d{1,4})?\b/iu',
+            'error' => '/(?:错误|报错|提示|error)\s*[：:]\s*\S|超时|timed? out|timeout|refused|握手失败|证书错误|端口被占用|\b[45]\d\d\b/iu',
+            'stage' => '/导入|更新订阅|订阅更新|节点连接|连接节点|import|profile update/iu',
+        ];
+        return [
+            'provided' => array_keys(array_filter($patterns, static fn ($pattern) => preg_match($pattern, $text))),
+            'already_asked' => array_values(array_unique($asked)),
+        ];
+    }
+
+    private static function questions(string $draft): array
+    {
+        if (!preg_match('/请问|补充|告诉|提供|发一下|粘贴|贴出|是什么|是多少|哪个|什么版本|[？?]|please (?:send|provide|share)/iu', $draft)) {
+            return [];
+        }
+        return array_keys(array_filter([
+            'client' => '/客户端名|哪个客户端|什么客户端|哪款客户端|client name/iu',
+            'platform' => '/操作系统|设备系统|什么系统|系统类型|operating system/iu',
+            'version' => '/客户端版本|应用版本|软件版本|什么版本|app version/iu',
+            'error' => '/错误文字|错误提示|报错内容|完整报错|错误信息|错误码|error (?:text|message)/iu',
+            'stage' => '/导入.{0,15}还是.{0,15}(?:节点|连接)/u',
+        ], static fn ($pattern) => preg_match($pattern, $draft)));
+    }
+
     public function isDuplicateDraft(Ticket $ticket, string $draft): bool
     {
         if (!$this->available()) {
@@ -201,7 +243,18 @@ class TicketAiConversationService
         $state = $this->stateFor($ticket);
         $hash = hash('sha256', trim($draft));
 
-        return $state && $state->last_draft_hash !== null && hash_equals((string) $state->last_draft_hash, $hash);
+        if ($state && $state->last_draft_hash !== null && hash_equals((string) $state->last_draft_hash, $hash)) {
+            return true;
+        }
+        $questions = self::questions($draft);
+        if (!$questions) {
+            return false;
+        }
+        $recent = TicketMessage::where('ticket_id', $ticket->id)->latest('id')->limit(12)->get(['user_id', 'message'])
+            ->map(fn ($row) => ['role' => (int) $row->user_id === (int) $ticket->user_id ? 'user' : 'assistant',
+                'content' => (string) $row->message])->all();
+        $progress = self::progress($recent, (string) $ticket->subject);
+        return !array_diff($questions, $progress['provided'], $progress['already_asked']);
     }
 
     public function hasImageClarification(Ticket $ticket, ?int $imageMessageId = null, ?int $beforeMessageId = null): bool

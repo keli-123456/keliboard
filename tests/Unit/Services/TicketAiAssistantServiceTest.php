@@ -140,6 +140,35 @@ final class TicketAiAssistantServiceTest extends TestCase
         $this->assertSame('saved-synthetic', $service->providerSettingsForInternalUse()['api_key']);
     }
 
+    public function test_vision_diagnostics_do_not_use_customer_data_change_settings_or_trip_the_text_circuit(): void
+    {
+        if (!extension_loaded('gd')) $this->markTestSkipped('GD required.');
+        (require base_path('database/migrations/2026_11_01_000001_add_image_analysis_to_ticket_ai_suggestions.php'))->up();
+        $draft = $this->draftSettings();
+        $draft['workload'] = 'vision';
+        $service = new TicketAiAssistantService();
+        $before = $service->publicSettings();
+        $breaker = new \App\Services\TicketAiCircuitBreaker();
+        $breaker->failure($draft['base_url'], 'gpt-6.1-sol', 1, 5);
+        $opened = $breaker->state($draft['base_url'], 'gpt-6.1-sol');
+        Http::fake(['*' => Http::response([], 429)]);
+        foreach ([$service->testDraft($draft), $service->testVision()] as $result) {
+            $this->assertFalse($result['ok']);
+            $this->assertSame('challenge', $result['vision_stage']);
+            $this->assertSame('rate_limited', $result['vision_reason']);
+            $this->assertStringNotContainsString('data:image', json_encode($result));
+        }
+        $this->assertSame($opened, $breaker->state($draft['base_url'], 'gpt-6.1-sol'));
+        $this->assertSame(0, $breaker->state($draft['base_url'], $draft['model'])['failures']);
+        $this->assertSame($before, $service->publicSettings());
+        $this->assertSame(0, TicketAiSuggestion::count());
+        Http::assertSentCount(2);
+        foreach (Http::recorded() as [$request]) {
+            $this->assertCount(2, $request['messages']);
+            $this->assertStringStartsWith('data:image/png;base64,', $request['messages'][1]['content'][1]['image_url']['url']);
+        }
+    }
+
     public function test_draft_does_not_forward_saved_secret_or_relax_endpoint_validation(): void
     {
         $draft = $this->draftSettings();

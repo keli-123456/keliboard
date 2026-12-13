@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tests\Unit\Services;
 
+use App\Exceptions\TicketAiProviderException;
+use App\Jobs\ProcessTicketAiAutoReplyJob;
 use App\Models\Ticket;
 use App\Models\TicketAiConversation;
 use App\Models\TicketAiConversationEvent;
@@ -17,6 +19,7 @@ use App\Services\TicketAiConversationService;
 use App\Services\TicketAiOfficialLookup;
 use App\Services\TicketAiVisionService;
 use App\Services\TicketService;
+use Illuminate\Contracts\Queue\Job;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Encryption\Encrypter;
 use Illuminate\Support\Facades\Cache;
@@ -85,6 +88,162 @@ final class TicketAiAutomationSendTest extends TestCase
         $this->assertSame(TicketAiSuggestion::STATUS_SENT,
             TicketAiSuggestion::where('model', TicketAiOfficialLookup::REPLY_MODEL)->sole()->status);
         Http::assertSentCount(1);
+    }
+
+    private function retryWorker(TicketMessage $source, bool $vision = false): TicketAiAutoReplyService
+    {
+        Crypt::swap(new Encrypter(str_repeat('a', 32), 'AES-256-CBC'));
+        Log::swap(new \Psr\Log\NullLogger());
+        $this->settings(['ticket_ai_base_url' => 'https://ai.example.test/v1', 'ticket_ai_model' => 'test-model',
+            'ticket_ai_api_key' => Crypt::encryptString('sk-test'), 'ticket_ai_knowledge_enable' => false,
+            'ticket_ai_vision_enable' => $vision, 'ticket_ai_auto_reply_require_knowledge' => false]);
+        $context = $this->createMock(TicketAiContextService::class);
+        $context->method('build')->willReturn(['scope' => ['type' => 'platform'], 'business' => ['requires_human' => false],
+            'conversation' => [['role' => 'user', 'content' => $source->message]]]);
+        Http::preventStrayRequests();
+        return new TicketAiAutoReplyService(new TicketAiAssistantService($context));
+    }
+
+    private function attempt(TicketMessage $source, int $attempt, ?int $expectedRelease): ProcessTicketAiAutoReplyJob
+    {
+        $job = new ProcessTicketAiAutoReplyJob((int) $source->ticket_id, (int) $source->id, true);
+        $queue = $this->createMock(Job::class);
+        $queue->method('attempts')->willReturn($attempt);
+        if ($expectedRelease !== null) {
+            $queue->expects($this->once())->method('release')->with($expectedRelease);
+        } else {
+            $queue->expects($this->never())->method('release');
+        }
+        return $job->setJob($queue);
+    }
+
+    private function answerPayload(): array
+    {
+        return ['choices' => [['message' => ['content' => json_encode([
+            'draft' => '请检查更新订阅时的网络连接。', 'category' => '客户端连接', 'risk' => 'low',
+            'needs_human' => false, 'confidence' => 0.96, 'knowledge_refs' => [],
+        ])]]]];
+    }
+
+    public function test_transient_requests_are_released_twice_and_eventual_success_is_sent_once(): void
+    {
+        [, $source] = $this->fixture();
+        $worker = $this->retryWorker($source);
+        Http::fakeSequence()->push([], 429)->push([], 503)->push($this->answerPayload());
+        $this->attempt($source, 1, 10)->handle($worker);
+        $this->attempt($source, 2, 30)->handle($worker);
+        $this->assertSame(0, TicketAiConversationEvent::count());
+        $this->attempt($source, 3, null)->handle($worker);
+        $this->attempt($source, 3, null)->handle($worker);
+        Http::assertSentCount(3);
+        $this->assertSame('sent', TicketAiConversationEvent::sole()->event);
+        $this->assertSame(1, TicketMessage::where('is_auto_reply', 1)->count());
+    }
+
+    public function test_exhaustion_is_only_recorded_by_final_failure_callback(): void
+    {
+        [, $source] = $this->fixture();
+        $worker = $this->retryWorker($source);
+        Http::fake(['*' => Http::response([], 429)]);
+        $this->attempt($source, 1, 10)->handle($worker);
+        $this->attempt($source, 2, 30)->handle($worker);
+        $job = $this->attempt($source, 3, null);
+        try {
+            $job->handle($worker);
+            $this->fail('Final attempt must fail for the queue worker');
+        } catch (TicketAiProviderException $error) {
+            $this->assertSame('rate_limited', $error->errorCode());
+            $this->assertSame(0, TicketAiConversationEvent::count());
+            $job->failed($error);
+        }
+        Http::assertSentCount(3);
+        $this->assertSame('provider_retries_exhausted', TicketAiConversationEvent::sole()->reason);
+        $this->assertSame(0, TicketMessage::where('is_auto_reply', 1)->count());
+    }
+
+    public function test_retry_after_is_respected_and_new_messages_or_staff_stop_old_retries(): void
+    {
+        Http::fake(['*' => Http::response([], 429, ['Retry-After' => '42'])]);
+        foreach ([10, 999] as $sender) {
+            [$ticket, $source] = $this->fixture();
+            $worker = $this->retryWorker($source);
+            $this->attempt($source, 1, 42)->handle($worker);
+            TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => $sender, 'message' => 'newer']);
+            $this->attempt($source, 2, null)->handle($worker);
+        }
+        Http::assertSentCount(2);
+        $this->assertSame(0, TicketMessage::where('is_auto_reply', 1)->count());
+    }
+
+    public function test_image_throttle_waits_then_uses_actionable_text_without_claiming_to_read_image(): void
+    {
+        [$ticket, $source] = $this->screenshotFixture();
+        $source->message = 'Clash Verge 更新订阅提示 timeout';
+        $source->save();
+        $worker = $this->retryWorker($source, true);
+        Http::fakeSequence()->push([], 429)->push([], 429)->push($this->answerPayload());
+        $this->attempt($source, 1, 10)->handle($worker);
+        $this->attempt($source, 2, 30)->handle($worker);
+        $this->assertSame(0, TicketAiConversationEvent::count());
+        $this->attempt($source, 3, null)->handle($worker);
+        Http::assertSentCount(3);
+        $request = Http::recorded()->last()[0]->data();
+        $payload = json_encode($request, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $this->assertStringContainsString('Clash Verge 更新订阅提示 timeout', $payload);
+        $this->assertStringContainsString('本次只使用工单文字', $payload);
+        $this->assertStringNotContainsString('data:image', $payload);
+        $event = TicketAiConversationEvent::sole();
+        $this->assertSame('sent', $event->event, $event->reason);
+        $analysis = TicketAiSuggestion::where('status', 'sent')->sole()->image_analysis;
+        $this->assertTrue($analysis['text_only']);
+        $this->assertSame('vision_rate_limited', $analysis['reason']);
+        $this->assertEmpty($analysis['observations']);
+        $this->assertSame(1, TicketMessage::where('is_auto_reply', 1)->count());
+    }
+
+    public function test_actionable_text_without_verified_image_does_not_override_sensitive_reasons_or_mutated_sources(): void
+    {
+        [$ticket, $source, $suggestion, $analysis] = $this->screenshotFixture();
+        $held = array_replace($analysis, ['analysis_version' => 'ticket-vision-v2', 'attachment_count' => 1,
+            'status' => 'held', 'reason' => 'vision_unavailable', 'reason_codes' => ['vision_unavailable'],
+            'needs_human' => true, 'confidence' => 0.0, 'observations' => []]);
+        $vision = new TicketAiVisionService();
+        $approved = $vision->allowTextFallback($ticket, $held, $source->id);
+        $this->assertTrue($approved['text_only']);
+        $this->assertTrue($vision->sourceStillMatches($ticket, $source, $approved));
+        $this->assertTrue($vision->sameAnalysis(array_reverse($approved, true), array_replace($approved, ['confidence' => 0])));
+        $this->assertFalse($vision->sameAnalysis($approved, array_replace($approved, ['text_only' => 1])));
+        foreach (['image_sensitive', 'attachment_scope_mismatch', 'image_context_changed', 'image_needs_human'] as $reason) {
+            $unsafe = array_replace($held, ['reason_codes' => [$held['reason'], $reason]]);
+            $this->assertArrayNotHasKey('text_only', $vision->allowTextFallback($ticket, $unsafe, $source->id));
+        }
+        $original = $source->message;
+        foreach (['请看图', '客户端连不上，要求退款', '账号安全，如何修改密码？'] as $text) {
+            $source->update(['message' => $text]);
+            $this->assertFalse($vision->sourceStillMatches($ticket, $source, $approved));
+            $this->assertArrayNotHasKey('text_only', $vision->allowTextFallback($ticket, $held, $source->id));
+        }
+        $source->update(['message' => $original]);
+        $suggestion->image_analysis = $approved;
+        $suggestion->save();
+        Storage::disk('local')->put("ticket_attachments/{$ticket->id}/{$source->id}/test.png", 'different');
+        $this->assertNull((new TicketService())->replyByAiAutomation($ticket->id, $source->id, $suggestion->id,
+            $suggestion->category, $suggestion->draft, true, $this->approval($suggestion) + ['image_analysis' => $approved]));
+        $this->assertSame(0, TicketMessage::where('is_auto_reply', 1)->count());
+    }
+
+    public function test_new_message_does_not_inherit_a_previous_image_throttle(): void
+    {
+        [, $first] = $this->screenshotFixture();
+        $worker = $this->retryWorker($first, true);
+        Http::fake(['*' => Http::response([], 429)]);
+        $this->attempt($first, 1, 10)->handle($worker);
+        [, $other] = $this->screenshotFixture();
+        $this->assertSame('vision_rate_limited', (new TicketAiVisionService())->analyze(
+            Ticket::findOrFail($other->ticket_id), ['vision_enable' => true, 'model' => 'test-model',
+                'api_key' => 'sk-test', 'base_url' => 'https://ai.example.test/v1'], $other->id, true
+        )['analysis']['reason']);
+        Http::assertSentCount(2);
     }
 
     public function test_worker_uses_automatic_contract_and_sends_once_without_disabling_draft_review(): void
@@ -271,7 +430,9 @@ final class TicketAiAutomationSendTest extends TestCase
         app()->instance(\Illuminate\Contracts\Bus\Dispatcher::class, new \Illuminate\Bus\Dispatcher(app()));
         \Illuminate\Support\Facades\Bus::fake();
         $supplement = (new TicketService())->reply($ticket->fresh(), 'Clash 客户端显示节点连接失败。', (int) $ticket->user_id);
-        \Illuminate\Support\Facades\Bus::assertDispatchedAfterResponse(\App\Jobs\ProcessTicketAiAutoReplyJob::class);
+        \Illuminate\Support\Facades\Bus::assertDispatched(\App\Jobs\ProcessTicketAiAutoReplyJob::class,
+            fn ($job) => $job->connection === 'redis' && $job->queue === 'ticket_ai' && $job->afterCommit);
+        \Illuminate\Support\Facades\Bus::assertNotDispatchedAfterResponse(\App\Jobs\ProcessTicketAiAutoReplyJob::class);
 
         $answer = '请确认 Clash 正在使用刚更新的订阅配置，再重试出错的节点。';
         $payload = static fn (string $kind): array => ['choices' => [[
@@ -554,7 +715,8 @@ final class TicketAiAutomationSendTest extends TestCase
         \Illuminate\Support\Facades\Bus::fake();
         $followup = (new TicketService())->reply($ticket->fresh(), $supplement, (int) $ticket->user_id);
         $this->assertInstanceOf(TicketMessage::class, $followup);
-        \Illuminate\Support\Facades\Bus::assertDispatchedAfterResponse(\App\Jobs\ProcessTicketAiAutoReplyJob::class);
+        \Illuminate\Support\Facades\Bus::assertDispatched(\App\Jobs\ProcessTicketAiAutoReplyJob::class);
+        \Illuminate\Support\Facades\Bus::assertNotDispatchedAfterResponse(\App\Jobs\ProcessTicketAiAutoReplyJob::class);
         $automation->process((int) $ticket->id, (int) $followup->id, false);
 
         $state->refresh();

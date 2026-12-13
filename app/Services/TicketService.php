@@ -428,9 +428,10 @@ class TicketService
                 $isClarification = true;
             }
             if ($analysis !== null || ($sourceMessage->attachments()->exists() && !$isClarification)) {
+                $vision = app(TicketAiVisionService::class);
                 if (!(bool) admin_setting('ticket_ai_vision_enable', false) || !is_array($analysis)
-                    || $analysis !== ($approval['image_analysis'] ?? null)
-                    || !app(TicketAiVisionService::class)->sourceStillMatches($ticket, $sourceMessage, $analysis)) {
+                    || !$vision->sameAnalysis($analysis, $approval['image_analysis'] ?? null)
+                    || !$vision->sourceStillMatches($ticket, $sourceMessage, $analysis)) {
                     return null;
                 }
             }
@@ -509,7 +510,8 @@ class TicketService
         }
 
         try {
-            ProcessTicketAiAutoReplyJob::dispatch($ticketId, $sourceMessageId, $isNewTicket)->afterResponse();
+            // afterResponse runs synchronously and bypasses the worker's retry policy.
+            ProcessTicketAiAutoReplyJob::dispatch($ticketId, $sourceMessageId, $isNewTicket)->afterCommit();
         } catch (\Throwable $e) {
             Log::warning('ticket AI auto-reply dispatch failed', [
                 'ticket_id' => $ticketId,

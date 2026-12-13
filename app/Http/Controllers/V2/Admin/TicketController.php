@@ -645,11 +645,13 @@ class TicketController extends Controller
 
     public function aiTestConnection(Request $request, TicketAiAssistantService $assistant)
     {
-        $params = $request->validate(['workload' => 'sometimes|string|in:ticket,risk']);
+        $params = $request->validate(['workload' => 'sometimes|string|in:ticket,risk,vision']);
         try {
-            return $this->success(($params['workload'] ?? 'ticket') === 'risk'
-                ? $assistant->testRiskConnection($request->user()?->id)
-                : $assistant->testConnection($request->user()?->id));
+            return $this->success(match ($params['workload'] ?? 'ticket') {
+                'risk' => $assistant->testRiskConnection($request->user()?->id),
+                'vision' => $assistant->testVision($request->user()?->id),
+                default => $assistant->testConnection($request->user()?->id),
+            });
         } catch (TicketAiProviderException $exception) {
             return $this->fail([422, $exception->errorCode()]);
         } catch (\RuntimeException $exception) {
@@ -661,7 +663,7 @@ class TicketController extends Controller
     {
         $risk = $request->input('workload') === 'risk';
         $params = $request->validate([
-            'workload' => 'required|string|in:ticket,risk',
+            'workload' => 'required|string|in:ticket,risk,vision',
             'base_url' => 'required|url|max:500',
             'ticket_ai_api_key' => 'nullable|string|max:5000|not_in:__CLEAR__,********',
             'allow_private_provider' => 'required|boolean',

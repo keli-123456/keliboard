@@ -59,6 +59,21 @@ final class TicketAiControllerTest extends TestCase
         $this->assertSame(15, $payload['data']['latency_ms']);
     }
 
+    public function test_vision_probe_is_independent_and_rejects_customer_input_from_the_payload(): void
+    {
+        $service = $this->createMock(TicketAiAssistantService::class);
+        $service->expects($this->never())->method('testConnection');
+        $service->expects($this->once())->method('testVision')->with(42)->willReturn(['ok' => true]);
+        $request = $this->requestForAdmin(42);
+        $request->merge(['workload' => 'vision', 'ticket_id' => 999, 'images' => ['ignored']]);
+        $this->assertSame(200, (new TicketController())->aiTestConnection($request, $service)->getStatusCode());
+        $params = ['workload' => 'vision', 'model' => 'test', 'base_url' => 'https://example.test/v1',
+            'reasoning_effort' => 'low', 'max_tokens' => 2048, 'timeout' => 30, 'allow_private_provider' => false];
+        $request->merge($params);
+        $service->expects($this->once())->method('testDraft')->with($params, 42)->willReturn(['ok' => true]);
+        $this->assertSame(200, (new TicketController())->aiTestDraft($request, $service)->getStatusCode());
+    }
+
     public function test_connection_endpoint_returns_normalized_provider_error_code(): void
     {
         $service = new class extends TicketAiAssistantService {

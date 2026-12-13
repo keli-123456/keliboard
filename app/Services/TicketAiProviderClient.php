@@ -71,7 +71,13 @@ class TicketAiProviderClient
         $latencyMs = (int) round((hrtime(true) - $startedAt) / 1_000_000);
 
         if (!$response->successful()) {
-            throw new TicketAiProviderException($this->httpErrorCode($response));
+            $code = $this->httpErrorCode($response);
+            $retryAfter = null;
+            if ($code === 'rate_limited' && ($header = trim((string) $response->header('Retry-After'))) !== '') {
+                $seconds = ctype_digit($header) ? (int) $header : (strtotime($header) ?: 0) - time();
+                $retryAfter = max(0, min(7200, $seconds));
+            }
+            throw new TicketAiProviderException($code, retryAfter: $retryAfter);
         }
 
         $responsePayload = $response->json();
