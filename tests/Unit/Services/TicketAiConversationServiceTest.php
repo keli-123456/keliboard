@@ -161,6 +161,52 @@ final class TicketAiConversationServiceTest extends TestCase
         $this->assertFalse($service->isDuplicateDraft($other, '请告诉我客户端名称和应用版本。'));
     }
 
+    public function test_progress_separates_app_core_and_platform_versions_and_does_not_use_assistant_guesses(): void
+    {
+        $turns = [
+            ['role' => 'user', 'content' => 'Windows 11，内核 Mihomo v1.19.2'],
+            ['role' => 'assistant', 'content' => '您可能使用 Sparkle 2.5.0。请提供具体报错。'],
+            ['role' => 'user', 'content' => '还是一样'],
+        ];
+        $progress = TicketAiConversationService::progress($turns, '连接失败');
+        $this->assertEqualsCanonicalizing(['platform', 'platform_version', 'core', 'core_version'], $progress['provided']);
+        $this->assertSame(['error'], $progress['already_asked']);
+        $obs = ['client' => 'Quantumult X', 'app_version' => '1.2.3', 'error_text' => 'timeout'];
+        $ready = TicketAiConversationService::progress([], '', ['status' => 'ready', 'observations' => $obs]);
+        $this->assertEqualsCanonicalizing(['client', 'version', 'error'], $ready['provided']);
+        $held = TicketAiConversationService::progress([], '', ['status' => 'held', 'observations' => $obs]);
+        $this->assertSame([], $held['provided']);
+    }
+
+    public function test_followups_look_back_over_user_turns_and_only_suppress_repeated_requests(): void
+    {
+        [$ticket] = $this->ticketWithMessage('我用的是 Sparkle 1.2.3，Windows 11');
+        $this->message($ticket, 999, '请补充具体报错。', true);
+        $this->message($ticket, $ticket->user_id, 'Mihomo 1.19.2，timeout');
+        $service = new TicketAiConversationService();
+        $this->assertTrue($service->isDuplicateDraft($ticket, '请先确认实际内核和版本，并贴出具体报错。'));
+        $this->assertTrue($service->isDuplicateDraft($ticket, '请提供应用版本和操作系统版本。'));
+        $this->assertFalse($service->isDuplicateDraft($ticket, '当前内核版本已知。换个网络后也一样吗？'));
+        $this->assertFalse($service->isDuplicateDraft($ticket, '请检查系统代理的开关状态。'));
+        $this->assertTrue($service->isDuplicateDraft($ticket, '请补充完整错误文字。'));
+        $this->assertSame(['client'], TicketAiConversationService::progress([], 'Quantumult X')['provided']);
+    }
+
+    public function test_mixed_requests_keep_only_the_needed_question_and_do_not_strip_safety_warnings(): void
+    {
+        $progress = TicketAiConversationService::progress([], 'Windows 11 上的 Sparkle 1.2.3');
+        $this->assertSame('请问内核版本是多少？', TicketAiConversationService::trimRepeatedQuestions(
+            '请提供客户端名称和内核版本。', $progress
+        ));
+        $draft = '请先遮住密码，不要提供完整链接。请补充应用版本。';
+        $this->assertSame('请先遮住密码，不要提供完整链接。', TicketAiConversationService::trimRepeatedQuestions($draft, $progress));
+        $only = '您好。请补充应用版本。';
+        $this->assertSame($only, TicketAiConversationService::trimRepeatedQuestions($only, $progress));
+        [$ticket] = $this->ticketWithMessage('Windows 11 上的 Sparkle 1.2.3');
+        $this->assertTrue((new TicketAiConversationService())->isDuplicateDraft($ticket, $only));
+        $this->assertFalse((new TicketAiConversationService())->isDuplicateDraft($ticket, '请问内核版本是多少？'));
+    }
+
     public function test_attachment_requires_human_review(): void
     {
         [$ticket, $source] = $this->ticketWithMessage('请看截图');
@@ -215,7 +261,7 @@ final class TicketAiConversationServiceTest extends TestCase
         $this->assertTrue($service->preflight($ticket, $source)['allow']);
         $this->assertStringContainsString('完整错误文字', (string) $service->clarification($ticket, $source));
         $this->assertStringContainsString('不能直接读取图片', (string) $service->clarification($ticket, $source));
-        $this->assertStringContainsString('实际内核及版本', (string) $service->clarification($ticket, $source));
+        $this->assertStringNotContainsString('实际内核及版本', (string) $service->clarification($ticket, $source));
     }
 
     public function test_broad_mode_only_resumes_category_handoffs_and_preserves_safety_handoffs(): void

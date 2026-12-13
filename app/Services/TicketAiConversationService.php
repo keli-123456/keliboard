@@ -173,30 +173,28 @@ class TicketAiConversationService
             && app(TicketAiVisionService::class)->followupContext($ticket, $sourceMessage) !== null) {
             return null;
         }
-        if ($this->broadMode() && $sourceMessage->attachments()->exists() && mb_strlen($message) < 20) {
-            return "已收到您上传的附件，但自动客服目前不能直接读取图片内容。请补充截图中的完整错误文字、客户端名称与应用版本、实际内核及版本。\n"
-                . '请不要发送订阅链接、Token、UUID、密码或验证码。';
-        }
         $subject = mb_strtolower(trim((string) $ticket->subject));
         $combined = trim($subject . ' ' . $message);
+        if (TicketMessage::where('ticket_id', $ticket->id)->where('id', '<', $sourceMessage->id)->exists()) {
+            return null;
+        }
+        $provided = self::progress([], $combined)['provided'];
+        if ($this->broadMode() && $sourceMessage->attachments()->exists() && mb_strlen($message) < 20) {
+            return in_array('error', $provided, true) ? null
+                : '已收到附件，但自动客服目前不能直接读取图片内容。请粘贴截图中的完整错误文字，遮住账号、订阅链接和密码。';
+        }
         if (!$this->containsAny($combined, self::PROBLEM_PATTERNS)) {
             return null;
         }
-        if ($this->containsAny($combined, self::DETAIL_PATTERNS)
-            || self::progress([], $combined)['provided'] !== []
-            || TicketMessage::where('ticket_id', $ticket->id)->where('id', '<', $sourceMessage->id)->exists()) {
+        if ($this->containsAny($combined, self::DETAIL_PATTERNS) || $provided !== []) {
             return null;
         }
 
-        return "我先帮您定位问题，请补充以下信息：\n"
-            . "1. 使用的客户端名称、应用版本，以及实际内核和版本（若能找到）；\n"
-            . "2. 是订阅无法导入，还是某个节点无法连接；\n"
-            . "3. 页面显示的完整错误文字（也可以附截图）。\n"
-            . '请不要发送订阅链接、Token、UUID、密码或验证码。';
+        return '请问页面显示的具体报错是什么？可以粘贴错误文字，请先遮住账号、订阅链接和密码。';
     }
 
     // Keep only field names, never user text or assistant guesses, in the progress hint.
-    public static function progress(array $conversation, string $subject): array
+    public static function progress(array $conversation, string $subject, ?array $analysis = null): array
     {
         $user = [$subject];
         $asked = [];
@@ -207,35 +205,104 @@ class TicketAiConversationService
                 $asked = array_merge($asked, self::questions($turn['content']));
             }
         }
-        $text = implode("\n", $user);
+        $text = strip_tags(implode("\n", $user));
+        $client = 'clash(?:[ -]?verge(?: rev)?)?|sparkle|quantumult(?:\s*x)?|小火箭|shadowrocket|karing|v2ray[na]|sing-?box|loon|stash|hiddify|nekobox|surge|flclash';
+        $os = 'windows|安卓|android|ios|iphone|ipad|macos|苹果|linux';
+        $core = 'mihomo|clash[ -]?meta|sing-?box|xray(?:-core)?|verge-mihomo';
+        $version = '[ \t,，]*(?:版本|version)?[ \t]*[:：]?[ \t]*v?\d{1,3}(?:\.\d{1,4}){1,3}(?![\d.])';
         $patterns = [
-            'client' => '/clash|小火箭|shadowrocket|karing|v2ray|sing-?box|loon|stash|hiddify|nekobox|surge/iu',
-            'platform' => '/windows|安卓|android|ios|iphone|ipad|macos|苹果|linux/iu',
-            'version' => '/\bv?\d{1,3}\.\d{1,3}(?:\.\d{1,4})?\b/iu',
-            'error' => '/(?:错误|报错|提示|error)\s*[：:]\s*\S|超时|timed? out|timeout|refused|握手失败|证书错误|端口被占用|\b[45]\d\d\b/iu',
+            'client' => "/(?:$client)/iu",
+            'platform' => "/(?:$os)/iu",
+            'platform_version' => "/(?:$os|系统版本)\s*[:：]?\s*\d+/iu",
+            'version' => "/(?:$client|应用|软件|客户端|app)$version/iu",
+            'core' => "/(?:$core)/iu",
+            'core_version' => "/(?:$core|内核|core)$version/iu",
+            'error' => '/(?:错误|报错|提示|error)\s*[：:]\s*\S|超时|timed? out|timeout|refused|握手失败|证书错误|端口被占用|address already in use|没(?:有)?反应|无响应|无反应|不显示节点|节点列表为空|\b[45]\d\d\b/iu',
             'stage' => '/导入|更新订阅|订阅更新|节点连接|连接节点|import|profile update/iu',
         ];
+        $provided = array_keys(array_filter($patterns, static fn ($pattern) => preg_match($pattern, $text)));
+        if (($analysis['status'] ?? '') === 'ready') {
+            foreach (['client' => 'client', 'app_version' => 'version', 'core' => 'core',
+                'core_version' => 'core_version', 'error_text' => 'error'] as $name => $field) {
+                if (!empty($analysis['observations'][$name])) {
+                    $provided[] = $field;
+                }
+            }
+        }
         return [
-            'provided' => array_keys(array_filter($patterns, static fn ($pattern) => preg_match($pattern, $text))),
+            'provided' => array_values(array_unique($provided)),
             'already_asked' => array_values(array_unique($asked)),
         ];
     }
 
     private static function questions(string $draft): array
     {
-        if (!preg_match('/请问|补充|告诉|提供|发一下|粘贴|贴出|是什么|是多少|哪个|什么版本|[？?]|please (?:send|provide|share)/iu', $draft)) {
+        $fields = [];
+        foreach (preg_split('/[。；\n]|(?<=[?？!！])/u', $draft) ?: [] as $sentence) {
+            $fields = array_merge($fields, self::questionFields($sentence));
+        }
+        return array_values(array_unique($fields));
+    }
+
+    private static function questionFields(string $draft): array
+    {
+        if (!preg_match('/请问|补充|告诉|提供|发一下|粘贴|贴出|是什么|是多少|哪个|什么版本|请.{0,6}确认.{0,18}版本|[？?]|please (?:send|provide|share)/iu', $draft)) {
             return [];
         }
         return array_keys(array_filter([
-            'client' => '/客户端名|哪个客户端|什么客户端|哪款客户端|client name/iu',
-            'platform' => '/操作系统|设备系统|什么系统|系统类型|operating system/iu',
-            'version' => '/客户端版本|应用版本|软件版本|什么版本|app version/iu',
-            'error' => '/错误文字|错误提示|报错内容|完整报错|错误信息|错误码|error (?:text|message)/iu',
+            'client' => '/客户端名|(?:哪个|什么|哪款|使用的)客户端(?!版本)|客户端是(?:什么|哪)|客户端[和及]版本|软件名|client name/iu',
+            'platform' => '/操作系统(?!版本)|设备系统(?!版本)|什么系统|系统类型|operating system/iu',
+            'platform_version' => '/系统(?:及|和|的)?版本|(?:windows|ios|android)\s*版本|os version/iu',
+            'version' => '/(?:客户端(?:名称)?|应用|软件|sparkle|clash verge|quantumult x)(?:和|及|的|是什么|是哪个)?版本|app version/iu',
+            'core' => '/内核名|(?:实际|哪个|什么|选用的|使用的)内核|内核[和及]版本|core name/iu',
+            'core_version' => '/(?:内核|mihomo)(?:和|及|的)?版本|core version/iu',
+            'error' => '/错误(?:文字|提示|信息|码|原文)|报错(?:内容|文字|信息|提示|原文)|(?:完整|具体)报错|error (?:text|message)/iu',
             'stage' => '/导入.{0,15}还是.{0,15}(?:节点|连接)/u',
         ], static fn ($pattern) => preg_match($pattern, $draft)));
     }
 
-    public function isDuplicateDraft(Ticket $ticket, string $draft): bool
+    private const MISSING_QUESTIONS = [
+        'client' => '请问使用的是哪款客户端？',
+        'platform' => '请问使用的是什么系统？',
+        'platform_version' => '请问系统版本是多少？',
+        'version' => '请问客户端版本是多少？',
+        'core' => '请问实际使用的是哪个内核？',
+        'core_version' => '请问内核版本是多少？',
+        'error' => '请粘贴具体报错文字，先遮住账号、订阅链接和密码。',
+        'stage' => '是导入订阅失败，还是连接节点失败？',
+    ];
+
+    /** Drop standalone repeated requests, not diagnostic steps or security warnings. */
+    public static function trimRepeatedQuestions(string $draft, array $progress): string
+    {
+        $known = array_merge($progress['provided'], $progress['already_asked']);
+        if (!$known) {
+            return $draft;
+        }
+        $parts = preg_split('/(?<=[。！？!?；\n])/u', $draft, -1, PREG_SPLIT_NO_EMPTY) ?: [$draft];
+        $kept = [];
+        $asked = false;
+        foreach ($parts as $part) {
+            $fields = self::questionFields($part);
+            if (array_intersect($fields, $known)
+                && preg_match('/^\s*(?:\d+[、.)]\s*)?(?:请(?:问|再|您|补充|告诉|提供|发|粘贴|贴出)|麻烦|能否|请先确认|please (?:send|provide|share))/iu', $part)
+                && !preg_match('/请勿|不要|遮|密码|凭证|链接|隐私|敏感|token|uuid|检查|尝试|切换|对比/iu', $part)) {
+                $missing = array_values(array_diff($fields, $known));
+                if (!$asked && $missing) {
+                    $kept[] = self::MISSING_QUESTIONS[$missing[0]];
+                    $asked = true;
+                }
+                continue;
+            }
+            $kept[] = $part;
+            $asked = $asked || $fields !== [];
+        }
+        // Never send just a salutation after removing the sole question.
+        $remaining = trim(implode('', $kept));
+        return preg_match('/^(?:您好|你好|好的|感谢反馈|收到|谢谢|hi|hello)?[\s\pP]*$/iu', $remaining) ? $draft : $remaining;
+    }
+
+    public function isDuplicateDraft(Ticket $ticket, string $draft, ?array $analysis = null): bool
     {
         if (!$this->available()) {
             return false;
@@ -253,8 +320,8 @@ class TicketAiConversationService
         $recent = TicketMessage::where('ticket_id', $ticket->id)->latest('id')->limit(12)->get(['user_id', 'message'])
             ->map(fn ($row) => ['role' => (int) $row->user_id === (int) $ticket->user_id ? 'user' : 'assistant',
                 'content' => (string) $row->message])->all();
-        $progress = self::progress($recent, (string) $ticket->subject);
-        return !array_diff($questions, $progress['provided'], $progress['already_asked']);
+        $progress = self::progress($recent, (string) $ticket->subject, $analysis);
+        return (bool) array_intersect($questions, array_merge($progress['provided'], $progress['already_asked']));
     }
 
     public function hasImageClarification(Ticket $ticket, ?int $imageMessageId = null, ?int $beforeMessageId = null): bool

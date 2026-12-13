@@ -57,10 +57,8 @@ final class TicketAiOfficialLookupTest extends TestCase
         $this->assertStringContainsString('Fix Trojan on Windows', $result['sources'][0]['excerpt']);
         $this->assertStringNotContainsString('untrusted', json_encode($result));
         $this->assertSame($result, $lookup->search($text));
-        $reply = $lookup->controlledDraft($lookup->verifiedReply($result['sources']));
-        $this->assertStringContainsString('7.25.6', $reply);
-        $this->assertStringContainsString('不能确认', $reply);
-        $this->assertStringNotContainsString('Fix Trojan', $reply);
+        $this->assertNull($lookup->verifiedReply($result['sources']));
+        $this->assertNull($lookup->controlledDraft(['kind' => 'release', 'source' => '2dust/v2rayN', 'tag' => '7.25.6']));
         Http::assertSent(fn ($request) => $request->url() === self::RELEASE && $request->method() === 'GET'
             && $request->body() === '' && !$request->hasHeader('Authorization'));
         Http::assertSentCount(1);

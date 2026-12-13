@@ -172,7 +172,7 @@ class TicketAiAutoReplyService
             $suggestionId = isset($result['suggestion_id']) ? (int) $result['suggestion_id'] : null;
             $isClarification = true;
         }
-        if ($this->conversation->isDuplicateDraft($ticket, (string) ($result['draft'] ?? ''))) {
+        if ($this->conversation->isDuplicateDraft($ticket, (string) ($result['draft'] ?? ''), $result['image_analysis'] ?? null)) {
             $this->assistant->discardAutomationSuggestion($suggestionId, $ticketId);
             $this->conversation->recordRejected($ticket, $sourceMessage, $suggestionId, 'duplicate_reply');
             return;

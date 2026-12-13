@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Tests\Unit\Services;
 
+use App\Exceptions\TicketAiProviderException;
 use App\Models\Ticket;
 use App\Models\TicketMessage;
 use App\Models\TicketMessageAttachment;
 use App\Models\TicketAiSuggestion;
 use App\Services\TicketAiProviderClient;
+use App\Services\TicketAiRequestGate;
 use App\Services\TicketAiVisionService;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
@@ -19,6 +21,13 @@ use Tests\TestCase;
 final class TicketAiVisionServiceTest extends TestCase
 {
     use InteractsWithInMemoryDatabase;
+    use \Illuminate\Foundation\Testing\Concerns\InteractsWithTime;
+
+    protected function tearDown(): void
+    {
+        $this->travelBack();
+        parent::tearDown();
+    }
 
     protected function setUp(): void
     {
@@ -87,13 +96,42 @@ final class TicketAiVisionServiceTest extends TestCase
         $this->assertSame('vision_rate_limited', $result['analysis']['reason']);
         $this->assertSame(25, $result['completions'][0]['retry_after']);
         $this->assertSame('unverified', $vision->status($setting));
+        $this->travel(25)->seconds();
         $this->assertTrue($vision->verifySupport($setting)['supported']);
         $this->assertSame('rate_limited', $vision->verifySupport($setting, true)['reason']);
         $this->assertSame('ready', $vision->status($setting));
     }
 
+    public function test_only_one_worker_challenges_a_cold_model_and_success_is_reused_across_workers(): void
+    {
+        $provider = $this->createMock(TicketAiProviderClient::class);
+        $other = new TicketAiVisionService($provider);
+        $settings = $this->settings();
+        $provider->expects($this->once())->method('complete')->willReturnCallback(function ($options, $messages) use ($other, $settings) {
+            try {
+                $other->verifySupport($settings);
+                $this->fail('Concurrent preflight must wait');
+            } catch (\App\Exceptions\TicketAiProviderException $error) {
+                $this->assertSame('local_wait', $error->responseIssue);
+                $this->assertTrue($error->retryable());
+            }
+            return $this->completion(['code' => $this->readProbeCode($messages[1]['content'][1]['image_url']['url'])]);
+        });
+        $this->assertTrue((new TicketAiVisionService($provider))->verifySupport($settings)['supported']);
+        $this->travel(12)->hours();
+        $this->assertSame([], $other->verifySupport($settings)['completions']);
+        $this->assertSame('ready', $other->status($settings));
+    }
+
     public function test_diagnostics_use_fresh_synthetic_images_and_verify_the_second_random_code(): void
     {
+        $this->freezeTime();
+        try {
+            TicketAiRequestGate::run($this->settings(), fn () => throw new TicketAiProviderException('rate_limited', retryAfter: 35));
+            $this->fail('Expected a provider cooldown');
+        } catch (TicketAiProviderException $error) {
+            $this->assertSame('rate_limited', $error->errorCode());
+        }
         $provider = $this->createMock(TicketAiProviderClient::class);
         $calls = 0;
         $provider->expects($this->exactly(4))->method('complete')->willReturnCallback(function ($settings, $messages) use (&$calls) {
@@ -134,6 +172,13 @@ final class TicketAiVisionServiceTest extends TestCase
         $this->assertSame('vision_code_mismatch', $failed['reason']);
         $this->assertSame('unverified', $service->status($this->settings()));
         $this->assertStringNotContainsString('data:image', json_encode($failed));
+        try {
+            TicketAiRequestGate::run($this->settings(), fn () => $this->fail('Diagnostics cleared the ticket cooldown'));
+            $this->fail('Expected a local wait');
+        } catch (TicketAiProviderException $error) {
+            $this->assertSame('local_wait', $error->responseIssue);
+            $this->assertSame(35, $error->retryAfter);
+        }
     }
 
     public function test_failed_draft_image_probe_does_not_replace_a_verified_live_capability(): void

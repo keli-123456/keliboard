@@ -157,25 +157,15 @@ class TicketAiOfficialLookup
 
     public function verifiedReply(array $sources): ?array
     {
+        // A release only establishes that a tag exists. Never treat it as a support answer.
+        if (count($sources) !== 1) {
+            return null;
+        }
         foreach ($sources as $source) {
             foreach (['winsock' => 'port', 'linux-bind' => 'port', 'mihomo-config' => 'mihomo-config',
                 'sing-box-config' => 'sing-box-config', 'sing-box-tls' => 'sing-box-tls'] as $id => $kind) {
                 if ($source['url'] === self::DOCUMENTS[$id][1] && $this->supportsReply($id, $source['excerpt'])) {
                     return ['kind' => $kind, 'source' => $id];
-                }
-            }
-        }
-
-        foreach ($sources as $source) {
-            foreach (self::PROJECTS as [$label, $repo]) {
-                $prefix = 'https://github.com/' . $repo . '/releases/tag/';
-                if (!str_starts_with($source['url'], $prefix)) {
-                    continue;
-                }
-                $tag = substr($source['url'], strlen($prefix));
-                if (preg_match('/\Av?[0-9]{1,3}(?:\.[0-9]{1,3}){2}\z/', $tag)
-                    && str_starts_with($source['excerpt'], 'Published release: ' . $tag . '.')) {
-                    return ['kind' => 'release', 'source' => $repo, 'tag' => $tag];
                 }
             }
         }
@@ -205,18 +195,6 @@ class TicketAiOfficialLookup
         $kind = $proof['kind'] ?? null;
         $source = $proof['source'] ?? null;
         if (!is_string($kind) || !is_string($source)) {
-            return null;
-        }
-        if ($kind === 'release') {
-            $tag = $proof['tag'] ?? null;
-            if (!is_string($tag) || !preg_match('/\Av?[0-9]{1,3}(?:\.[0-9]{1,3}){2}\z/', $tag)) {
-                return null;
-            }
-            foreach (self::PROJECTS as [$label, $repo]) {
-                if ($source === $repo) {
-                    return "官方仓库已发布 {$label} {$tag}。仅凭发布记录不能确认当前客户端、内核和传输协议的组合兼容。请先在客户端确认实际选用的内核和版本，并贴出具体报错（不用重发已有信息）；请勿发送订阅链接或密码。\n\n官方发布记录：https://github.com/{$repo}/releases/tag/{$tag}";
-                }
-            }
             return null;
         }
         $allowed = $kind === 'port' ? ['winsock', 'linux-bind'] : [$kind];

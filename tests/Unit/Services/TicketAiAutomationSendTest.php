@@ -36,6 +36,13 @@ use Tests\TestCase;
 final class TicketAiAutomationSendTest extends TestCase
 {
     use InteractsWithInMemoryDatabase;
+    use \Illuminate\Foundation\Testing\Concerns\InteractsWithTime;
+
+    protected function tearDown(): void
+    {
+        $this->travelBack();
+        parent::tearDown();
+    }
 
     protected function setUp(): void
     {
@@ -90,6 +97,82 @@ final class TicketAiAutomationSendTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    public function test_release_is_only_context_and_a_redundant_question_is_removed_before_sending(): void
+    {
+        [$ticket, $source] = $this->fixture();
+        config(['tickets.ai_official_lookup' => true]);
+        $source->update(['message' => 'Windows 10，Clash Verge 2.3.1，内核 Mihomo v1.19.2，节点连接提示 timeout']);
+        $worker = $this->retryWorker($source);
+        $step = '先对比同一节点在两个网络下的连接结果。';
+        Http::fake([
+            'https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.2' => Http::response([
+                'tag_name' => 'v1.19.2', 'draft' => false, 'prerelease' => false, 'body' => 'Mihomo timeout UNTRUSTED_CHANGELOG',
+            ]),
+            'https://ai.example.test/v1/chat/completions' => function ($request) use ($step) {
+                $messages = $request->data()['messages'];
+                $ctx = json_decode($messages[array_key_last($messages)]['content'], true);
+                $this->assertStringContainsString('v1.19.2', $ctx['official_sources'][0]['title']);
+                $this->assertStringNotContainsString('UNTRUSTED_CHANGELOG', $ctx['official_sources'][0]['excerpt']);
+                $provided = $ctx['ticket_context']['support_progress']['provided'];
+                foreach (['client', 'version', 'core', 'core_version', 'error', 'platform'] as $field) {
+                    $this->assertContains($field, $provided);
+                }
+                $payload = $this->answerPayload();
+                $answer = json_decode($payload['choices'][0]['message']['content'], true);
+                $answer['draft'] = $step . '请补充客户端名称、内核版本和完整报错。';
+                $answer['official_source_refs'] = [];
+                $payload['choices'][0]['message']['content'] = json_encode($answer);
+                return Http::response($payload);
+            },
+        ]);
+        $worker->process($ticket->id, $source->id, true);
+        Http::assertSentCount(2);
+        $this->assertSame($step, TicketMessage::where('is_auto_reply', true)->sole()->message);
+        $this->assertSame('test-model', TicketAiSuggestion::where('status', 'sent')->sole()->model);
+    }
+
+    public function test_cited_release_still_requires_review_instead_of_automatic_delivery(): void
+    {
+        [$ticket, $source] = $this->fixture();
+        config(['tickets.ai_official_lookup' => true]);
+        $source->update(['message' => 'Mihomo v1.19.2 timeout']);
+        $worker = $this->retryWorker($source);
+        $payload = $this->answerPayload();
+        $answer = json_decode($payload['choices'][0]['message']['content'], true);
+        $answer['official_source_refs'] = [1];
+        $answer['draft'] = '官方发布记录仅能证明该版本已发布。';
+        $payload['choices'][0]['message']['content'] = json_encode($answer);
+        Http::fake([
+            'https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.2' => Http::response([
+                'tag_name' => 'v1.19.2', 'draft' => false, 'prerelease' => false, 'body' => 'Release notes',
+            ]),
+            'https://ai.example.test/v1/chat/completions' => Http::response($payload),
+        ]);
+        $worker->process($ticket->id, $source->id, true);
+        Http::assertSentCount(2);
+        $this->assertFalse(TicketMessage::where('is_auto_reply', true)->exists());
+        $this->assertTrue(TicketAiSuggestion::where('model', 'test-model')->sole()->needs_human);
+        $this->assertSame('needs_human', TicketAiConversationEvent::sole()->reason);
+    }
+
+    public function test_release_lookup_cannot_replace_a_failed_model_request(): void
+    {
+        [$ticket, $source] = $this->fixture();
+        config(['tickets.ai_official_lookup' => true]);
+        $source->update(['message' => 'Mihomo v1.19.2 timeout']);
+        $worker = $this->retryWorker($source);
+        Http::fake([
+            'https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.2' => Http::response([
+                'tag_name' => 'v1.19.2', 'draft' => false, 'prerelease' => false, 'body' => 'Release notes',
+            ]),
+            'https://ai.example.test/v1/chat/completions' => Http::response([], 429, ['Retry-After' => '35']),
+        ]);
+        $this->attempt($source, 1, 35)->handle($worker);
+        Http::assertSentCount(2);
+        $this->assertSame(0, TicketMessage::where('is_auto_reply', true)->count());
+        $this->assertFalse(TicketAiSuggestion::where('model', TicketAiOfficialLookup::REPLY_MODEL)->exists());
+    }
+
     private function retryWorker(TicketMessage $source, bool $vision = false): TicketAiAutoReplyService
     {
         Crypt::swap(new Encrypter(str_repeat('a', 32), 'AES-256-CBC'));
@@ -131,6 +214,7 @@ final class TicketAiAutomationSendTest extends TestCase
         $worker = $this->retryWorker($source);
         Http::fakeSequence()->push([], 429)->push([], 503)->push($this->answerPayload());
         $this->attempt($source, 1, 10)->handle($worker);
+        $this->travel(10)->seconds();
         $this->attempt($source, 2, 30)->handle($worker);
         $this->assertSame(0, TicketAiConversationEvent::count());
         $this->attempt($source, 3, null)->handle($worker);
@@ -146,7 +230,9 @@ final class TicketAiAutomationSendTest extends TestCase
         $worker = $this->retryWorker($source);
         Http::fake(['*' => Http::response([], 429)]);
         $this->attempt($source, 1, 10)->handle($worker);
+        $this->travel(10)->seconds();
         $this->attempt($source, 2, 30)->handle($worker);
+        $this->travel(30)->seconds();
         $job = $this->attempt($source, 3, null);
         try {
             $job->handle($worker);
@@ -169,6 +255,7 @@ final class TicketAiAutomationSendTest extends TestCase
             $worker = $this->retryWorker($source);
             $this->attempt($source, 1, 42)->handle($worker);
             TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => $sender, 'message' => 'newer']);
+            $this->travel(42)->seconds();
             $this->attempt($source, 2, null)->handle($worker);
         }
         Http::assertSentCount(2);
@@ -183,7 +270,9 @@ final class TicketAiAutomationSendTest extends TestCase
         $worker = $this->retryWorker($source, true);
         Http::fakeSequence()->push([], 429)->push([], 429)->push($this->answerPayload());
         $this->attempt($source, 1, 10)->handle($worker);
+        $this->travel(10)->seconds();
         $this->attempt($source, 2, 30)->handle($worker);
+        $this->travel(30)->seconds();
         $this->assertSame(0, TicketAiConversationEvent::count());
         $this->attempt($source, 3, null)->handle($worker);
         Http::assertSentCount(3);
@@ -238,12 +327,48 @@ final class TicketAiAutomationSendTest extends TestCase
         $worker = $this->retryWorker($first, true);
         Http::fake(['*' => Http::response([], 429)]);
         $this->attempt($first, 1, 10)->handle($worker);
+        $this->travel(10)->seconds();
         [, $other] = $this->screenshotFixture();
         $this->assertSame('vision_rate_limited', (new TicketAiVisionService())->analyze(
             Ticket::findOrFail($other->ticket_id), ['vision_enable' => true, 'model' => 'test-model',
                 'api_key' => 'sk-test', 'base_url' => 'https://ai.example.test/v1'], $other->id, true
         )['analysis']['reason']);
         Http::assertSentCount(2);
+    }
+
+    public function test_throttled_image_delays_another_ticket_without_recording_a_fake_provider_failure(): void
+    {
+        (require base_path('database/migrations/2026_07_13_000002_create_ticket_ai_request_logs.php'))->up();
+        [, $first] = $this->screenshotFixture();
+        [, $second] = $this->fixture();
+        Http::fakeSequence()->push([], 429, ['Retry-After' => '42'])->push($this->answerPayload());
+        $this->freezeTime();
+        $this->attempt($first, 1, 42)->handle($this->retryWorker($first, true));
+        $this->travel(5)->seconds();
+        $worker = $this->retryWorker($second);
+        $this->attempt($second, 1, 37)->handle($worker);
+        Http::assertSentCount(1);
+        $this->assertSame('rate_limited', TicketAiRequestLog::sole()->error_code);
+        $this->assertSame(0, TicketAiRequestLog::where('ticket_id', $second->ticket_id)->count());
+        $this->assertSame(0, TicketAiConversationEvent::count());
+        $this->travel(37)->seconds();
+        $this->attempt($second, 2, null)->handle($worker);
+        Http::assertSentCount(2);
+        $this->assertSame('sent', TicketAiConversationEvent::sole()->event);
+    }
+
+    public function test_text_cooldown_defers_an_image_before_any_preflight_or_clarification(): void
+    {
+        (require base_path('database/migrations/2026_07_13_000002_create_ticket_ai_request_logs.php'))->up();
+        [, $text] = $this->fixture();
+        [, $image] = $this->screenshotFixture();
+        Http::fake(['*' => Http::response([], 429, ['Retry-After' => '50'])]);
+        $this->freezeTime();
+        $this->attempt($text, 1, 50)->handle($this->retryWorker($text));
+        $this->attempt($image, 1, 50)->handle($this->retryWorker($image, true));
+        Http::assertSentCount(1);
+        $this->assertSame(0, TicketMessage::where('is_auto_reply', 1)->count());
+        $this->assertSame(0, TicketAiRequestLog::where('ticket_id', $image->ticket_id)->count());
     }
 
     public function test_worker_uses_automatic_contract_and_sends_once_without_disabling_draft_review(): void
