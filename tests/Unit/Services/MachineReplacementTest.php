@@ -157,9 +157,12 @@ class MachineReplacementTest extends TestCase
                     'status' => 'running', 'ipv4' => ['8.8.4.4'], 'ipv6' => ''];
                 return Http::response($this->remote);
             }
-            if (str_contains($request->url(), '/regions/')) return Http::response(['id' => 'sg-sin-2', 'status' => 'ok', 'capabilities' => ['Metadata']]);
-            if (str_contains($request->url(), '/images/')) return Http::response(['id' => 'linode/debian12', 'status' => 'available', 'deprecated' => false, 'capabilities' => ['cloud-init']]);
-            if (str_contains($request->url(), '/linode/types/')) return Http::response(['id' => 'g6-standard-4', 'class' => 'standard', 'price' => ['monthly' => $price], 'region_prices' => []]);
+            $path = parse_url($request->url(), PHP_URL_PATH);
+            $rows = \Tests\Support\LinodeCatalogFixture::rows($path);
+            if ($rows !== null) {
+                if ($path === '/v4/linode/types') $rows[0]['price'] = ['monthly'=>$price];
+                return Http::response(['data'=>$rows,'pages'=>1,'results'=>count($rows)]);
+            }
             if (str_contains($request->url(), '/account/settings')) { if ($preflight) $preflight(); return Http::response(['backups_enabled' => false]); }
             if (str_contains($request->url(), '/instances/987')) return Http::response($this->remote);
             if (str_contains($request->url(), '/linode/instances?')) return Http::response(['data' => [], 'pages' => 1]);

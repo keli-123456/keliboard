@@ -46,6 +46,8 @@ class MachineProviderGroupsTest extends TestCase
     private ?string $fault = null;
     private bool $childCredentialRetry = false;
     private bool $replenishCredential = false;
+    private bool $preflightRejected = false;
+    private bool $legacyPreflight = false;
     private bool $unreachableChild = false;
     private bool $stopDuringCleanup = false;
 
@@ -146,7 +148,7 @@ class MachineProviderGroupsTest extends TestCase
         $backup = $provider === 'linode' ? $this->second : $this->account($provider);
         $backup->fill(['credentials' => ['api_token' => 'catalog-fixture-backup']])->save();
         $this->fault = 'primary_'.$status;
-        if ($status === 403) {
+        if (in_array($status, [403,422], true)) {
             $catalog = $this->catalog($provider,true);
             self::assertSame($backup->id,$catalog['source_account_id']);
             self::assertNotEmpty($catalog['images']);
@@ -161,7 +163,7 @@ class MachineProviderGroupsTest extends TestCase
     public static function catalogCredentialFailures(): iterable
     {
         foreach (['linode','digitalocean','vultr'] as $provider)
-            foreach ([403,429,503] as $status) yield "$provider-$status" => [$provider,$status];
+            foreach ([403,422,429,503] as $status) yield "$provider-$status" => [$provider,$status];
     }
 
     public function test_catalog_skips_a_token_alias_and_never_uses_another_group(): void
@@ -366,6 +368,8 @@ class MachineProviderGroupsTest extends TestCase
     }
 
     public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set'],
+        'first member resumes after a preflight 422'=>['first_preflight_422'],
+        'first member never rotates after a create 422'=>['first_create_422'],
         'first failure confirmed while disabled then retry'=>['first_cleanup'],
         'pool_planned_inherited_cleanup'=>['member_a_set',false,false,true,true,'aliyun',false,true],
         'admin stops child during cleanup'=>['member_a_set',false,false,true,true,'aliyun',false,true,true],
@@ -374,6 +378,8 @@ class MachineProviderGroupsTest extends TestCase
         'planned child retries a proven absent droplet'=>['member_a_set',false,false,false,true,'aliyun',true],
         'automatic child retries a proven absent droplet with one candidate slot'=>['member_a_set',false,false,false,false,'aliyun',true],
         'automatic child sleeps then resumes with a replenished group'=>['member_a_set',false,false,false,false,'aliyun',true,false,false,true],
+        'automatic child resumes after a preflight 422 with a new token'=>['member_a_set',false,false,false,false,'aliyun',true,false,false,true,'attached'],
+        'automatic child resumes a released legacy preflight 422 without a second create'=>['member_a_set',false,false,false,false,'aliyun',true,false,false,true,'released'],
         'planned child with automation enabled and inherited DNS slots'=>['member_a_set',false,false,true,true],
         'rotate inherited member with explicit dual-stack slots'=>['member_a_set',true],
         'first publication into existing dual-stack layout'=>['member_a_set',false,true],
@@ -381,8 +387,10 @@ class MachineProviderGroupsTest extends TestCase
         'first publication with only the enrolled anchor'=>['member_a_set',false,true,true]]; }
 
     #[DataProvider('firstScans')]
-    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun',bool $retryCredential=false,bool $cleanup=false,bool $stopDuringCleanup=false,bool $replenish=false): void
+    public function test_auto_scan_bootstraps_a_preexisting_child_without_a_failed_source(string $scenario,bool $paired=false,bool $firstInLayout=false,bool $onlyAnchor=false,bool $manual=false,string $dnsProvider='aliyun',bool $retryCredential=false,bool $cleanup=false,bool $stopDuringCleanup=false,bool $replenish=false,string $preflight=''): void
     {
+        $this->preflightRejected = $preflight !== '';
+        $this->legacyPreflight = $preflight === 'released';
         $this->unreachableChild = $cleanup;
         $this->stopDuringCleanup = $stopDuringCleanup;
         if (!$manual && ($cleanup || $retryCredential)) {
@@ -394,7 +402,7 @@ class MachineProviderGroupsTest extends TestCase
             Schema::table('v2_server', fn (Blueprint $t) => $t->string('host')->nullable());
         }
         if ($cleanup) config(['app.key'=>str_repeat('a',32)]);
-        $this->childCredentialRetry = $retryCredential;
+        $this->childCredentialRetry = $retryCredential && !$this->preflightRejected;
         $this->replenishCredential = $replenish;
         if ($retryCredential && !$replenish) $this->account('digitalocean')->update(['credentials'=>['api_token'=>'child-fixture-backup']]);
         if ($scenario === 'member_a_set')
@@ -437,7 +445,7 @@ class MachineProviderGroupsTest extends TestCase
             $request['policy']['daily_limit'] = 3;
             config(['app.key'=>str_repeat('z',32)]);
         }
-        if ($cleanup || $retryCredential) $request['policy']['daily_limit'] = 1;
+        if ($cleanup || $retryCredential || $scenario === 'first_preflight_422') $request['policy']['daily_limit'] = 1;
         $child = $registry->addSourceMember($request, $this->admin->id, true)['pending_members'][0];
         foreach (['2026_11_06_050000_create_machine_acceptance_tables', '2026_06_12_000002_create_v2_server_machine_release_table',
             '2026_07_14_000001_add_binary_sha256_to_server_machine_release'] as $name)
@@ -467,7 +475,12 @@ class MachineProviderGroupsTest extends TestCase
         $provider = $this->getMockBuilder(DigitalOceanProvisionClient::class)->onlyMethods(['preflight','create','instance','reconcile'])->getMock();
         app()->instance(DigitalOceanProvisionClient::class, $provider);
         $seen = 0; $remote = ['external_id' => '789', 'provider_created_at' => '2026-01-02T00:00:00Z', 'public_ips' => ['8.8.8.8'], 'status' => 'running'];
-        $provider->method('preflight')->willReturnCallback(function () use ($auto, $scenario) {
+        $preflights = 0;
+        $provider->method('preflight')->willReturnCallback(function () use ($auto, $scenario, &$preflights) {
+            $preflights++;
+            if ($scenario === 'first_preflight_422' && $preflights === 1)
+                throw new \App\Services\ServerMachine\Cloud\CloudRequestFailure(
+                    app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('digitalocean','GET',422));
             if ($scenario === 'disabled_during_preflight' && (int) (clone $auto)->value('generation') === 1)
                 $auto->update(['enabled' => false, 'generation' => 2]);
             if ($scenario === 'lost_lock') {
@@ -481,6 +494,8 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame(['sgp1','s-1vcpu-2gb','debian-12-x64'], [$request['region'],$request['size'],$request['image']]);
             self::assertSame($scenario !== 'member_a_set' || $manual,$request['ipv6']);
             $seen++; if ($scenario === 'lost_receipt') throw new CloudException('outcome_uncertain');
+            if ($scenario === 'first_create_422') throw new \App\Services\ServerMachine\Cloud\CloudRequestFailure(
+                app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('digitalocean','POST',422));
             return $seen === 1 ? $remote : ['external_id'=>'791','public_ips'=>['8.8.8.9']] + $remote;
         });
         $provider->method('reconcile')->willReturn($remote); $provider->method('instance')->willReturn($remote);
@@ -489,6 +504,26 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame($release->id, Task::query()->sole()->payload['agent_release']['id']);
         $task = Task::query()->sole();
         self::assertSame($child['id'], $task->payload['pending_source']['id']);
+        if (in_array($scenario,['first_preflight_422','first_create_422'],true)) {
+            $posted = $scenario === 'first_create_422';
+            self::assertSame($posted, $task->dispatched_at !== null);
+            self::assertSame($posted ? 'needs_review' : 'failed',$task->status);
+            self::assertSame((int)$posted, Task::query()->creationAttempts()->count());
+            $this->account('digitalocean'); // Duplicate token invalidates the catalog, but cannot wake the task.
+            $reads = Http::recorded()->count();
+            $tick(); $tick();
+            self::assertSame($reads,Http::recorded()->count());
+            self::assertSame(1,$preflights);
+            self::assertSame(1,Task::count());
+            $next = $this->account('digitalocean');
+            $next->update(['credentials'=>['api_token'=>'new-first-test-key']]);
+            $tick(); $tick();
+            self::assertSame(1,$seen);
+            self::assertSame($posted ? 1 : 2,Task::count());
+            self::assertSame($posted ? $task->account_id : $next->id,Task::whereNotNull('dispatched_at')->sole()->account_id);
+            self::assertSame($posted ? 1 : 2,$preflights);
+            return;
+        }
         if ($scenario === 'disabled_during_preflight') {
             self::assertNull($task->dispatched_at); self::assertSame(0, $seen);
             $tick(2); self::assertSame(0, $seen);
@@ -1135,7 +1170,12 @@ class MachineProviderGroupsTest extends TestCase
         if ($manual) $remote['public_ips'][]='2606:4700::1115';
         $creates=0; $credentials=[];
         $preflights=0;
-        $provider->method('preflight')->willReturnCallback(function () use (&$preflights) { $preflights++; });
+        $provider->method('preflight')->willReturnCallback(function () use (&$preflights) {
+            $preflights++;
+            if ($this->preflightRejected && $preflights === 1)
+                throw new \App\Services\ServerMachine\Cloud\CloudRequestFailure(
+                    app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('digitalocean','GET',422));
+        });
         $provider->method('create')->willReturnCallback(function ($account,$request,$since) use (&$creates,&$credentials) {
             self::assertTrue(MachineFailoverOperatorPermit::allowsCreate($account,$request,$since));
             self::assertFalse(MachineFailoverOperatorPermit::allowsCreate($account,$request,$since));
@@ -1273,6 +1313,58 @@ class MachineProviderGroupsTest extends TestCase
             };
         }
         $dns=DB::table('v2_machine_failover_dns_slot')->get()->toArray(); $scan();
+        if ($this->preflightRejected) {
+            (require base_path('database/migrations/2026_12_10_120000_add_failover_member_credential_wait.php'))->up();
+            $failed=Task::query()->findOrFail($member->fresh()->auto_task_id);
+            self::assertNull($failed->dispatched_at);
+            self::assertSame('failed',$failed->status);
+            self::assertSame('preflight',$failed->evidence['credential_failure_operation']);
+            self::assertSame('request_rejected',$failed->evidence['credential_failure']['kind']);
+            self::assertFalse(\App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::proven($failed));
+            if ($this->legacyPreflight) {
+                // Before the fix a failed preflight released the member but kept the request key.
+                $member->fresh()->update(['auto_task_id'=>null]);
+            }
+            $n=Task::count();
+            $this->account('digitalocean');
+            $scan(); $scan(); $scan();
+            self::assertSame(0,$creates);
+            self::assertSame(1,$preflights);
+            self::assertSame($n,Task::count());
+            self::assertNull($member->fresh()->auto_task_id);
+            self::assertSame($failed->id,$member->fresh()->credential_wait_task_id);
+            self::assertSame('waiting_for_credential',DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->value('blocker'));
+            $new = $this->account('digitalocean');
+            $new->update(['credentials'=>['api_token'=>'new-digitalocean-test-key']]);
+            $saved = $private;
+            DB::beginTransaction();
+            try {
+                $autoState = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service);
+                $autoState->update(['enabled'=>false]);
+                $execute();
+                self::assertSame($failed->id,$member->fresh()->credential_wait_task_id);
+                $autoState->update(['enabled'=>true]);
+                $publish($packet($source->installation_id,$source->ip,$now-2,true));
+                $scan();
+                self::assertNull($member->fresh()->credential_wait_task_id);
+                self::assertSame($n,Task::count());
+                self::assertSame(1,$preflights);
+                self::assertSame(0,$creates);
+            } finally { DB::rollBack(); $private = $saved; }
+            $scan();
+            self::assertSame([$new->id],$credentials,json_encode(DB::table(MachineFailoverServiceAuto::TABLE)->pluck('blocker')));
+            self::assertSame(2,$preflights);
+            self::assertSame($n+1,Task::count());
+            self::assertNull($member->fresh()->credential_wait_task_id);
+            $restarted=Task::findOrFail($member->fresh()->auto_task_id);
+            self::assertSame($failed->id,$restarted->payload['pending_source']['credential_resume_after']);
+            self::assertNotNull($restarted->dispatched_at);
+            self::assertSame('outcome_unknown',$restarted->status);
+            $scan(); $scan();
+            self::assertSame(1,$creates);
+            self::assertSame($n+1,Task::count());
+            self::assertEquals($dns,DB::table('v2_machine_failover_dns_slot')->get()->toArray());
+        }
         self::assertSame(1,$creates, json_encode([DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->value('blocker'),
             DB::table('v2_machine_provision_task')->pluck('reason'),DB::table('v2_machine_failover_observation')->get(['state','reason','consecutive_failures'])]));
         $task=Task::query()->findOrFail($member->fresh()->auto_task_id);
@@ -1615,7 +1707,7 @@ class MachineProviderGroupsTest extends TestCase
         $last=\App\Models\MachineFailoverObservation::query()->where('policy_id',$policy->id)->latest('id')->firstOrFail();
         self::assertSame([$new,'healthy',0],[$last->installation_id,$last->state,$last->consecutive_failures]);
         self::assertSame($oldSibling,$private[$sibling->installation_id]); self::assertEquals($dns,DB::table('v2_machine_failover_dns_slot')->get()->toArray());
-        self::assertSame($expectedCreates,$creates); self::assertSame(2+$expectedCreates,Task::query()->count()); Http::assertNotSent(fn ($request)=>$request->method()!=='GET');
+        self::assertSame($expectedCreates,$creates); self::assertSame(2+$expectedCreates+(int)$this->preflightRejected,Task::query()->count()); Http::assertNotSent(fn ($request)=>$request->method()!=='GET');
     }
 
     private function verifyChildRetirement(Task $task, $source, $sibling, array &$rows, $held): void
@@ -1815,23 +1907,114 @@ class MachineProviderGroupsTest extends TestCase
     public static function credentialWaitReasons(): array
     {
         return [
-            'revoked token'=>[401,'waiting_for_credential'],
-            'insufficient token permissions'=>[403,'waiting_for_credential'],
-            'unclassified preflight refusal'=>[422,'credential_group_exhausted'],
-            'rate limit'=>[429,'credential_group_exhausted'],
-            'provider outage'=>[503,'credential_group_exhausted'],
+            'revoked token'=>[401,'waiting_for_credential','auth_invalid'],
+            'insufficient token permissions'=>[403,'waiting_for_credential','permission_denied'],
+            'unclassified preflight refusal'=>[422,'credential_group_exhausted','request_rejected'],
+            'invalid size'=>[422,'credential_group_exhausted','template_invalid',['errors'=>[['field'=>'type','reason'=>'invalid size']]]],
+            'rate limit'=>[429,'credential_group_exhausted','rate_limited'],
+            'provider outage'=>[503,'credential_group_exhausted','provider_unavailable'],
         ];
     }
 
     #[DataProvider('credentialWaitReasons')]
-    public function test_only_confirmed_credential_refusals_are_reported_as_waiting_for_a_token(int $status,string $expected): void
+    public function test_only_confirmed_credential_refusals_are_reported_as_waiting_for_a_token(int $status,string $expected,string $kind,?array $body=null): void
     {
         $policy = $this->policy();
         (require base_path('database/migrations/2026_11_07_160000_create_machine_credential_health.php'))->up();
-        $decision = app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('linode','GET',$status);
-        app(\App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth::class)->record($this->linode,
-            new \App\Services\ServerMachine\Cloud\CloudRequestFailure($decision),'preflight','fixture',$policy->only(['region','size','image']));
+        $decision = app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('linode','GET',$status,$body);
+        $health = app(\App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth::class);
+        $plan = $policy->only(['region','size','image']);
+        $health->record($this->linode, new \App\Services\ServerMachine\Cloud\CloudRequestFailure($decision),'preflight','fixture',$plan);
         $this->code($expected,fn () => app(MachineFailoverCredentials::class)->selection($policy,describeCredentialWait:true));
+        self::assertSame([['kind'=>$kind,'operation'=>'preflight','http_status'=>$status]], $health->groupBlockers($this->group->id,'linode',$plan));
+        self::assertSame([], $health->groupBlockers($this->group->id,'digitalocean',$plan));
+        if ($status === 422) self::assertSame([], $health->groupBlockers($this->group->id,'linode',['region'=>'other'] + $plan));
+        $this->second->update(['credentials'=>['api_token'=>'independent-token']]);
+        $isolated = in_array($kind,['auth_invalid','permission_denied','request_rejected'],true);
+        self::assertSame($isolated,$health->status($this->second,$plan)['eligible']);
+        self::assertSame($isolated,$health->groupBlockers($this->group->id,'linode',$plan) === []);
+        DB::table('v2_machine_credential_health')->update($status === 429 || $status === 503 ? ['blocked_until'=>time()-1] : ['cleared_at'=>time()]);
+        self::assertSame([], $health->groupBlockers($this->group->id,'linode',$plan));
+        self::assertSame(0,Task::count());
+    }
+
+    public function test_digitalocean_preflight_refusal_only_appears_on_1231_without_secrets_or_another_cloud_read(): void
+    {
+        $source = $this->policy();
+        foreach (['2026_11_07_160000_create_machine_credential_health','2026_11_07_140000_create_machine_failover_services',
+            '2026_12_03_000001_create_machine_failover_service_auto','2026_12_03_000003_add_machine_failover_check_timing',
+            '2026_12_03_230000_scope_failover_members_to_independent_policies'] as $file)
+            (require base_path('database/migrations/'.$file.'.php'))->up();
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $service = $registry->save(['name'=>'123','members'=>[['policy_id'=>$source->id,'policy_revision'=>$source->revision,
+            'enabled'=>true,'priority'=>1,'name'=>'123']]], $this->admin->id);
+        $plan = ['region'=>'sgp1','size'=>'s-1vcpu-2gb','image'=>'debian-12-x64'];
+        $child = $source->replicate();
+        $child->fill($plan + ['name'=>'1231','slot'=>'child-1231','provider'=>'digitalocean'])->save();
+        DB::table('v2_machine_failover_member')->insert(['service_id'=>$service['id'],'policy_id'=>$child->id,
+            'policy_revision'=>$child->revision,'machine_id'=>$source->machine_id,'priority'=>2,'name'=>'1231',
+            'created_at'=>time(),'updated_at'=>time()]);
+        DB::table(MachineFailoverServiceAuto::TABLE)->update(['enabled'=>true,'blocker'=>'credential_group_exhausted']);
+        $account = Account::query()->where('provider','digitalocean')->firstOrFail();
+        $health = app(\App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth::class);
+        $decision = app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('digitalocean','GET',422,
+            ['message'=>'raw-provider-message']);
+        $health->record($account,new \App\Services\ServerMachine\Cloud\CloudRequestFailure($decision),'preflight','case-1231',$plan);
+        $reads = Http::recorded()->count();
+        $result = $registry->overview($service['id']);
+        [$first,$second] = $result['services'][0]['members'];
+        self::assertArrayNotHasKey('credential_blockers',$first);
+        self::assertSame('1231',$second['name']);
+        self::assertSame([['kind'=>'request_rejected','operation'=>'preflight','http_status'=>422]],$second['credential_blockers']);
+        foreach (['synthetic-never-output-secret','raw-provider-message',$health->credentialKey($account)] as $secret)
+            self::assertStringNotContainsString($secret,json_encode($result,JSON_THROW_ON_ERROR));
+        $same = $this->account('digitalocean');
+        self::assertFalse($health->status($same,$plan)['eligible']);
+        self::assertTrue($health->status($same,['region'=>'ams3'] + $plan)['eligible']);
+        $other = $this->account('digitalocean');
+        $other->update(['credentials'=>['api_token'=>'another-key'],
+            'group_id'=>app(MachineCloudGroupService::class)->save(['name'=>'Independent group'])->id]);
+        self::assertTrue($health->status($other,$plan)['eligible']);
+        self::assertSame([],$health->groupBlockers($other->group_id,'digitalocean',$plan));
+        $same->update(['revision'=>2,'credentials'=>['api_token'=>'new-key']]);
+        self::assertSame($same->id,app(MachineFailoverCredentials::class)->selection($child,describeCredentialWait:true)['account_id']);
+        self::assertArrayNotHasKey('credential_blockers',$registry->overview($service['id'])['services'][0]['members'][1]);
+        self::assertFalse($health->status($account,$plan)['eligible']);
+        self::assertSame($reads,Http::recorded()->count());
+        self::assertSame(0,Task::count());
+    }
+
+    public function test_credential_diagnosis_is_scoped_to_the_expanded_blocked_service_and_current_tokens(): void
+    {
+        $policy = $this->policy();
+        foreach (['2026_11_07_160000_create_machine_credential_health','2026_11_07_140000_create_machine_failover_services',
+            '2026_12_03_000001_create_machine_failover_service_auto','2026_12_03_000003_add_machine_failover_check_timing'] as $file)
+            (require base_path('database/migrations/'.$file.'.php'))->up();
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $service = $registry->save(['name'=>'123','members'=>[['policy_id'=>$policy->id,'policy_revision'=>$policy->revision,
+            'enabled'=>true,'priority'=>1,'name'=>'1231']]], $this->admin->id);
+        $auto = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service['id']);
+        $auto->update(['enabled'=>true,'blocker'=>'waiting_for_credential']);
+        $view = fn (?int $id) => $registry->overview($id)['services'][0]['members'][0];
+        $this->second->update(['credentials'=>['api_token'=>'alternate-test-token']]);
+        $record = function (Account $account, int $status) {
+            $decision = app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('linode','GET',$status);
+            app(\App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth::class)->record($account,
+                new \App\Services\ServerMachine\Cloud\CloudRequestFailure($decision),'preflight','test-'.$status);
+        };
+        $record($this->linode,401);
+        $id = $service['id'];
+        self::assertArrayNotHasKey('credential_blockers',$view($id));
+        $record($this->second,403);
+        self::assertArrayNotHasKey('credential_blockers',$view(null));
+        self::assertEqualsCanonicalizing(['permission_denied','auth_invalid'],array_column($view($id)['credential_blockers'],'kind'));
+        $auto->update(['enabled'=>false]);
+        self::assertArrayNotHasKey('credential_blockers',$view($id));
+        $auto->update(['enabled'=>true,'blocker'=>'replacement_cooldown']);
+        self::assertArrayNotHasKey('credential_blockers',$view($id));
+        $auto->update(['blocker'=>'credential_group_exhausted']);
+        $this->second->update(['credentials'=>['api_token'=>'replenished-test-token']]);
+        self::assertArrayNotHasKey('credential_blockers',$view($id));
         self::assertSame(0,Task::count());
     }
     private function code(string $expected, callable $work): void
@@ -2027,6 +2210,27 @@ class MachineProviderGroupsTest extends TestCase
         $this->code('credential_group_exhausted', fn () => $credentials->selection($policy));
         $empty = app(MachineCloudGroupService::class)->save(['name' => 'Empty']);
         $this->code('credential_group_empty', fn () => $credentials->pool($empty->id, 'linode'));
+    }
+
+    public function test_preflight_refusal_leaves_the_same_creation_budget_for_selection_and_rotation(): void
+    {
+        $policy = $this->policy();
+        $policy->daily_limit = 1;
+        $this->second->update(['credentials'=>['api_token'=>'new-test-token']]);
+        (require base_path('database/migrations/2026_11_07_160000_create_machine_credential_health.php'))->up();
+        $credentials = app(MachineFailoverCredentials::class);
+        $plan = $credentials->selection($policy) + $policy->only(['region','size','image']);
+        $failure = app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('linode','GET',401);
+        $task = $this->history($policy,$this->linode);
+        $task->update(['payload'=>['plan'=>$plan],'reason'=>'provider_forbidden',
+            'evidence'=>['credential_failure'=>$failure,'credential_failure_operation'=>'preflight']]);
+        app(\App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth::class)->record($this->linode,
+            new \App\Services\ServerMachine\Cloud\CloudRequestFailure($failure),'preflight',$task->id,$plan);
+        self::assertSame($this->second->id,$credentials->selection($policy)['account_id']);
+        self::assertSame($this->second->id,$credentials->rotationPlan($policy,$task,$failure)['next_account_id']);
+        $task->update(['dispatched_at'=>time()]);
+        $this->code('credential_group_daily_budget',fn () => $credentials->selection($policy));
+        self::assertNull($credentials->rotationPlan($policy,$task,$failure)['next_account_id']);
     }
 
     public function test_group_cannot_multiply_the_policy_daily_budget_across_tokens(): void

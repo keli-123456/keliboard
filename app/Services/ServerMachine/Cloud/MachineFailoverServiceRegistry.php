@@ -80,9 +80,15 @@ class MachineFailoverServiceRegistry
         $auto = $result['service_auto_available'] ? DB::table(MachineFailoverServiceAuto::TABLE)
             ->whereIn('service_id', $services->modelKeys())->get()->keyBy('service_id') : collect();
         $alerts = $timing ? $this->collectionAlerts($auto->where('enabled', true)->keys()->all()) : [];
-        $result['services'] = $services->map(fn ($service) => $this->present($service, $timing && $service->id === $monitorService) + ['activity' => $activity[$service->id] ?? null,
-            'collection_interrupted' => isset($alerts[$service->id]),
-            'automatic' => MachineFailoverServiceAuto::present($auto->get($service->id), $timing)])->all();
+        $result['services'] = $services->map(function ($service) use ($auto, $timing, $monitorService, $activity, $alerts) {
+            $scan = $auto->get($service->id);
+            $automatic = MachineFailoverServiceAuto::present($scan, $timing);
+            $diagnose = $automatic['enabled'] && $scan->service_revision === $service->revision
+                && in_array($automatic['blocker'], ['credential_group_exhausted', 'waiting_for_credential'], true);
+            return $this->present($service, $timing && $service->id === $monitorService, $diagnose)
+                + ['activity' => $activity[$service->id] ?? null, 'collection_interrupted' => isset($alerts[$service->id]),
+                    'automatic' => $automatic];
+        })->all();
         $result['server_time'] = now()->timestamp;
         return $result;
     }
@@ -102,7 +108,7 @@ class MachineFailoverServiceRegistry
             ->join('v2_machine_failover_observation as last_sample', 'last_sample.id', '=', 'samples.latest_id')
             ->where('last_sample.valid_until', '<', now()->timestamp)->pluck('samples.service_id')->flip()->all();
     }
-    public function present(Service $service, bool $monitor = false): array
+    public function present(Service $service, bool $monitor = false, bool $diagnoseCredentials = false): array
     {
         $members = Member::query()->where('service_id', $service->id)->orderBy('priority')->orderBy('id')->get();
         $policies = Policy::query()->whereIn('id', $members->pluck('policy_id'))->get()->keyBy('id');
@@ -128,7 +134,7 @@ class MachineFailoverServiceRegistry
         }
         return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => Schema::hasTable('v2_machine_failover_dns_set') ? \App\Models\MachineFailoverDnsSet::query()->where('service_id', $service->id)->count() : 0,
-            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval) {
+            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval, $diagnoseCredentials) {
                 $policy = $policies->get($member->policy_id);
                 $current = $policy?->revision === $member->policy_revision;
                 $sources = $registered->get($member->policy_id, collect());
@@ -136,11 +142,21 @@ class MachineFailoverServiceRegistry
                 if ($managed->has($member->policy_id)) $monitoring = $current && $sources->count() === 1
                     && $sources->first()->policy_revision === $member->policy_revision ? 'registered' : 'unverified';
                 $info = null;
+                $blockers = [];
                 if ($monitor && $current && $member->enabled && $policy->machine_id === $member->machine_id) {
                     $info = $this->monitorEvidence($policy, $sources->count() === 1 ? $sources->first() : null, $interval);
+                    if ($diagnoseCredentials && $policy->credential_group_id && $policy->provider) {
+                        try {
+                            $blockers = app(MachineCloudCredentialHealth::class)->groupBlockers($policy->credential_group_id,
+                                $policy->provider, $policy->only(['region', 'size', 'image']));
+                        } catch (\Illuminate\Contracts\Encryption\DecryptException) {
+                            // Unreadable local secrets are not evidence of a provider rejection.
+                        }
+                    }
                 }
                 return $member->toArray() + ['policy_name' => $policy?->name, 'policy_current' => $current,
-                    'source_monitoring' => $monitoring] + ($monitor ? ['check_evidence' => $info] : []);
+                    'source_monitoring' => $monitoring] + ($monitor ? ['check_evidence' => $info] : [])
+                    + ($blockers ? ['credential_blockers' => $blockers] : []);
             })->all(),
             'latest_run' => $run?->only(['id', 'status', 'reason', 'service_revision', 'created_at', 'finished_at'])];
     }

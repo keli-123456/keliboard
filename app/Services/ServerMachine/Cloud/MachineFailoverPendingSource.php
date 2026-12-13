@@ -55,10 +55,11 @@ final class MachineFailoverPendingSource
                             throw new CloudException('release_unavailable');
                         MachineFailoverAgentRelease::current();
                         $policy = new Policy($row['policy'] + ['slot' => self::slot($pin)]);
+                        $choice = app(MachineFailoverCredentials::class)->selection($policy, describeCredentialWait:true);
                         $catalog = app(MachineCloudCatalog::class);
                         $fresh = $catalog->read($policy->credential_group_id, $policy->provider);
                         $catalog->validate($row['policy'] + ['catalog_fingerprint' => $fresh['fingerprint']]);
-                        $plan = app(MachineFailoverCredentials::class)->selection($policy, describeCredentialWait:true)
+                        $plan = $choice
                             + $policy->only(['machine_id', 'slot', 'region', 'size', 'image', 'monthly_limit_usd'])
                             + ['panel_origin' => app(ProvisionBootstrap::class)->configuredOrigin(), 'authorized_keys' => []];
                         $id = $provision->queuePendingSource($plan, $pin)['id'];
@@ -101,7 +102,7 @@ final class MachineFailoverPendingSource
             throw new CloudException('initial_source_scope_changed');
         if (isset($task->payload['auto_candidate_cleanup']['delete_dispatched_at']))
             return app(MachineCandidateRetry::class)->confirmedChild($task)['retry_at'];
-        if (MachineManualCredentialRetry::proven($task)) return 0;
+        if (MachineManualCredentialRetry::proven($task) || MachineManualCredentialRetry::refusedPreflight($task)) return 0;
         if (!$task->dispatched_at && MachineManualCredentialRetry::emptyIdentity($task) && $task->finished_at
             && in_array($task->status,['failed','cancelled'],true))
             return $task->finished_at + max(5, (int)$row['policy']['cooldown_seconds']);

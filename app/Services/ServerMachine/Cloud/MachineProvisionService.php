@@ -95,7 +95,7 @@ class MachineProvisionService
         return $this->enqueue($input, $requestId, $admin, initial: $pin);
     }
 
-    public function queuePendingSource(array $input, array $pin, ?string $retryOf = null): array
+    public static function pendingRequestId(array $pin, ?string $retryOf = null): string
     {
         $identity = MachineManualChildReplacement::is($pin) ? 'manual-child:'.$pin['execution'] : (MachineFailoverChildReplacement::is($pin)
             ? MachineIntentJson::encode(['replace', $pin['member'], $pin['source'], $pin['generation'], $pin['context'], $pin['first_failure']])
@@ -105,7 +105,12 @@ class MachineProvisionService
             $identity .= ':after:'.$retryOf;
         }
         if (isset($pin['credential_resume_after'])) $identity .= ':resume:'.$pin['credential_resume_after'];
-        return $this->enqueue($input, substr(hash('sha256', $identity), 0, 32), $pin['admin'], pending: $pin, retryOf: $retryOf);
+        return substr(hash('sha256', $identity), 0, 32);
+    }
+
+    public function queuePendingSource(array $input, array $pin, ?string $retryOf = null): array
+    {
+        return $this->enqueue($input, self::pendingRequestId($pin, $retryOf), $pin['admin'], pending: $pin, retryOf: $retryOf);
     }
 
     private function enqueue(array $input, string $requestId, int $admin, ?int $replacementPlan = null, ?array $isolated = null,

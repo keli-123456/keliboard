@@ -25,6 +25,7 @@ class MachineJsonProvisionTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->setUpInMemoryDatabase();
         app()->instance('encrypter', new Encrypter(str_repeat('j', 32), 'AES-256-CBC'));
         config(['machine_provision' => require base_path('config/machine_provision.php')]);
         Http::swap(new \Illuminate\Http\Client\Factory()); Http::preventStrayRequests();
@@ -34,7 +35,6 @@ class MachineJsonProvisionTest extends TestCase
     #[DataProvider('providers')]
     public function test_only_supported_creation_receipts_can_retain_a_login(string $provider): void
     {
-        $this->setUpInMemoryDatabase();
         (require base_path('database/migrations/2026_11_05_170000_create_machine_cloud_tables.php'))->up();
         (require base_path('database/migrations/2026_12_03_000002_create_machine_instance_logins.php'))->up();
         [$account, , $client, $request] = $this->fixture($provider);

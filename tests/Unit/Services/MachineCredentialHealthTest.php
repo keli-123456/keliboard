@@ -12,6 +12,7 @@ use App\Services\ServerMachine\Cloud\CloudFailurePolicy;
 use App\Services\ServerMachine\Cloud\CloudRequestFailure;
 use App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth;
 use App\Services\ServerMachine\Cloud\MachineFailoverCredentials;
+use App\Services\ServerMachine\Cloud\MachineManualCredentialRetry;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Encryption\Encrypter;
 use Illuminate\Http\Request;
@@ -74,6 +75,31 @@ class MachineCredentialHealthTest extends TestCase
             'slot' => 'other-slot', 'installation_id' => substr(hash('sha256', $id), 0, 32), 'callback_hash' => hash('sha256', 'secret' . $id), 'marker' => hash('sha256', 'marker' . $id),
             'payload' => ['plan' => []], 'status' => 'failed', 'deadline_at' => time() + 900]);
     }
+    public function test_only_undispatched_preflight_refusal_can_release_an_attempt_without_a_creation_receipt(): void
+    {
+        $task = $this->history($this->a);
+        $failure = (new CloudFailurePolicy())->response('linode','GET',422);
+        $evidence = ['credential_failure_operation'=>'preflight','credential_failure'=>$failure];
+        $task->update(['reason'=>'provider_rejected','evidence'=>$evidence]);
+        self::assertTrue(MachineManualCredentialRetry::refusedPreflight($task->fresh()));
+        self::assertFalse(MachineManualCredentialRetry::proven($task));
+        self::assertSame(0,Task::query()->creationAttempts()->count());
+        $original = $task->getAttributes();
+        foreach ([
+            ['dispatched_at'=>time()], ['external_id'=>'123'], ['bootstrap_at'=>time()],
+            ['status'=>'needs_review'], ['reason'=>null], ['evidence'=>null],
+            ['evidence'=>['first_resource_id'=>'123'] + $evidence],
+            ['evidence'=>['credential_failure_operation'=>'create'] + $evidence],
+            ['evidence'=>['credential_failure'=>['http_status'=>400] + $failure] + $evidence],
+            ['evidence'=>['credential_failure'=>['outcome'=>'unknown'] + $failure] + $evidence],
+            ['evidence'=>['credential_failure'=>['kind'=>'request_rejected']] + $evidence],
+        ] as $changes) {
+            $task->fresh()->setRawAttributes($original)->fill($changes)->saveOrFail();
+            self::assertFalse(MachineManualCredentialRetry::refusedPreflight($task->fresh()));
+            self::assertSame(1,Task::query()->creationAttempts()->count());
+        }
+    }
+
     public function test_opening_health_is_read_only_and_never_exposes_provider_identity_or_secrets(): void
     {
         $report = $this->health->report($this->a->id, $this->admin->id);

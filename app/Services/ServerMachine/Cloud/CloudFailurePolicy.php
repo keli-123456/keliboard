@@ -3,6 +3,12 @@ namespace App\Services\ServerMachine\Cloud;
 
 class CloudFailurePolicy
 {
+    // A generic 422 on a read proves neither an invalid template nor a revoked token.
+    public static function unclassified422(string $kind, ?int $status): bool
+    {
+        return $kind === 'request_rejected' && $status === 422;
+    }
+
     public function accountRestriction(string $provider, array $body): ?array
     {
         if ($provider !== 'digitalocean' || ($body['account']['status'] ?? null) !== 'locked') return null;

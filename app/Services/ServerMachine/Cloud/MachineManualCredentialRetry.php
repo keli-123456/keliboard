@@ -30,6 +30,19 @@ final class MachineManualCredentialRetry
             && empty($task->public_ips) && empty($task->evidence['first_resource_id']);
     }
 
+    // A preflight stopped before the durable dispatch boundary. This is never
+    // a rotation proof for a POST, even if the provider returned the same 422.
+    public static function refusedPreflight(Task $task): bool
+    {
+        $failure = $task->evidence['credential_failure'] ?? [];
+        return $task->status === 'failed' && $task->reason === 'provider_rejected'
+            && $task->dispatched_at === null && self::emptyIdentity($task)
+            && ($task->evidence['credential_failure_operation'] ?? null) === 'preflight'
+            && ($failure['provider'] ?? null) === ($task->payload['plan']['provider'] ?? 'linode')
+            && ($failure['outcome'] ?? null) === 'rejected'
+            && CloudFailurePolicy::unclassified422($failure['kind'] ?? '', $failure['http_status'] ?? null);
+    }
+
     public static function seal(Task $task, string $phase, array $failure): string
     {
         return hash('sha256', MachineIntentJson::encode([$task->id,$task->account_id,$task->account_revision,$task->plan_hash,

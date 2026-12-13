@@ -119,21 +119,75 @@ class MachineCloudCredentialHealth
             });
         });
     }
+    private function scopeKeys(Account $account, array $plan): array
+    {
+        $keys = [];
+        foreach (['credential', 'account', 'region', 'template', 'provider'] as $scope) $keys[] = $this->contextKey($scope, $account, $plan, '');
+        $keys[] = hash('sha256', $account->provider . ':account:unknown-account');
+        return $keys;
+    }
+
+    private function appliesToCreation(object $row, string $credential): bool
+    {
+        // Old and new rows use a template scope. A refused preflight belongs to
+        // that template AND the token that made the read, including token aliases.
+        if ($row->operation === 'preflight' && CloudFailurePolicy::unclassified422($row->kind, $row->http_status))
+            return hash_equals($row->credential_key, $credential);
+        return $row->scope !== 'credential' || $row->kind !== 'permission_denied'
+            || in_array($row->operation, ['preflight', 'create', 'readback'], true);
+    }
+
+    private function pending(object $row, int $now): bool
+    {
+        return $row->state !== 'cooldown' || $row->blocked_until === null || $row->blocked_until > $now;
+    }
+
+    // Read-only diagnosis: one healthy alternative makes a group-wide health diagnosis inconclusive.
+    public function groupBlockers(int $group, string $provider, array $plan): array
+    {
+        if (!$this->available()) return [];
+        $accounts = Account::query()->where('group_id', $group)->where('provider', $provider)
+            ->limit(51)->get(['id', 'provider', 'credentials']);
+        if ($accounts->isEmpty() || $accounts->count() > 50) return [];
+        $keys = $tokens = [];
+        foreach ($accounts as $account) {
+            $keys[$account->id] = $this->scopeKeys($account, $plan);
+            $tokens[$account->id] = $this->credentialKey($account);
+        }
+        $rows = DB::table('v2_machine_credential_health')->where('provider', $provider)->whereNull('cleared_at')
+            ->where(fn ($q) => $q->whereIn('scope_key', array_unique(array_merge(...array_values($keys))))
+                ->orWhere(fn ($i) => $i->where('scope', 'intent')->whereIn('account_id', array_keys($keys))
+                    ->whereIn('kind', ['outcome_unknown', 'response_invalid'])))
+            ->orderByDesc('observed_at')->orderByDesc('id')->get();
+        $now = time();
+        $blocked = $reasons = [];
+        foreach ($rows as $row) {
+            if (!$this->pending($row, $now) || !in_array($row->kind, self::KINDS, true)) continue;
+            foreach ($accounts as $account) {
+                if (!$this->appliesToCreation($row, $tokens[$account->id])) continue;
+                if ($row->scope === 'intent') {
+                    if ($row->account_id !== $account->id || !hash_equals($tokens[$account->id], $row->credential_key)) continue;
+                } elseif (!in_array($row->scope_key, $keys[$account->id], true)) continue;
+                $blocked[$account->id] = true;
+                $reasons[$row->kind] ??= ['kind' => $row->kind, 'operation' => $row->operation, 'http_status' => $row->http_status];
+            }
+        }
+        return count($blocked) === $accounts->count() ? array_values($reasons) : [];
+    }
+
     public function status(Account $account, array $plan = [], ?string $reconcileIntent = null): array
     {
         if (!$this->available()) return ['available' => false, 'eligible' => true, 'state' => 'unknown', 'identity' => 'unknown', 'reasons' => [], 'retry_at' => null];
         $credential = $this->credentialKey($account); $identity = $this->identityKey($account);
-        $keys = [];
-        foreach (['credential', 'account', 'region', 'template', 'provider'] as $scope) $keys[] = $this->contextKey($scope, $account, $plan, '');
-        $keys[] = hash('sha256', $account->provider . ':account:unknown-account');
+        $keys = $this->scopeKeys($account, $plan);
         $rows = DB::table('v2_machine_credential_health')->where('provider', $account->provider)->whereNull('cleared_at')
             ->where(fn ($query) => $query->whereIn('scope_key', $keys)->orWhere(fn ($q) => $q->where('scope', 'intent')->whereIn('kind', ['outcome_unknown', 'response_invalid'])->where('account_id', $account->id)->where('credential_key', $credential)
                 ->when($reconcileIntent !== null, fn ($own) => $own->where('scope_key', '!=', $this->contextKey('intent', $account, [], $reconcileIntent)))))
             ->orderByDesc('observed_at')->get();
         $reasons = []; $retry = null; $review = false; $eligible = true;
         foreach ($rows as $row) {
-            if ($row->scope === 'credential' && $row->kind === 'permission_denied' && !in_array($row->operation, ['preflight', 'create', 'readback'], true)) continue;
-            $pending = $row->state !== 'cooldown' || $row->blocked_until === null || $row->blocked_until > time();
+            if (!$this->appliesToCreation($row, $credential)) continue;
+            $pending = $this->pending($row, time());
             $reasons[] = ['kind' => $row->kind, 'scope' => $row->scope, 'operation' => $row->operation, 'pending' => $pending];
             if ($pending) { $eligible = false; $review = $review || $row->state === 'review' || $row->scope === 'intent'; }
             if ($pending && $row->blocked_until !== null) $retry = max($retry ?? 0, $row->blocked_until);

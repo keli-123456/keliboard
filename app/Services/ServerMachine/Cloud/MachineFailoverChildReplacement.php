@@ -39,6 +39,11 @@ final class MachineFailoverChildReplacement
                 $this->closeRecoveredRefusal($pin,$task,$sample);
                 return;
             }
+            if (MachineManualCredentialRetry::refusedPreflight($task) && $pin['generation'] === (int)$auto->generation
+                && ($sample['state'] ?? null) !== 'healthy' && Schema::hasColumn('v2_machine_failover_member','credential_wait_task_id')) {
+                MachineFailoverOperatorPermit::pending($pin, fn () => $this->park($pin,$task));
+                throw new CloudException('waiting_for_credential');
+            }
             if (!$task->dispatched_at && ($pin['generation'] !== (int)$auto->generation || ($sample['state'] ?? null) === 'healthy'
                 || (!$retry && in_array($task->status,['failed','cancelled'],true)))) {
                 $this->releaseUndispatched($member,$task);
@@ -71,6 +76,16 @@ final class MachineFailoverChildReplacement
             if (!$task || MachineManualCredentialRetry::proven($task)) {
                 [$policy, $member, $source, $auto] = $this->scope($pin);
                 $this->requireFailure($policy, $member, $source, $auto, $pin);
+                // Older workers released the slot after a preflight refusal, leaving
+                // the original idempotency key occupied. Reattach only that exact receipt.
+                if (!$task && !$member->credential_wait_task_id && Schema::hasColumn('v2_machine_failover_member','credential_wait_task_id')) {
+                    $key = hash('sha256', $pin['admin'].':'.MachineProvisionService::pendingRequestId($pin));
+                    $old = Task::query()->useWritePdo()->where('request_key',$key)->whereNull('dispatched_at')->where('status','failed')->first();
+                    if ($old && MachineManualCredentialRetry::refusedPreflight($old)) {
+                        $this->park($pin,$old,released:true);
+                        throw new CloudException('waiting_for_credential');
+                    }
+                }
                 try {
                     $choice = $task ? $this->retryChoice($pin,$task) : $this->newChoice($policy,$member,$pin);
                 } catch (CloudException $error) {
@@ -93,8 +108,8 @@ final class MachineFailoverChildReplacement
 
     private function mayPark(Task $task): bool
     {
-        return MachineManualCredentialRetry::proven($task)
-            && in_array($task->evidence['credential_failure']['kind'], ['auth_invalid','permission_denied'], true);
+        return MachineManualCredentialRetry::refusedPreflight($task) || (MachineManualCredentialRetry::proven($task)
+            && in_array($task->evidence['credential_failure']['kind'], ['auth_invalid','permission_denied'], true));
     }
 
     private function rejectedKey(Task $task): string
@@ -107,12 +122,14 @@ final class MachineFailoverChildReplacement
         return app(MachineCloudCredentialHealth::class)->credentialKey($account);
     }
 
-    private function park(array $pin, Task $task): void
+    private function park(array $pin, Task $task, bool $released = false): void
     {
-        DB::transaction(function () use ($pin,$task) {
+        DB::transaction(function () use ($pin,$task,$released) {
             [$policy,$member] = $this->scope($pin,true);
             $old = Task::query()->lockForUpdate()->findOrFail($task->id);
-            if ($member->auto_task_id !== $old->id || $member->credential_wait_task_id || !$this->mayPark($old)
+            if ($member->auto_task_id !== ($released ? null : $old->id) || $member->credential_wait_task_id || !$this->mayPark($old)
+                || ($released && !MachineManualCredentialRetry::refusedPreflight($old))
+                || $old->machine_id !== $policy->machine_id || $old->slot !== $policy->slot || $old->admin_id !== $pin['admin']
                 || !MachineIntentJson::same($pin,$old->payload['pending_source'] ?? [])
                 || !app(MachineFailoverCredentials::class)->owns($policy,$old)) throw new CloudException('original_intent_only');
             if (!isset($old->payload['credential_fingerprint'])) {
@@ -162,7 +179,8 @@ final class MachineFailoverChildReplacement
             $obs = Observation::query()->where('policy_id',$policy->id)->where('policy_revision',$policy->revision)->latest('id')->first();
             if (($parkedAuto ? ($member->auto_task_id !== null || $member->credential_wait_task_id !== $old->id) : $member->auto_task_id !== $old->id)
                 || !MachineIntentJson::same($old->payload['pending_source'] ?? [],$pin)
-                || !MachineManualCredentialRetry::proven($old) || !$obs || $obs->id !== ($sample['id'] ?? null)
+                || !($parkedAuto ? $this->mayPark($old) : MachineManualCredentialRetry::proven($old))
+                || !$obs || $obs->id !== ($sample['id'] ?? null)
                 || $obs->state !== 'healthy' || $obs->valid_until < now()->timestamp || $obs->context_key !== $pin['context']
                 || $obs->installation_id !== $source->installation_id || $obs->checked_at <= $pin['first_failure']) return;
             if ($parkedAuto) $member->credential_wait_task_id = null;

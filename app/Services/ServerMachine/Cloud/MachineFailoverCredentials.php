@@ -120,11 +120,11 @@ class MachineFailoverCredentials
         $absent = $limits->absentInEpisode($policy);
         $remaining = $manual || $policy->daily_limit === 0 || MachineFailoverOperatorPermit::current()?->coversMemberReplacement($policy->id)
             ? 1000 : max(0, $policy->daily_limit
-            - Task::query()->when($absent,fn ($q) => $q->creationAttempts())->where('machine_id',$policy->machine_id)->where('slot',$policy->slot)->whereNotIn('id',$absent)
+            - Task::query()->creationAttempts()->where('machine_id',$policy->machine_id)->where('slot',$policy->slot)->whereNotIn('id',$absent)
                 ->where('created_at','>=',time()-86400)->count());
         foreach ($pool['accounts'] as $row) {
             $account = Account::query()->findOrFail($row->id); $ids = $health->sameAccountIds($account);
-            $history = Task::query()->whereIn('account_id', $ids);
+            $history = Task::query()->creationAttempts()->whereIn('account_id', $ids);
             $last = (clone $history)->whereNotIn('id', array_merge($absent, array_keys(MachinePlannedRetry::cooled($policy, $manual))))->max('created_at');
             $available = true;
             try { $limits->assertAvailable($account); } catch (CloudException $error) {

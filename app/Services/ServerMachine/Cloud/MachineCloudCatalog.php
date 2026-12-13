@@ -30,8 +30,10 @@ class MachineCloudCatalog
             $seen[$keyId] = true;
             try { $options = $client->catalog($account,$deadline); break; }
             catch (CloudRequestFailure $e) {
-                if ($e->decision['provider'] !== $provider || $e->decision['outcome'] !== 'rejected'
-                    || !in_array($e->decision['kind'], ['auth_invalid','permission_denied','billing_locked','quota_exhausted'], true)) throw $e;
+                $failure = $e->decision;
+                if ($failure['provider'] !== $provider || $failure['outcome'] !== 'rejected'
+                    || (!in_array($failure['kind'], ['auth_invalid','permission_denied','billing_locked','quota_exhausted'], true)
+                        && !CloudFailurePolicy::unclassified422($failure['kind'], $failure['http_status']))) throw $e;
                 $last = $e;
             }
         }

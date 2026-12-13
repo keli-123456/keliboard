@@ -21,6 +21,22 @@ class MachineProvisionTask extends Model
     public function scopeCreationAttempts($query)
     {
         return $query->where(fn ($q) => $q->whereNull('reason')->orWhere('reason', '!=', self::EXISTING_SOURCE_ADOPTED)
-            ->orWhere('status', '!=', 'accepted')->orWhereNotNull('dispatched_at'));
+            ->orWhere('status', '!=', 'accepted')->orWhereNotNull('dispatched_at'))
+            // Preflight reads do not consume creation quota or start a shared cooldown.
+            // Keep incomplete evidence and every dispatched request in the history.
+            ->whereNot(fn ($q) => $q->where('status', 'failed')->whereNotNull('reason')
+                ->whereNull('dispatched_at')->whereNull('external_id')->whereNull('provider_created_at')
+                ->whereNull('bootstrap_at')->whereNull('bootstrap_state')->whereNull('public_ips')
+                ->whereNull('evidence->first_resource_id')
+                ->whereNotNull('evidence->credential_failure_operation')->where('evidence->credential_failure_operation','preflight')
+                ->whereNotNull('evidence->credential_failure->provider')
+                ->whereNotNull('evidence->credential_failure->outcome')->where('evidence->credential_failure->outcome','rejected')
+                ->whereNotNull('evidence->credential_failure->kind')
+                ->whereNotNull('evidence->credential_failure->http_status')
+                ->where(fn ($failure) => $failure->where(fn ($token) => $token->where('reason','provider_forbidden')
+                        ->whereIn('evidence->credential_failure->kind',['auth_invalid','permission_denied']))
+                    ->orWhere(fn ($ambiguous) => $ambiguous->where('reason','provider_rejected')
+                        ->where('evidence->credential_failure->kind','request_rejected')
+                        ->where('evidence->credential_failure->http_status',422))));
     }
 }
