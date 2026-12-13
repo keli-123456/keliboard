@@ -516,6 +516,7 @@ class StatController extends Controller
             'todayIncome' => $todayIncome,
             'todayIncomeBySite' => $todayIncomeBySite,
             'dayIncomeGrowth' => $dayIncomeGrowth,
+            'dailyTrend' => $this->buildDailyTrend($todayStart),
             'currentMonthIncome' => $currentMonthIncome,
             'lastMonthIncome' => $lastMonthIncome,
             'monthIncomeGrowth' => $monthIncomeGrowth,
@@ -561,6 +562,38 @@ class StatController extends Controller
                 'total' => $totalTraffic->total ?? 0
             ]
         ];
+    }
+
+    /** Seven complete local days, using the same created_at boundaries and exclusions as the cards. */
+    private function buildDailyTrend(int $todayStart): array
+    {
+        $starts = array_map(fn (int $days): int => strtotime("-{$days} days", $todayStart), range(7, 1));
+        // Use PHP's calendar boundaries even if the database session uses a different time zone.
+        $bucket = 'CASE ';
+        foreach (array_keys($starts) as $index) {
+            if ($index > 0) {
+                $bucket .= 'WHEN created_at < ? THEN ' . ($index - 1) . ' ';
+            }
+        }
+        $bucket .= 'ELSE 6 END AS day_index';
+        $bounds = array_slice($starts, 1);
+        $income = $this->platformPaidOrderQuery($starts[0], $todayStart)
+            ->selectRaw("$bucket, SUM(total_amount) AS amount", $bounds)
+            ->groupBy('day_index')->toBase()->pluck('amount', 'day_index');
+        $registrations = User::query()->where('created_at', '>=', $starts[0])->where('created_at', '<', $todayStart)
+            ->selectRaw("$bucket, COUNT(*) AS registrations", $bounds)
+            ->groupBy('day_index')->toBase()->pluck('registrations', 'day_index');
+
+        $days = [];
+        foreach ($starts as $index => $start) {
+            $days[] = [
+                'date' => date('Y-m-d', $start),
+                'income' => (int) ($income[$index] ?? 0),
+                'newUsers' => (int) ($registrations[$index] ?? 0),
+            ];
+        }
+
+        return $days;
     }
 
     private function buildTodayIncomeBySite(int $startAt, int $endAt): array

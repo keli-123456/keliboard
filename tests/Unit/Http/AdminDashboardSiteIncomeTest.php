@@ -34,6 +34,39 @@ final class AdminDashboardSiteIncomeTest extends TestCase
         $this->createStatUserTable();
     }
 
+    public function test_card_trends_use_complete_local_days_and_the_platform_income_scope(): void
+    {
+        $previousTimezone = date_default_timezone_get();
+        date_default_timezone_set('America/New_York');
+        try {
+            $start = strtotime('2026-03-05');
+            $today = strtotime('2026-03-12');
+            $this->createOrder('older', null, 50, Order::STATUS_COMPLETED, $start - 1);
+            $this->createOrder('first', null, 123, Order::STATUS_COMPLETED, $start);
+            $this->createOrder('pending', null, 99, Order::STATUS_PENDING, $start + 1);
+            $this->createOrder('cancelled', null, 99, Order::STATUS_CANCELLED, $start + 2);
+            $agent = $this->createOrder('agent', null, 99, Order::STATUS_COMPLETED, $start + 3);
+            $this->createAgentOrderContext($agent, $start + 3);
+            $midnight = strtotime('2026-03-09');
+            $this->createOrder('before-midnight', null, 100, Order::STATUS_PROCESSING, $midnight - 1);
+            $this->createOrder('midnight', null, 200, Order::STATUS_COMPLETED, $midnight);
+            $this->createOrder('last', null, 300, Order::STATUS_COMPLETED, $today - 1);
+            $this->createOrder('today', null, 99, Order::STATUS_COMPLETED, $today);
+            foreach ([$start - 1, $start, $midnight, $midnight + 1, $today - 1, $today] as $at) {
+                $this->createDashboardUser("user-{$at}@example.test", null, $at);
+            }
+
+            $method = new \ReflectionMethod(StatController::class, 'buildDailyTrend');
+            $days = $method->invoke(new StatController(new StatisticalService()), $today);
+            $this->assertSame(['2026-03-05', '2026-03-06', '2026-03-07', '2026-03-08',
+                '2026-03-09', '2026-03-10', '2026-03-11'], array_column($days, 'date'));
+            $this->assertSame([123, 0, 0, 100, 200, 0, 300], array_column($days, 'income'));
+            $this->assertSame([1, 0, 0, 0, 2, 0, 1], array_column($days, 'newUsers'));
+        } finally {
+            date_default_timezone_set($previousTimezone);
+        }
+    }
+
     public function test_today_income_breakdown_groups_paid_orders_by_site_and_platform(): void
     {
         $todayStart = strtotime('today');
