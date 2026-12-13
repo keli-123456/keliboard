@@ -99,7 +99,7 @@ class MachineProvisionService
     {
         $identity = MachineManualChildReplacement::is($pin) ? 'manual-child:'.$pin['execution'] : (MachineFailoverChildReplacement::is($pin)
             ? MachineIntentJson::encode(['replace', $pin['member'], $pin['source'], $pin['generation'], $pin['context'], $pin['first_failure']])
-            : 'first:' . $pin['id'] . ':' . $pin['revision']);
+            : 'first:' . $pin['id'] . ':' . $pin['revision'] . (isset($pin['retry_after_task']) ? ':after:'.$pin['retry_after_task'] : ''));
         if ($retryOf !== null) {
             if (!MachineFailoverChildReplacement::is($pin) || !Str::isUuid($retryOf)) throw new CloudException('original_intent_only');
             $identity .= ':after:'.$retryOf;
@@ -210,7 +210,7 @@ class MachineProvisionService
                         + (($pending['operation'] ?? null) === MachineFailoverChildReplacement::MODE
                             ? ['credential_fingerprint'=>app(MachineCloudCredentialHealth::class)->credentialKey($account)] : [])
                         + ($release === null ? [] : ['agent_release' => $release])
-                        + ($release !== null && ($attempt !== null || MachineFailoverChildReplacement::is($pending ?? []))
+                        + ($release !== null && ($attempt !== null || $pending !== null)
                             ? ['candidate_probe' => true] : [])
                         + ($retryOf === null ? [] : [(MachineManualChildReplacement::is($pending) ? 'manual_child_previous' : 'auto_child_previous') => $retryOf])
                         + ($usdo1 === null ? [] : ['usdo1_callback_origin' => $usdo1->origin,
@@ -475,7 +475,7 @@ class MachineProvisionService
             if (in_array($task->status, Task::TERMINAL, true)) return false;
             if (isset($task->payload['coordinated_attempt'])) app(MachineFailoverNativeBridge::class)->assertTask($task, false);
             if (isset($task->payload['initial_source'])) app(MachineFailoverInitialSource::class)->assertTask($task);
-            if (isset($task->payload['pending_source'])) app(MachineFailoverPendingSource::class)->assertCallback($task);
+            $wake = !isset($task->payload['pending_source']) || app(MachineFailoverPendingSource::class)->assertCallback($task);
             if ($usdo1) {
                 $grant = MachineFailoverHandoverGrant::query()->useWritePdo()->lockForUpdate()->find($usdo1->grant);
                 if (!$grant || $grant->service_id !== MachineUsdo1LaunchScope::SERVICE || $grant->admin_id !== $usdo1->admin
@@ -490,6 +490,7 @@ class MachineProvisionService
             }
             $task->fill(['bootstrap_state' => $state, 'bootstrap_at' => time(), 'next_check_at' => 0])->save();
             DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $task->id, 'state' => 'bootstrap_' . $state, 'reason' => '', 'created_at' => time()]);
+            if (!$wake) return true;
             if ($usdo1 === null) $this->dispatch($task);
             elseif (!app(MachineFailoverRunner::class)->wakeTask($task)) throw new CloudException('invalid_callback');
             return true;

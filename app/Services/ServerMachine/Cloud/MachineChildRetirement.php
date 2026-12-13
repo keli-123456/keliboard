@@ -112,17 +112,24 @@ final class MachineChildRetirement
         return ['target' => $to, 'aaaa' => $v6?->record_id];
     }
 
-    public static function current(Task $task, Instance $new, Instance $old, Resource $resource, Account $account): ?array
+    public static function currentPublication(Task $task, Instance $new): ?array
     {
         $proof = $task->payload[self::KEY] ?? null;
-        if (!isset($proof['completed_at'], $proof['published']) || $proof['completed_at'] < $task->finished_at
-            || !$resource->dns_hold || $resource->cleanup_state || $resource->cleanup_archived_at || $resource->cleanup_meta
-            || $resource->external_id === $task->external_id || $old->resource_id === $new->resource_id
-            || $old->policy_id !== $new->policy_id || $old->installation_id !== $resource->installation_id
-            || $proof['pin'] !== MachineCloudRetirement::pin($resource, $account)
-            || $old->only(array_keys($proof['source']['instance'])) !== $proof['source']['instance']) return null;
+        if (!isset($proof['completed_at'], $proof['published']) || $proof['completed_at'] < $task->finished_at) return null;
         $member = Member::find($proof['scope']['member']);
         if (!$member || self::records($task, $new, $member, $proof) !== $proof['published']) return null;
+        return self::completedLink($task, $proof['published']['target'], $proof['scope']);
+    }
+
+    public static function completedLink(Task $task, array $target, array $scope): ?array
+    {
+        $proof = $task->payload[self::KEY] ?? null;
+        $pin = $task->payload['pending_source'] ?? [];
+        if (!isset($proof['completed_at'], $proof['source']['instance']['id']) || $proof['completed_at'] < $task->finished_at
+            || $task->status !== 'accepted' || $task->bootstrap_state !== 'succeeded' || $proof['task'] !== $task->id
+            || !MachineFailoverChildReplacement::is($pin) || $pin['member'] !== $scope['member'] || $pin['service'] !== $scope['service']
+            || $pin['source'] !== $proof['source']['instance']['id'] || ($task->evidence['replaced_source_id'] ?? null) !== $pin['source']
+            || $proof['scope'] !== $scope || !MachineIntentJson::same($proof['published']['target'] ?? [], $target)) return null;
         if (MachineManualChildReplacement::is($task->payload['pending_source'])) {
             $attempt = MachineFailoverAttempt::query()->where('task_id', $task->id)->where('status', 'completed')->first();
             if (($attempt?->payload['verified_child_task'] ?? null) !== $task->id) return null;

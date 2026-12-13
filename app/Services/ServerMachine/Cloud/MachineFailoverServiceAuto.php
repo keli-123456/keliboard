@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\ServerMachine\Cloud;
 
+use App\Jobs\MachineFailoverFirstInstanceJob;
 use App\Jobs\MachineFailoverServiceAutoCheckJob;
 use App\Models\MachineFailoverExecution;
 use App\Models\MachineFailoverHandoverGrant;
@@ -12,6 +13,8 @@ use App\Models\MachineFailoverObservation;
 use App\Models\MachineFailoverPlan;
 use App\Models\MachineFailoverPolicy;
 use App\Models\MachineFailoverService;
+use App\Models\MachineProvisionTask;
+use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -113,6 +116,26 @@ final class MachineFailoverServiceAuto
                 ->where('next_check_at', '<=', $now)->update(['next_check_at' => $now + self::SCAN_LEASE, 'scan_ticket' => $ticket]
                     + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => $row->scan_due_at ?? $row->next_check_at] : []))) continue;
             MachineFailoverServiceAutoCheckJob::dispatch((int) $row->service_id, (int) $row->generation, $ticket);
+        }
+        $this->scheduleConfirmations($now);
+    }
+
+    // Only lease an already journalled DELETE. This must not run a disabled service's scan.
+    private function scheduleConfirmations(int $now): void
+    {
+        if (!Schema::hasColumn('v2_machine_provision_task', 'next_check_at')) return;
+        $waiting = MachineProvisionTask::query()->useWritePdo()->where('status', 'waiting_ipv4_probe')
+            ->where('slot', 'like', MachineFailoverPendingSource::SLOT_PREFIX.'%')->whereNotNull('dispatched_at')
+            ->where('next_check_at', '<=', $now);
+        foreach ((clone $waiting)->select(['id', 'payload', 'next_check_at'])->lazyById(50) as $task) {
+            try { $payload = $task->payload; }
+            catch (DecryptException $error) { report($error); continue; }
+            $journal = $payload['auto_candidate_cleanup'] ?? [];
+            if (!isset($journal['delete_dispatched_at']) || ($journal['state'] ?? null) !== 'confirming'
+                || ($journal['next_check_at'] ?? 0) > $now || MachineManualChildReplacement::is($payload['pending_source'] ?? [])) continue;
+            if ((clone $waiting)->whereKey($task->id)->where('next_check_at', $task->next_check_at)
+                ->update(['next_check_at' => $now + MachineCandidateRetry::READBACK_GAP]))
+                MachineFailoverFirstInstanceJob::dispatch($task->id, true);
         }
     }
 

@@ -133,6 +133,8 @@ final class MachineFailoverAcceptedReports
         foreach ($tasks as $t) {
             $pin = $t->payload['pending_source'];
             if ($manualMember !== null && (!MachineManualChildReplacement::is($pin) || $pin['member'] !== $manualMember)) continue;
+            try { $pin = app(MachineFailoverPendingSource::class)->reportPin($t); }
+            catch (CloudException) { continue; }
             if ($publisher === null ? ($policy !== null || MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true)
                 : $publisher !== $t->installation_id) continue;
             if (!in_array($t->installation_id,$ids,true) || !$t->external_id || !$t->provider_created_at || $t->deadline_at <= time()

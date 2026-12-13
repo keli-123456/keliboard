@@ -11,6 +11,7 @@ use App\Models\MachineFailoverAttempt;
 use App\Models\MachineFailoverDnsRun;
 use App\Models\MachineFailoverDnsSet;
 use App\Models\MachineFailoverHandoverGrant;
+use App\Models\MachineFailoverMember;
 use App\Models\MachineFailoverPolicy;
 use App\Models\MachineOwnedDns;
 use App\Models\MachineOwnedInstance;
@@ -51,21 +52,27 @@ final class MachineCloudRetirement
         $new = MachineOwnedInstance::query()->where('active_policy_id', $old->policy_id)->where('status','active')->first();
         if (!$policy || !$new || $new->id === $old->id || !is_string($new->installation_id) || $old->installation_id === $new->installation_id) return null;
         $task = MachineProvisionTask::query()->find($new->task_id);
-        if (!$task) return null;
+        if (!$task || $new->resource_id === $r->id || $task->external_id === $r->external_id
+            || $task->machine_id !== $r->machine_id || $task->installation_id !== $new->installation_id) return null;
         $child = MachineFailoverChildReplacement::is($task->payload['pending_source'] ?? []);
         if ($child) {
-            $receipt = MachineChildRetirement::current($task, $new, $old, $r, $a);
+            $receipt = MachineChildRetirement::currentPublication($task, $new);
             if (!$receipt) return null;
-            $pin = $receipt['source'];
         } else {
             $attempt = MachineFailoverAttempt::query()->where('task_id', $new->task_id)->where('status','completed')->first();
             $receipt = $attempt?->payload['native_completion'] ?? [];
-            $pin = $receipt['retired_source'] ?? [];
-            if (!$pin || !app(MachineNativeDnsAdmission::class)->completionCurrent($attempt, $task)) return null;
+            if (!$attempt || !app(MachineNativeDnsAdmission::class)->completionCurrent($attempt, $task)) return null;
         }
+        $retired = $this->retirementFor($old, $new, $receipt, $child);
+        if (!$retired) return null;
+        $pin = $child ? $retired['source'] : $retired['retired_source'];
+        if ($child && (!$r->dns_hold || $r->cleanup_state || $r->cleanup_archived_at || $r->cleanup_meta
+            || $retired['pin'] !== self::pin($r, $a))) return null;
         $ips = self::addresses($r->public_ips ?? []);
         $oldTask = MachineProvisionTask::query()->find($old->task_id);
-        if (!$oldTask || ($pin['instance']['id'] ?? null) !== $old->id || ($pin['instance']['resource_id'] ?? null) !== $r->id
+        if (!$oldTask || $old->only(array_keys($pin['instance'])) !== $pin['instance']
+            || $oldTask->only(array_keys($pin['task'])) !== $pin['task'] || $old->installation_id !== $r->installation_id
+            || ($pin['instance']['id'] ?? null) !== $old->id || ($pin['instance']['resource_id'] ?? null) !== $r->id
             || ($pin['instance']['task_id'] ?? null) !== $oldTask->id || ($pin['instance']['installation_id'] ?? null) !== $r->installation_id
             || ($pin['task']['machine_id'] ?? null) !== $r->machine_id || ($pin['task']['machine_authority'] ?? null) !== $r->machine_authority
             || ($pin['task']['external_id'] ?? null) !== $r->external_id || ($pin['task']['account_id'] ?? null) !== $a->id
@@ -79,8 +86,70 @@ final class MachineCloudRetirement
         } else $health = $summary();
         if (!$health['evidence_current'] || ($health['probe']['state'] ?? '') !== 'healthy'
             || ($health['probe']['installation_id'] ?? null) !== $new->installation_id || ($health['probe']['valid_until'] ?? 0) <= now()->timestamp) return null;
-        return ['pin' => self::pin($r, $a), 'completed_at' => $receipt['completed_at']]
+        return ['pin' => self::pin($r, $a), 'completed_at' => $retired['completed_at'],
+            'published_at' => $receipt['completed_at'], 'policy_id' => $old->policy_id]
             + ($child ? ['child' => $receipt] : ['runs' => $receipt['runs']]);
+    }
+
+    // Each handover owns a separate grace period. Follow authenticated links back from
+    // the healthy head, never infer succession from timestamps or a retained row alone.
+    private function retirementFor(MachineOwnedInstance $old, MachineOwnedInstance $head, array $receipt, bool $child): ?array
+    {
+        $seen = [$head->id => true];
+        $until = now()->timestamp + 3;
+        while (true) {
+            $pin = $receipt[$child ? 'source' : 'retired_source'] ?? [];
+            $id = $pin['instance']['id'] ?? null;
+            $at = $receipt['completed_at'] ?? null;
+            if (!$id || isset($seen[$id]) || !is_int($at) || $at <= 0 || $at > $until
+                || ($pin['instance']['policy_id'] ?? null) !== $old->policy_id || empty($pin['task']['id'])) return null;
+            if ($id === $old->id) {
+                if ($child) {
+                    if ($at + $receipt['scope']['ttl'] > now()->timestamp && count($seen) > 1) return null;
+                } elseif (count($seen) > 1) {
+                    foreach ($receipt['runs'] as $link) {
+                        $run = MachineFailoverDnsRun::query()->findOrFail($link['id']);
+                        foreach ($run->payload['plan']['actions'] as $action)
+                            if ($at + (int)($action['before']['ttl'] ?? 0) > now()->timestamp) return null;
+                    }
+                }
+                return $receipt;
+            }
+            $seen[$id] = true;
+            $until = $at;
+            $previous = MachineOwnedInstance::query()->whereNull('active_policy_id')->whereIn('status',['retained','absent'])->find($id);
+            $task = $previous ? MachineProvisionTask::query()->find($previous->task_id) : null;
+            if (!$task || $previous->only(array_keys($pin['instance'])) !== $pin['instance']
+                || $task->only(array_keys($pin['task'])) !== $pin['task']) return null;
+            // An absent middle link must have been closed by retirement, not manually detached.
+            if ($previous->status === 'absent' && !$this->closedLink($previous, $task, $at)) return null;
+            if ($child) {
+                $receipt = MachineChildRetirement::completedLink($task, $pin, $receipt['scope']);
+                if (!$receipt) return null;
+            } else {
+                $attempt = MachineFailoverAttempt::query()->where('task_id', $task->id)->where('status','completed')->first();
+                if (!$attempt || !app(MachineNativeDnsAdmission::class)->completedLink($attempt, $task, $pin)) return null;
+                $receipt = $attempt->payload['native_completion'];
+            }
+        }
+    }
+
+    private function closedLink(MachineOwnedInstance $instance, MachineProvisionTask $task, int $published): bool
+    {
+        $resource = Resource::query()->find($instance->resource_id);
+        $meta = $resource?->cleanup_meta ?? [];
+        $proof = $meta['retirement_receipt'] ?? [];
+        return $resource?->cleanup_state === 'missing' && $resource->dns_hold
+            && $resource->installation_id === $instance->installation_id && $resource->external_id === $task->external_id
+            && $resource->account_id === $task->account_id && $resource->provider_created_at === $task->provider_created_at
+            && ($proof['owner_id'] ?? null) === $instance->id && ($proof['task_id'] ?? null) === $task->id
+            && ($proof['account_revision'] ?? null) === $task->account_revision
+            && ($meta['missing_revision'] ?? null) === $task->account_revision
+            && is_int($proof['sent_at'] ?? null) && $proof['sent_at'] === ($meta['sent_at'] ?? null)
+            && is_int($proof['first_absence'] ?? null) && $proof['first_absence'] === ($meta['missing_at'] ?? null)
+            && is_int($proof['second_absence'] ?? null) && $proof['sent_at'] >= $published
+            && $proof['first_absence'] >= $proof['sent_at'] && $proof['second_absence'] >= $proof['first_absence'] + 3600
+            && $proof['second_absence'] <= now()->timestamp;
     }
 
     public function dispatch(Account $a, Resource $r, string $pin, ?array $native, callable $commitIntent): void
@@ -95,29 +164,59 @@ final class MachineCloudRetirement
             'vultr' => 'https://api.vultr.com/v2/instances/',
             default => throw new CloudException('unsupported_provider'),
         };
-        $this->checkWriters($r);
+        $this->checkWriters($r, $native);
         $this->checkDns(self::addresses($r->public_ips), $native);
         $exact = app(MachineCloudService::class)->provider($a)->instance($a, $id);
         $observed = clone $r; $observed->fill($exact);
         if (!hash_equals($pin, self::pin($observed, $a))) throw new CloudException('identity_changed');
-        $this->checkWriters($r);
+        $this->checkWriters($r, $native);
         $commitIntent();
         // An unknown outcome is not retryable. Subsequent sweeps only read the exact identity.
         $response = app(CloudEgressTransport::class)->account($a, 'DELETE', $url . $id);
         if (!$response->successful()) throw new CloudException('cleanup_outcome_unknown');
     }
 
-    private function checkWriters(Resource $r): void
+    private function checkWriters(Resource $r, ?array $native): void
     {
-        if (MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot')->exists()
-            || DB::table('v2_machine_failover_execution')->where('status','running')->exists()
-            || MachineCloudTask::query()->where('resource_id', $r->id)->whereNotIn('status',MachineCloudTask::TERMINAL)->exists()
-            || MachineProvisionTask::query()->where('account_id', $r->account_id)->where(fn ($q) => $q
-                ->whereNotIn('status',['accepted','failed','cancelled'])
-                ->orWhere(fn ($q) => $q->whereNotNull('dispatched_at')->whereNull('external_id')))->exists()
-            || DB::table('v2_machine_dns_transition')->whereNotIn('state',['verified','recovered','cancelled'])->exists()
-            || DB::table('v2_machine_failover_dns_run')->whereNotIn('status',['completed','cancelled','stopped','failed'])->exists())
+        $grants = MachineFailoverHandoverGrant::query()->whereNotNull('writer_slot');
+        $runs = DB::table('v2_machine_failover_execution')->where('status','running');
+        $writes = DB::table('v2_machine_failover_dns_run')->whereNotIn('status',['completed','cancelled','stopped','failed']);
+        $transitions = DB::table('v2_machine_dns_transition')->whereNotIn('state',['verified','recovered','cancelled']);
+        // Unbound/manual retirements have no proven scope: keep the global fence.
+        if (isset($native['policy_id'])) {
+            $services = MachineFailoverMember::query()->where('machine_id', $r->machine_id)
+                ->orWhere('policy_id', $native['policy_id'])->pluck('service_id');
+            if ($services->isEmpty()) throw new CloudException('identity_changed');
+            $hosts = MachineFailoverDnsSet::query()->whereIn('service_id', $services)->pluck('hostname');
+            $related = $services->merge(MachineFailoverDnsSet::query()->whereIn('hostname', $hosts)->pluck('service_id'));
+            $members = MachineFailoverMember::query()->whereIn('service_id',$related)->get(['machine_id','policy_id']);
+            // A legacy exclusive grant or an unverifiable scope is never "unrelated".
+            foreach ((clone $grants)->get() as $grant) {
+                if (!MachineFailoverPool::valid($grant) || $grant->writer_slot === 1
+                    || $hosts->contains(strtolower(rtrim($grant->stop_receipt['pool']['hostname'], '.'))))
+                    throw new CloudException('task_active');
+            }
+            foreach ([$grants, $runs, $writes] as $query)
+                $query->where(fn ($q) => $q->whereIn('service_id', $related)->orWhereNull('service_id'));
+            $transitions->where(function ($q) use ($members,$hosts,$r) {
+                $instances = MachineOwnedInstance::query()->where('resource_id',$r->id)->select('id');
+                $q->whereIn('from_instance_id',$instances)->orWhereIn('to_instance_id',$instances)
+                    ->orWhereNotIn('dns_id', MachineOwnedDns::query()->whereNotIn('policy_id',$members->pluck('policy_id'))
+                        ->whereNotIn('hostname',$hosts)->whereNotIn('ip',$r->public_ips)->select('id'));
+            });
+        }
+        if ($grants->exists() || $runs->exists() || $writes->exists() || $transitions->exists()
+            || MachineCloudTask::query()->where('resource_id', $r->id)->whereNotIn('status',MachineCloudTask::TERMINAL)->exists())
             throw new CloudException('task_active');
+        foreach (MachineProvisionTask::query()->where('account_id', $r->account_id)->where(fn ($q) => $q
+            ->whereNotIn('status',['accepted','failed','cancelled'])
+            ->orWhere(fn ($q) => $q->whereNotNull('dispatched_at')->whereNull('external_id')))->cursor() as $task) {
+            if (MachineManualCredentialRetry::proven($task)) continue;
+            if (isset($members) && $task->machine_id && !$members->contains('machine_id',$task->machine_id) && $task->external_id
+                && $task->external_id !== $r->external_id && $task->public_ips
+                && !array_intersect(self::addresses($task->public_ips),self::addresses($r->public_ips))) continue;
+            throw new CloudException('task_active');
+        }
     }
 
     private function checkDns(array $ips, ?array $native): void
@@ -126,9 +225,13 @@ final class MachineCloudRetirement
         $sets = MachineFailoverDnsSet::query()->cursor();
         $pending = $native['runs'] ?? [];
         $child = $native['child'] ?? null;
-        $read = function (array $scope) use ($ips, $deadline) {
+        $inventory = [];
+        $read = function (array $scope) use ($ips, $deadline, &$inventory) {
             if (microtime(true) >= $deadline) throw new CloudException('dns_inventory_incomplete');
             $c = MachineDnsCredential::query()->findOrFail($scope['credential_id']);
+            $key = MachineIntentJson::encode([$c->id,$c->revision,$scope['credential_revision'] ?? $c->revision,
+                $scope['provider'] ?? $c->provider,$scope['zone'],$scope['hostname']]);
+            if (isset($inventory[$key])) return $inventory[$key];
             $records = app(DnsProviderClient::class)->inspectRecordSet($c, $scope + ['provider' => $c->provider,
                 'credential_revision' => $c->revision, 'ttl' => 600], $deadline);
             foreach ($records as $record) {
@@ -136,7 +239,7 @@ final class MachineCloudRetirement
                 if (filter_var($value, FILTER_VALIDATE_IP)) $value = inet_ntop(inet_pton($value));
                 if (in_array($value, $ips, true)) throw new CloudException('resource_in_use');
             }
-            return $records;
+            return $inventory[$key] = $records;
         };
         foreach ($sets as $set) {
             $records = $read($set->toArray());
@@ -149,7 +252,7 @@ final class MachineCloudRetirement
             $run = MachineFailoverDnsRun::query()->findOrFail($pending[$set->id]['id']);
             if ($run->set_id !== $set->id || $run->set_revision !== $set->revision) throw new CloudException('config_changed');
             foreach ($run->payload['plan']['actions'] as $action) {
-                if ($native['completed_at'] + (int) ($action['before']['ttl'] ?? 0) > now()->timestamp)
+                if ($native['published_at'] + (int) ($action['before']['ttl'] ?? 0) > now()->timestamp)
                     throw new CloudException('dns_propagation_pending');
             }
             app(MachineDnsRecordSetExecution::class)->verifyReadback($run, $records);

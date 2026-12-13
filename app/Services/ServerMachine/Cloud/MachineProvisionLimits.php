@@ -62,7 +62,8 @@ class MachineProvisionLimits
         if ($permit?->automaticGeneration === null) return [];
         return Task::query()->where('machine_id',$policy->machine_id)->where('slot',$policy->slot)
             ->where('status','failed')->whereNotNull('evidence->manual_no_create')->where('created_at','>=',time()-86400)
-            ->get()->filter(fn ($task) => MachineManualCredentialRetry::proven($task) && $permit->automaticCandidate($task))->pluck('id')->all();
+            ->get()->filter(fn ($task) => MachineManualCredentialRetry::proven($task)
+                && ($permit->automaticCandidate($task) || $permit->sameFirstTemplate($task)))->pluck('id')->all();
     }
 
     public function policyCount(Policy $policy, ?string $except = null): int

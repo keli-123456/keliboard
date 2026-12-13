@@ -348,12 +348,24 @@ class MachineNativeDnsAdmission
     public function completionCurrent(Attempt $attempt, Task $task): bool
     {
         try {
-            $r = $attempt->payload['native_completion'] ?? []; $member = Member::query()->findOrFail($attempt->execution_member_id);
+            $member = Member::query()->findOrFail($attempt->execution_member_id);
             $instance = Instance::query()->where('task_id', $task->id)->firstOrFail(); $policy = Policy::query()->findOrFail($member->policy_id);
-            if ($attempt->status !== 'completed' || $member->phase !== 'completed' || !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task)
+            return app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task)
+                && $this->completedLink($attempt, $task, $this->sourcePin($policy, $instance));
+        } catch (\Throwable) { return false; }
+    }
+
+    // A historical target must be exactly the sealed source of the following promotion.
+    // This verifies the link, never the health or current DNS of the active instance.
+    public function completedLink(Attempt $attempt, Task $task, array $published): bool
+    {
+        try {
+            $r = $attempt->payload['native_completion'] ?? []; $member = Member::query()->findOrFail($attempt->execution_member_id);
+            if ($attempt->task_id !== $task->id || $attempt->status !== 'completed' || $member->phase !== 'completed'
+                || $task->status !== 'accepted' || $member->policy_id !== ($published['instance']['policy_id'] ?? null)
                 || ($r['attempt_id'] ?? null) !== $attempt->id || ($r['execution_id'] ?? null) !== $member->execution_id
                 || !is_string($r['seal'] ?? null) || !hash_equals($r['seal'], $this->seal(array_diff_key($r, ['seal' => true])))
-                || ($task->evidence['native_dns_completion'] ?? null) !== $r['seal'] || !MachineIntentJson::same($this->sourcePin($policy, $instance), $r['published_pin'])) return false;
+                || ($task->evidence['native_dns_completion'] ?? null) !== $r['seal'] || !MachineIntentJson::same($published, $r['published_pin'])) return false;
             foreach ($r['runs'] as $set => $receipt) {
                 $run = DnsRun::query()->find($receipt['id']);
                 if (!$run || $run->status !== 'completed' || $run->set_id !== $set || ($run->payload['native_binding']['attempt_id'] ?? null) !== $attempt->id

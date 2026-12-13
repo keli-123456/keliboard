@@ -34,6 +34,7 @@ final class MachineFailoverPendingReportPair
             || !(($t->deadline_at > time() && in_array($t->status, ['waiting_provider','waiting_initialization','waiting_agent',
                 'waiting_node_reports','waiting_ipv4_probe','awaiting_acceptance'], true)) || MachineFailoverPendingSource::reviewActive($t, $pin))) return null;
         try {
+            $pin = app(MachineFailoverPendingSource::class)->reportPin($t);
             app(MachineFailoverPendingSource::class)->assertTask($t, $pin);
             $peer = app(MachineInstanceOwnership::class)->siblings($machine, null, $service->id)->filter(fn ($i) =>
                 (($i->status === 'active' && $i->active_policy_id === $i->policy_id) || $i->status === 'retained') && $i->resource_id

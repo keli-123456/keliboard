@@ -18,16 +18,17 @@ final class MachineFailoverFirstInstanceJob implements ShouldQueue, ShouldBeUniq
     public int $timeout = MachineFailoverQueue::JOB_TIMEOUT;
     public int $uniqueFor = 90;
 
-    public function __construct(public readonly string $taskId)
+    public function __construct(public readonly string $taskId, public readonly bool $confirmationOnly = false)
     {
-        $this->onConnection(MachineFailoverQueue::CONNECTION)->onQueue(MachineFailoverQueue::OPERATOR_NAME);
+        $this->onConnection(MachineFailoverQueue::operatorConnection())->onQueue(MachineFailoverQueue::OPERATOR_NAME);
     }
 
-    public function uniqueId(): string { return $this->taskId; }
+    public function uniqueId(): string { return (($this->confirmationOnly ?? false) ? 'confirm:' : '') . $this->taskId; }
 
     public function handle(MachineFailoverPendingSource $sources): void
     {
-        if ($this->job && ($this->job->getConnectionName() !== $this->connection || $this->job->getQueue() !== $this->queue)) return;
-        $sources->resume($this->taskId);
+        if ($this->job && ($this->job->getConnectionName() !== MachineFailoverQueue::operatorConnection()
+            || $this->job->getQueue() !== MachineFailoverQueue::OPERATOR_NAME)) return;
+        $sources->resume($this->taskId, $this->confirmationOnly ?? false);
     }
 }

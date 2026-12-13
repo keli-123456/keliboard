@@ -28,6 +28,7 @@ final class MachineFailoverPendingSource
             $pin = ['service' => $service->id, 'service_revision' => $service->revision, 'generation' => (int) $auto->generation,
                 'admin' => (int) $auto->admin_id, 'id' => $row['id'], 'revision' => $row['revision'],
                 'template' => hash('sha256', MachineIntentJson::encode($row['policy']))];
+            if (isset($row['retry_after_task'])) $pin['retry_after_task'] = $row['retry_after_task'];
             try {
                 MachineFailoverOperatorPermit::pending($pin, function () use ($row, $pin) {
                     $task = isset($row['first_task_id']) ? Task::query()->useWritePdo()->findOrFail($row['first_task_id']) : null;
@@ -36,11 +37,20 @@ final class MachineFailoverPendingSource
                         $this->ready($task, $pin, true);
                         return;
                     }
+                    if ($task && in_array($task->status, ['failed','cancelled'], true) &&
+                        ((!$task->dispatched_at && MachineManualCredentialRetry::emptyIdentity($task)) || MachineManualCredentialRetry::proven($task))) {
+                        DB::transaction(function () use ($task, $pin) {
+                            $this->assertTask($task,$pin,lock:true);
+                            $this->releaseFirst($task->fresh());
+                        });
+                        return;
+                    }
                     if ($task && in_array($task->status, Task::TERMINAL, true) && $task->status !== 'awaiting_acceptance')
                         throw new CloudException($task->reason ?: 'candidate_not_ready');
                     $provision = app(MachineProvisionService::class);
                     if (!$task) {
                         $this->entry($pin);
+                        $this->assertRetry($pin, $row);
                         if (!Schema::hasTable('v2_machine_owned_instance') || !Schema::hasColumn('v2_server_machine_release', 'binary_sha256'))
                             throw new CloudException('release_unavailable');
                         MachineFailoverAgentRelease::current();
@@ -48,7 +58,7 @@ final class MachineFailoverPendingSource
                         $catalog = app(MachineCloudCatalog::class);
                         $fresh = $catalog->read($policy->credential_group_id, $policy->provider);
                         $catalog->validate($row['policy'] + ['catalog_fingerprint' => $fresh['fingerprint']]);
-                        $plan = app(MachineFailoverCredentials::class)->selection($policy)
+                        $plan = app(MachineFailoverCredentials::class)->selection($policy, describeCredentialWait:true)
                             + $policy->only(['machine_id', 'slot', 'region', 'size', 'image', 'monthly_limit_usd'])
                             + ['panel_origin' => app(ProvisionBootstrap::class)->configuredOrigin(), 'authorized_keys' => []];
                         $id = $provision->queuePendingSource($plan, $pin)['id'];
@@ -63,28 +73,92 @@ final class MachineFailoverPendingSource
         return $reason;
     }
 
-    public function resume(string $id): void
+    // The pending slot has no policy ID yet. Retain the previous task ID for both
+    // the cooldown proof and the next deterministic request key.
+    public function releaseFirst(Task $task): void
+    {
+        $pin = $task->payload['pending_source'];
+        $svc = Service::query()->lockForUpdate()->findOrFail($pin['service']);
+        $rows = $svc->pending_members;
+        foreach ($rows as $i => $row) {
+            if ($row['id'] !== $pin['id'] || ($row['first_task_id'] ?? null) !== $task->id) continue;
+            $this->retryAt($task,$row,$svc->id);
+            unset($rows[$i]['first_task_id']);
+            $rows[$i]['retry_after_task'] = $task->id;
+            $svc->pending_members = $rows;
+            $svc->saveOrFail();
+            return;
+        }
+        throw new CloudException('candidate_cleanup_scope_changed');
+    }
+
+    private function retryAt(Task $task, array $row, int $service): int
+    {
+        $pin = $task->payload['pending_source'] ?? [];
+        if (isset($pin['operation']) || ($pin['service'] ?? null) !== $service || $pin['id'] !== $row['id']
+            || $pin['revision'] !== $row['revision'] || $task->slot !== self::slot($pin)
+            || $pin['template'] !== hash('sha256', MachineIntentJson::encode($row['policy'])))
+            throw new CloudException('initial_source_scope_changed');
+        if (isset($task->payload['auto_candidate_cleanup']['delete_dispatched_at']))
+            return app(MachineCandidateRetry::class)->confirmedChild($task)['retry_at'];
+        if (MachineManualCredentialRetry::proven($task)) return 0;
+        if (!$task->dispatched_at && MachineManualCredentialRetry::emptyIdentity($task) && $task->finished_at
+            && in_array($task->status,['failed','cancelled'],true))
+            return $task->finished_at + max(5, (int)$row['policy']['cooldown_seconds']);
+        throw new CloudException('candidate_cleanup_unconfirmed');
+    }
+
+    private function assertRetry(array $pin, array $row): void
+    {
+        if (($pin['retry_after_task'] ?? null) !== ($row['retry_after_task'] ?? null))
+            throw new CloudException('initial_source_scope_changed');
+        if (isset($pin['retry_after_task'])) {
+            $at = $this->retryAt(Task::query()->useWritePdo()->findOrFail($pin['retry_after_task']), $row,$pin['service']);
+            if (app(MachineCandidateRetry::class)->cooling(['retry_at'=>$at])) throw new CloudException('replacement_cooldown');
+        }
+    }
+
+    public function firstPolicy(Task $task, array $pin): Policy
+    {
+        $this->assertTask($task,$pin);
+        [, $row] = $this->entry($pin);
+        return new Policy($row['policy'] + ['slot'=>$task->slot, 'revision'=>$pin['revision']]);
+    }
+
+    public function resume(string $id, bool $confirmationOnly = false): void
     {
         $task = Task::query()->useWritePdo()->find($id);
         $pin = $task?->payload['pending_source'] ?? null;
         if (MachineManualChildReplacement::is($pin ?? [])) return; // Dedicated operator ticket owns the lease.
         if (!$pin || !$task->dispatched_at || (in_array($task->status, Task::TERMINAL, true) && $task->status !== 'awaiting_acceptance')) return;
+        if (app(MachineCandidateRetry::class)->pendingChild($task)) {
+            app(MachineCandidateRetry::class)->confirmAutomatic($task);
+            return;
+        }
+        if ($confirmationOnly) return;
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $pin['service'])->first();
         if (!$auto || !$auto->enabled) return;
-        if (!MachineFailoverChildReplacement::is($pin)) $pin = $this->currentPin($pin, $auto);
+        // A stale queue ticket may finish an existing DELETE, but only a fresh
+        // service scan can advance a replacement after a change of authorization.
+        if (MachineFailoverChildReplacement::is($pin) && $pin['generation'] !== (int)$auto->generation) return;
+        $pin = $this->currentPin($pin, $auto);
         MachineFailoverOperatorPermit::pending($pin, fn () => $this->progress($task, $pin));
     }
 
     public function progress(Task $task, array $pin): void
     {
         if (MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true) throw new CloudException('initial_source_not_authorized');
+        $retry = app(MachineCandidateRetry::class);
+        if ($retry->pendingChild($task) && !MachineManualChildReplacement::is($pin)) {
+            $retry->confirmAutomatic($task);
+            return;
+        }
         $this->assertTask($task, $pin);
         app(MachineProvisionService::class)->process($task->id);
         $task->refresh();
         if ($task->status === 'awaiting_acceptance') $this->ready($task, $pin);
-        elseif (($pin['operation'] ?? null) === MachineFailoverChildReplacement::MODE
-            && $task->status === 'waiting_ipv4_probe') {
-            app(MachineCandidateRetry::class)->advanceChild($task, $pin);
+        elseif ($task->status === 'waiting_ipv4_probe' && !MachineManualChildReplacement::is($pin)) {
+            $retry->advanceChild($task, $pin);
         }
     }
 
@@ -171,6 +245,15 @@ final class MachineFailoverPendingSource
         return [$svc, $row];
     }
 
+    public static function occupied(Service $svc, ?string $except = null): int
+    {
+        $ids = array_diff(array_column($svc->pending_members ?? [],'first_task_id'), [$except]);
+        $free = Task::query()->whereIn('id',$ids)->whereIn('status',['failed','cancelled'])->lockForUpdate()->get()
+            ->filter(fn ($row) => (!$row->dispatched_at && MachineManualCredentialRetry::emptyIdentity($row))
+                || MachineManualCredentialRetry::proven($row))->count();
+        return count($ids) - $free;
+    }
+
     public function assertTask(Task $task, array $pin, bool $bind = false, bool $lock = false): void
     {
         if (MachineFailoverChildReplacement::is($pin)) {
@@ -192,11 +275,12 @@ final class MachineFailoverPendingSource
         foreach (['provider','region','size','image'] as $key)
             if ($plan[$key] !== $template[$key]) throw new CloudException('initial_source_scope_changed');
         if ($bind || ($lock && !$task->dispatched_at)) {
+            $this->assertRetry($pin,$row);
             app(MachineCandidateRetry::class)->assertCleanupClear($svc->id);
-            $others = array_diff(array_column($svc->pending_members, 'first_task_id'), [$task->id]);
+            $others = self::occupied($svc,$task->id);
             $rotations = Schema::hasColumn('v2_machine_failover_member','auto_task_id')
                 ? MachineFailoverMember::query()->where('service_id',$svc->id)->whereNotNull('auto_task_id')->count() : 0;
-            if ($rotations + Task::query()->whereIn('id', $others)->whereNotIn('status', ['accepted','failed','cancelled'])->count() >= $svc->max_parallel
+            if ($rotations + $others >= $svc->max_parallel
                 || (Schema::hasTable('v2_machine_failover_execution') && MachineFailoverExecution::query()
                     ->where('service_id', $svc->id)->where('status', 'running')->exists())) throw new CloudException('task_active');
         }
@@ -208,21 +292,70 @@ final class MachineFailoverPendingSource
         }
     }
 
-    public function assertCallback(Task $task): void
+    // Readback and a late, authenticated bootstrap receipt may only touch this
+    // already-dispatched task. They never issue a permit for provisioning or promotion.
+    public function boundReceipt(Task $task): ?MachineFailoverMember
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $pin = $task->payload['pending_source'] ?? [];
+        if (!$pin || !$task->dispatched_at || $task->slot !== self::slot($pin)
+            || (isset($pin['operation']) && $pin['operation'] !== MachineFailoverChildReplacement::MODE))
+            throw new CloudException('candidate_cleanup_scope_changed');
+        $svc = Service::query()->useWritePdo()->lockForUpdate()->findOrFail($pin['service']);
+        if (isset($pin['operation'])) {
+            $member = MachineFailoverMember::query()->where('service_id',$svc->id)->where('policy_id',$pin['policy'])
+                ->where('auto_task_id',$task->id)->where('machine_id',$task->machine_id)->lockForUpdate()->find($pin['member']);
+            if (!$member || $member->policy_revision !== $pin['revision'] || $member->auto_joined_at !== $pin['joined']
+                || !MachineOwnedInstance::query()->where('active_policy_id',$pin['policy'])->whereKey($pin['source'])->exists())
+                throw new CloudException('candidate_cleanup_scope_changed');
+            return $member;
+        }
+        $row = collect($svc->pending_members ?? [])->firstWhere('id',$pin['id']);
+        if (($row['first_task_id'] ?? null) !== $task->id || $row['revision'] !== $pin['revision']
+            || $row['policy']['machine_id'] !== $task->machine_id
+            || hash('sha256',MachineIntentJson::encode($row['policy'])) !== $pin['template'])
+            throw new CloudException('candidate_cleanup_scope_changed');
+        return null;
+    }
+
+    public function assertCallback(Task $task): bool
     {
         $pin = $task->payload['pending_source'];
         if (MachineManualChildReplacement::is($pin)) {
             if (!$task->dispatched_at) throw new CloudException('invalid_callback');
             $this->assertTask($task,$pin);
-            return;
+            return true;
         }
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $pin['service'])->first();
-        if (!$task->dispatched_at || !$auto || !$auto->enabled) throw new CloudException('invalid_callback');
-        $this->assertTask($task, MachineFailoverChildReplacement::is($pin) ? $pin : $this->currentPin($pin, $auto));
+        if (!$task->dispatched_at || !$auto) throw new CloudException('invalid_callback');
+        if (!$auto->enabled) {
+            $machine = ServerMachine::query()->useWritePdo()->find($task->machine_id);
+            if ((int)$auto->generation <= $pin['generation'] || !$machine?->is_active
+                || !hash_equals($task->machine_authority,hash('sha256',(string)$machine->token))
+                || $task->admin_id !== $pin['admin'] || isset($task->payload['auto_candidate_cleanup']['delete_dispatched_at']))
+                throw new CloudException('invalid_callback');
+            $this->boundReceipt($task);
+            return false;
+        }
+        $this->assertTask($task, $this->currentPin($pin, $auto));
+        return true;
     }
 
-    private function currentPin(array $pin, object $auto): array
+    public function reportPin(Task $task): array
     {
+        $pin = $task->payload['pending_source'];
+        if (MachineManualChildReplacement::is($pin)) return $pin;
+        $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id',$pin['service'])->first();
+        if (!$task->dispatched_at || !$auto || !$auto->enabled) throw new CloudException('initial_source_scope_changed');
+        return $this->currentPin($pin,$auto);
+    }
+
+    public function currentPin(array $pin, object $auto): array
+    {
+        if (MachineFailoverChildReplacement::is($pin)) {
+            if ($pin['service_revision'] !== (int)$auto->service_revision || $pin['generation'] > (int)$auto->generation)
+                throw new CloudException('initial_source_scope_changed');
+        }
         return array_replace($pin, ['admin' => (int) $auto->admin_id, 'generation' => (int) $auto->generation,
             'service_revision' => (int) $auto->service_revision]);
     }

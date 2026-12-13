@@ -43,11 +43,29 @@ final class MachineFailoverOperatorPermit
         return $this->phase === 'pending' && self::enabled() && $this->firstInstance === $pin;
     }
 
+    public function pendingPin(): array
+    {
+        if (!$this->firstInstance || !$this->allowsPending($this->firstInstance)) throw new CloudException('initial_source_not_authorized');
+        return $this->firstInstance;
+    }
+
+    // Budget-only match. A previous refusal never authorizes another POST.
+    public function sameFirstTemplate(Task $task): bool
+    {
+        $current = $this->firstInstance;
+        $prior = $task->payload['pending_source'] ?? [];
+        if (!$current || !$this->allowsPending($current) || !isset($current['retry_after_task'])
+            || isset($prior['operation']) || isset($current['operation'])) return false;
+        foreach (['id','revision','service','template'] as $key)
+            if (!isset($current[$key]) || $current[$key] !== ($prior[$key] ?? null)) return false;
+        return $task->slot === MachineFailoverPendingSource::slot($current);
+    }
+
     public function automaticCandidate(Task $task): bool
     {
         if ($this->automaticGeneration === null || !self::enabled()) return false;
         $pin = $task->payload['pending_source'] ?? [];
-        if ($pin) return ($pin['operation'] ?? null) === MachineFailoverChildReplacement::MODE && $this->allowsPending($pin);
+        if ($pin) return !MachineManualChildReplacement::is($pin) && $this->allowsPending($pin);
         if ($this->phase !== 'worker' || !isset($task->payload['coordinated_attempt'])) return false;
         $attempt = Attempt::query()->find($task->payload['coordinated_attempt']);
         return $attempt && app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt,$task)

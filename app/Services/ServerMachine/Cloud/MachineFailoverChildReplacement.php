@@ -30,6 +30,11 @@ final class MachineFailoverChildReplacement
             if (MachineManualChildReplacement::is($pin)) return; // Only the confirmed manual run may advance this task.
             if (!self::is($pin) || ($pin['member'] ?? null) !== $member->id) throw new CloudException('ownership_mismatch');
             $retry = MachineManualCredentialRetry::proven($task);
+            if ($retry && $pin['generation'] !== (int)$auto->generation) {
+                // A proven refusal has no instance to resume. Never reuse old failure evidence for a new POST.
+                $this->releaseUndispatched($member,$task);
+                return;
+            }
             if ($retry && ($sample['state'] ?? null) === 'healthy') {
                 $this->closeRecoveredRefusal($pin,$task,$sample);
                 return;
@@ -40,6 +45,7 @@ final class MachineFailoverChildReplacement
                 return;
             }
             if (!$retry && in_array($task->status, ['needs_review','failed','cancelled'], true)) throw new CloudException($task->reason ?: 'candidate_not_ready');
+            if ($task->dispatched_at) $pin = app(MachineFailoverPendingSource::class)->currentPin($pin,$auto);
         } else {
             if ($member->credential_wait_task_id && ($sample['state'] ?? null) === 'healthy') {
                 $old = Task::query()->useWritePdo()->find($member->credential_wait_task_id) ?? throw new CloudException('original_intent_only');
@@ -212,7 +218,7 @@ final class MachineFailoverChildReplacement
             $current = Member::query()->whereKey($member->id)->lockForUpdate()->firstOrFail();
             $row = Task::query()->whereKey($task->id)->lockForUpdate()->firstOrFail();
             if (($stoppedPin !== null && !MachineIntentJson::same($row->payload['pending_source'] ?? [],$stoppedPin))
-                || $current->auto_task_id !== $row->id || $row->dispatched_at || $row->external_id
+                || $current->auto_task_id !== $row->id || ($row->dispatched_at && ($stoppedPin !== null || !MachineManualCredentialRetry::proven($row))) || $row->external_id
                 || !in_array($row->status,['queued','failed','cancelled'],true)) throw new CloudException('task_active');
             if ($row->status === 'queued') {
                 $reason = $stoppedPin === null ? 'source_changed' : 'native_stop_requested';
@@ -284,8 +290,16 @@ final class MachineFailoverChildReplacement
     {
         [$policy, $member, $source, $auto, $svc] = $this->scope($pin, $bind || $lock);
         $plan = $task->payload['plan'];
-        if (!MachineIntentJson::same($task->payload['pending_source'] ?? [], $pin) || $task->slot !== $policy->slot
-            || $task->machine_id !== $policy->machine_id || $task->admin_id !== $pin['admin'] || !$task->installation_id
+        $stored = $task->payload['pending_source'] ?? [];
+        $originalAdmin = $stored['admin'] ?? null;
+        // Only a task already sent to the provider can continue under a fresh switch
+        // generation. Keep the original encrypted intent, source, service revision and audit actor.
+        if (!$bind && $task->dispatched_at && ($stored['operation'] ?? null) === self::MODE
+            && $stored['generation'] < $pin['generation']) {
+            $stored = array_replace($stored, ['generation'=>$pin['generation'], 'admin'=>$pin['admin']]);
+        }
+        if (!MachineIntentJson::same($stored, $pin) || $task->slot !== $policy->slot
+            || $task->machine_id !== $policy->machine_id || $task->admin_id !== $originalAdmin || !$task->installation_id
             || $task->installation_id === $source->installation_id || ($bind ? $member->auto_task_id !== ($task->payload['manual_child_previous'] ?? $task->payload['auto_child_previous'] ?? null) : $member->auto_task_id !== $task->id)
             || (isset($task->payload['manual_child_previous']) && !MachineManualChildReplacement::is($pin))
             || (isset($task->payload['auto_child_previous']) && MachineManualChildReplacement::is($pin))
@@ -320,8 +334,8 @@ final class MachineFailoverChildReplacement
             // Current reads after taking the service lock, even under MySQL REPEATABLE READ.
             $others = Member::query()->where('service_id',$svc->id)->where('id','!=',$member->id)
                 ->whereNotNull('auto_task_id')->lockForUpdate()->get(['id'])->count();
-            $pending = array_column($svc->pending_members ?? [], 'first_task_id');
-            if ($others + count($pending) >= $svc->max_parallel || (Schema::hasTable('v2_machine_failover_execution')
+            $pending = MachineFailoverPendingSource::occupied($svc);
+            if ($others + $pending >= $svc->max_parallel || (Schema::hasTable('v2_machine_failover_execution')
                 && MachineFailoverExecution::query()->where('service_id',$svc->id)->where('status','running')
                     ->when($manual, fn ($q) => $q->where('id','!=',$pin['execution']))->lockForUpdate()->first(['id']))) throw new CloudException('task_active');
         }
