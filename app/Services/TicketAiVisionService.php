@@ -59,13 +59,13 @@ class TicketAiVisionService
     }
 
     /** @return array{supported:bool,completions:array} */
-    public function verifySupport(array $settings, bool $force = false): array
+    public function verifySupport(array $settings, bool $force = false, bool $remember = true): array
     {
         if (!$this->storageReady() || !extension_loaded('gd')) {
             return ['supported' => false, 'completions' => []];
         }
         $key = $this->capabilityKey($settings);
-        $cached = Cache::get($key);
+        $cached = $force ? null : Cache::get($key);
         if (!$force && in_array($cached, ['ready', 'unavailable'], true)) {
             return ['supported' => $cached === 'ready', 'completions' => []];
         }
@@ -96,7 +96,9 @@ class TicketAiVisionService
             $attempt['log']['status'] = 'failed';
             $attempt['log']['error_code'] = 'vision_unsupported';
         }
-        Cache::put($key, $supported ? 'ready' : 'unavailable', $supported ? 21600 : 60);
+        if ($remember) {
+            Cache::put($key, $supported ? 'ready' : 'unavailable', $supported ? 21600 : 60);
+        }
 
         return ['supported' => $supported, 'completions' => [$attempt['log']]];
     }

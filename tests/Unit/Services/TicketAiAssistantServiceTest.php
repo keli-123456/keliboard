@@ -102,6 +102,90 @@ final class TicketAiAssistantServiceTest extends TestCase
         $this->assertSame('gpt-6.1-sol', $service->publicSettings()['ticket_ai_model']);
     }
 
+    private function draftSettings(): array
+    {
+        $this->saveSettings((new TicketAiAssistantService())->prepareSettingsForSave([
+            'ticket_ai_enable' => true, 'ticket_ai_model' => 'gpt-6.1-sol', 'risk_ai_model' => 'gpt-6-luna',
+            'ticket_ai_base_url' => 'https://192.0.2.10/v1', 'ticket_ai_api_key' => 'saved-synthetic',
+        ]));
+        return [
+            'workload' => 'ticket', 'base_url' => 'https://192.0.2.10/v1', 'allow_private_provider' => false,
+            'model' => 'gpt-6.3-astra', 'reasoning_effort' => 'medium', 'timeout' => 30, 'max_tokens' => 2048,
+        ];
+    }
+
+    public function test_draft_probes_use_selected_parameters_and_no_real_content_or_saved_settings_writes(): void
+    {
+        $draft = $this->draftSettings();
+        $service = new TicketAiAssistantService();
+        $saved = $service->publicSettings();
+        Http::fake(['*' => Http::response(['choices' => [['message' => ['content' => '{"ping":"ok"}']]]])]);
+        $this->assertSame('gpt-6.3-astra', $service->testDraft($draft)['model']);
+        $draft['workload'] = 'risk';
+        $draft['reasoning_effort'] = 'high';
+        $draft['ticket_ai_api_key'] = 'draft-synthetic';
+        $this->assertTrue($service->testDraft($draft)['ok']);
+        Http::assertSentCount(2);
+        foreach (Http::recorded() as $i => [$request]) {
+            $this->assertSame('gpt-6.3-astra', $request['model']);
+            $this->assertSame(2048, $request['max_completion_tokens']);
+            $this->assertSame($i ? 'high' : 'medium', $request['reasoning_effort']);
+            $this->assertSame($i ? 'json_object' : null, $request['response_format']['type'] ?? null);
+            $this->assertTrue($request->hasHeader('Authorization', 'Bearer ' . ($i ? 'draft' : 'saved') . '-synthetic'));
+            $this->assertCount(2, $request['messages']);
+            $this->assertSame('{"ping":"ok"}', $request['messages'][1]['content']);
+            $this->assertFalse(isset($request['temperature']));
+        }
+        $this->assertSame($saved, $service->publicSettings());
+        $this->assertSame('saved-synthetic', $service->providerSettingsForInternalUse()['api_key']);
+    }
+
+    public function test_draft_does_not_forward_saved_secret_or_relax_endpoint_validation(): void
+    {
+        $draft = $this->draftSettings();
+        Http::fake();
+        $draft['base_url'] = 'https://192.0.2.20/v1';
+        foreach (['authentication', 'unsafe_endpoint'] as $code) {
+            try {
+                (new TicketAiAssistantService())->testDraft($draft);
+                $this->fail('Unsafe draft should not be sent');
+            } catch (\App\Exceptions\TicketAiProviderException $error) {
+                $this->assertSame($code, $error->errorCode());
+            }
+            $draft['base_url'] = 'https://127.0.0.1/v1';
+            $draft['ticket_ai_api_key'] = 'draft-synthetic';
+        }
+        Http::assertNothingSent();
+    }
+
+    public function test_only_saved_ticket_probe_can_recover_circuit_and_risk_probe_requires_valid_json(): void
+    {
+        $draft = $this->draftSettings();
+        $draft['model'] = 'gpt-6.1-sol';
+        $service = new TicketAiAssistantService();
+        $breaker = new \App\Services\TicketAiCircuitBreaker();
+        $breaker->failure($draft['base_url'], $draft['model'], 1, 5);
+        $opened = $breaker->state($draft['base_url'], $draft['model']);
+        $this->assertSame('circuit_open', $service->capabilities()['reason']);
+        $ok = ['choices' => [['message' => ['content' => '{"ping":"ok"}']]]];
+        Http::fake(['*' => Http::sequence()->push([], 429)->push($ok)
+            ->push(['choices' => [['message' => ['content' => 'not JSON']]]])->push($ok)]);
+        foreach (['ticket' => 'rate_limited', 'risk' => 'invalid_response'] as $workload => $code) {
+            try {
+                $service->testDraft(['workload' => $workload] + $draft);
+                $this->fail('Expected a failed synthetic probe');
+            } catch (\App\Exceptions\TicketAiProviderException $error) {
+                $this->assertSame($code, $error->errorCode());
+            }
+            if ($workload === 'ticket') {
+                $this->assertTrue($service->testDraft($draft)['ok']);
+            }
+            $this->assertSame($opened, $breaker->state($draft['base_url'], $draft['model']));
+        }
+        $this->assertTrue($service->testConnection()['ok']);
+        $this->assertTrue($service->capabilities()['available']);
+    }
+
     public function test_a_risk_model_override_cannot_bypass_the_shared_disabled_switch(): void
     {
         $this->saveSettings(['ticket_ai_enable' => false, 'risk_ai_model' => 'gpt-6-luna']);

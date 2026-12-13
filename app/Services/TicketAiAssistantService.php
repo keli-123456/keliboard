@@ -211,12 +211,46 @@ class TicketAiAssistantService
         ];
     }
 
+    /** Probe only synthetic data. Never forward a stored key to a draft endpoint. */
+    public function testDraft(array $draft, ?int $adminId = null): array
+    {
+        $settings = $this->settings();
+        $url = rtrim(trim($draft['base_url']), '/');
+        $key = trim((string) ($draft['ticket_ai_api_key'] ?? ''));
+        if ($key === '') {
+            if ($url !== $settings['base_url']) {
+                throw new TicketAiProviderException('authentication');
+            }
+            $key = $this->apiKey();
+        }
+        $risk = $draft['workload'] === 'risk';
+        if ($risk) {
+            $settings = SubscriptionRiskAiSettings::forProvider($settings);
+        }
+        $settings = array_replace($settings, [
+            'base_url' => $url,
+            'api_key' => $key,
+            'allow_private_provider' => (bool) $draft['allow_private_provider'],
+            'model' => trim($draft['model']),
+            'reasoning_effort' => TicketAiProviderClient::reasoningEffort($draft['model'], $draft['reasoning_effort']),
+            'timeout' => min(45, (int) $draft['timeout']),
+            'max_tokens' => (int) $draft['max_tokens'],
+        ]);
+        return $risk
+            ? $this->probeRisk($settings, $adminId)
+            : $this->probeTicket($settings, $adminId, false);
+    }
+
     /** @return array{ok:bool,model:string,latency_ms:int} */
     public function testConnection(?int $adminId = null): array
     {
-        $settings = $this->settings();
         $this->assertAvailable(true);
-        $providerSettings = array_merge($settings, ['api_key' => $this->apiKey(), 'timeout' => min(45, $settings['timeout'])]);
+        return $this->probeTicket($this->providerSettingsForInternalUse(), $adminId, true);
+    }
+
+    private function probeTicket(array $settings, ?int $adminId, bool $live): array
+    {
+        $providerSettings = array_replace($settings, ['timeout' => min(45, $settings['timeout'])]);
         $messages = [
             ['role' => 'system', 'content' => 'Return a minimal JSON object.'],
             ['role' => 'user', 'content' => '{"ping":"ok"}'],
@@ -225,7 +259,9 @@ class TicketAiAssistantService
 
         try {
             $completion = $this->providerClient->complete($providerSettings, $messages, false);
-            $this->circuitBreaker->success($settings['base_url'], $settings['model']);
+            if ($live) {
+                $this->circuitBreaker->success($settings['base_url'], $settings['model']);
+            }
             $this->recordRequestLog(array_merge(
                 $this->platformScopeFields(),
                 $this->completionLogFields($completion),
@@ -239,7 +275,7 @@ class TicketAiAssistantService
 
             $visionSupported = null;
             if ($settings['vision_enable']) {
-                $probe = $this->vision->verifySupport($providerSettings, true);
+                $probe = $this->vision->verifySupport($providerSettings, true, $live);
                 $visionSupported = $probe['supported'];
                 $this->recordVisionLogs($probe['completions'], $this->platformScopeFields(), null, $adminId, $settings);
             }
@@ -250,7 +286,9 @@ class TicketAiAssistantService
                 'vision_supported' => $visionSupported,
             ];
         } catch (TicketAiProviderException $exception) {
-            $this->circuitBreaker->failure($settings['base_url'], $settings['model'], $settings['failure_threshold'], $settings['cooldown_minutes']);
+            if ($live) {
+                $this->circuitBreaker->failure($settings['base_url'], $settings['model'], $settings['failure_threshold'], $settings['cooldown_minutes']);
+            }
             $this->recordRequestLog(array_merge($this->platformScopeFields(), [
                 'admin_id' => $adminId,
                 'status' => TicketAiRequestLog::STATUS_FAILED,
@@ -271,6 +309,11 @@ class TicketAiAssistantService
         if (!($settings['enabled'] ?? false)) {
             throw new TicketAiProviderException('disabled');
         }
+        return $this->probeRisk($settings, $adminId);
+    }
+
+    private function probeRisk(array $settings, ?int $adminId): array
+    {
         $startedAt = hrtime(true);
         $log = array_merge($this->platformScopeFields(), [
             'admin_id' => $adminId, 'model' => $settings['model'],

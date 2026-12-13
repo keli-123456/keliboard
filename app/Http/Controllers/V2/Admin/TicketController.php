@@ -657,6 +657,26 @@ class TicketController extends Controller
         }
     }
 
+    public function aiTestDraft(Request $request, TicketAiAssistantService $assistant)
+    {
+        $risk = $request->input('workload') === 'risk';
+        $params = $request->validate([
+            'workload' => 'required|string|in:ticket,risk',
+            'base_url' => 'required|url|max:500',
+            'ticket_ai_api_key' => 'nullable|string|max:5000|not_in:__CLEAR__,********',
+            'allow_private_provider' => 'required|boolean',
+            'model' => 'required|string|max:100',
+            'reasoning_effort' => 'required|string|in:low,medium,high,xhigh,max' . ($risk ? ',none' : ''),
+            'max_tokens' => 'required|integer|min:128|max:4096',
+            'timeout' => 'required|integer|min:5|max:' . ($risk ? 45 : 120),
+        ]);
+        try {
+            return $this->success($assistant->testDraft($params, $request->user()?->id));
+        } catch (TicketAiProviderException $exception) {
+            return $this->fail([422, $exception->errorCode()]);
+        }
+    }
+
     public function aiSuggest(Request $request, TicketAiAssistantService $assistant)
     {
         $params = $request->validate([

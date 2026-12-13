@@ -76,6 +76,20 @@ final class TicketAiControllerTest extends TestCase
         $this->assertSame(422, $response->getStatusCode());
     }
 
+    public function test_draft_probe_only_forwards_validated_fields_and_current_admin(): void
+    {
+        $params = ['workload' => 'risk', 'model' => 'gpt-6.3-astra', 'base_url' => 'https://example.test/v1',
+            'reasoning_effort' => 'low', 'max_tokens' => 2048, 'timeout' => 30, 'allow_private_provider' => false];
+        $service = $this->createMock(TicketAiAssistantService::class);
+        $service->expects($this->once())->method('testDraft')->with($params, 42)->willReturn(['ok' => true]);
+        $request = $this->requestForAdmin(42);
+        $request->merge($params + ['messages' => ['ignored'], 'ticket_ai_enable' => true]);
+        $this->assertSame(200, (new TicketController())->aiTestDraft($request, $service)->getStatusCode());
+        $request->merge(['timeout' => 46]);
+        $this->expectException(\Illuminate\Validation\ValidationException::class);
+        (new TicketController())->aiTestDraft($request, $service);
+    }
+
     private function requestForAdmin(int $id): Request
     {
         $admin = new User();

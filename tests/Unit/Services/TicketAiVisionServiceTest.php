@@ -72,6 +72,22 @@ final class TicketAiVisionServiceTest extends TestCase
         $this->assertTrue($service->verifySupport(array_merge($settings, ['api_key' => 'other-key']))['supported']);
     }
 
+    public function test_failed_draft_image_probe_does_not_replace_a_verified_live_capability(): void
+    {
+        $provider = $this->createMock(TicketAiProviderClient::class);
+        $provider->expects($this->exactly(2))->method('complete')->willReturnCallback(function ($settings, $messages) {
+            $code = $this->readProbeCode($messages[1]['content'][1]['image_url']['url']);
+            return $this->completion(['code' => $settings['max_tokens'] === 4096 ? $code : 'invalid']);
+        });
+        $service = new TicketAiVisionService($provider);
+        $settings = array_replace($this->settings(), ['model' => 'gpt-6.3-astra', 'max_tokens' => 4096]);
+        $this->assertTrue($service->verifySupport($settings)['supported']);
+        $draft = array_replace($settings, ['max_tokens' => 2048]);
+        $this->assertFalse($service->verifySupport($draft, true, false)['supported']);
+        $this->assertSame('ready', $service->status($settings));
+        $this->assertSame([], $service->verifySupport($settings)['completions']);
+    }
+
     public function test_text_only_provider_is_not_accepted_and_real_customer_images_are_not_sent(): void
     {
         [$ticket] = $this->fixture();

@@ -388,6 +388,7 @@ class AdminRoute
                 $router->post('/close', [TicketController::class, 'close']);
                 $router->get('/aiCapabilities', [TicketController::class, 'aiCapabilities']);
                 $router->post('/aiTestConnection', [TicketController::class, 'aiTestConnection']);
+                $router->post('/aiTestDraft', [TicketController::class, 'aiTestDraft']);
                 $router->post('/aiSuggest', [TicketController::class, 'aiSuggest']);
                 $router->post('/aiSuggestionFeedback', [TicketController::class, 'aiSuggestionFeedback']);
                 $router->get('/aiStats', [TicketController::class, 'aiStats']);
