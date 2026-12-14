@@ -442,16 +442,6 @@ class TicketService
                 return null;
             }
 
-            $maxPerTicket = max(1, min(10, (int) admin_setting('ticket_ai_auto_reply_max_per_ticket', 3)));
-            $sentCount = TicketMessage::query()
-                ->where('ticket_id', $ticketId)
-                ->where('is_auto_reply', 1)
-                ->where('auto_reply_rule', 'like', 'ai:%')
-                ->count();
-            if ($sentCount >= $maxPerTicket) {
-                return null;
-            }
-
             $senderId = $this->resolveAutoReplySenderId((int) $ticket->user_id);
             if ($senderId === null) {
                 return null;

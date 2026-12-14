@@ -162,7 +162,8 @@ class TicketAiAutoReplyService
         $isClarification = $clarification !== null;
         $result = $isClarification
             ? $this->assistant->suggestClarification($ticket, $clarification)
-            : $this->assistant->suggest($ticket, null, null, $sourceMessageId, $lastAttempt);
+            : $this->assistant->suggest($ticket, null, null, $sourceMessageId, $lastAttempt,
+                fn (array $candidate): bool => $this->shouldTryAlternative($ticket, $sourceMessage, $candidate));
         $suggestionId = isset($result['suggestion_id']) ? (int) $result['suggestion_id'] : null;
         if (!$isClarification && $suggestionId && ($result['risk'] ?? null) === 'medium'
             && empty($result['image_analysis']['text_only'])
@@ -175,11 +176,6 @@ class TicketAiAutoReplyService
             $suggestionId = isset($result['suggestion_id']) ? (int) $result['suggestion_id'] : null;
             $isClarification = true;
         }
-        if ($this->conversation->isDuplicateDraft($ticket, (string) ($result['draft'] ?? ''), $result['image_analysis'] ?? null)) {
-            $this->assistant->discardAutomationSuggestion($suggestionId, $ticketId);
-            $this->conversation->recordRejected($ticket, $sourceMessage, $suggestionId, 'duplicate_reply');
-            return;
-        }
         $rejection = $this->rejectionReason($result);
         if ($rejection !== null) {
             $this->conversation->recordRejected($ticket, $sourceMessage, $suggestionId, $rejection);
@@ -191,6 +187,12 @@ class TicketAiAutoReplyService
                 'risk' => $result['risk'] ?? null,
                 'confidence' => $result['confidence'] ?? null,
             ]);
+            return;
+        }
+
+        if ($this->conversation->isDuplicateDraft($ticket, $result['draft'], $result['image_analysis'] ?? null)) {
+            $this->assistant->discardAutomationSuggestion($suggestionId, $ticketId);
+            $this->conversation->recordRejected($ticket, $sourceMessage, $suggestionId, 'duplicate_reply');
             return;
         }
 
@@ -209,6 +211,18 @@ class TicketAiAutoReplyService
             $this->conversation->recordRejected($ticket, $sourceMessage, $suggestionId, 'send_conflict');
             return;
         }
+    }
+
+    private function shouldTryAlternative(Ticket $ticket, TicketMessage $source, array $candidate): bool
+    {
+        if (!empty($candidate['system_grounded']) || $this->rejectionReason($candidate) !== null
+            || !in_array($candidate['category'] ?? '', ['客户端连接', '订阅与节点'], true)
+            || !$this->conversation->isDuplicateDraft($ticket, $candidate['draft'], $candidate['image_analysis'] ?? null)) {
+            return false;
+        }
+        $current = $ticket->fresh();
+        return $current && $this->canGenerate($current, $source)
+            && $this->conversation->preflight($current, $source)['allow'];
     }
 
     private function isEnabled(bool $isNewTicket): bool

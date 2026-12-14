@@ -290,7 +290,8 @@ final class TicketAiAutomationSendTest extends TestCase
     {
         [, $source] = $this->fixture();
         $worker = $this->retryWorker($source);
-        Http::fake(['*' => Http::response([], 429)]);
+        Http::fakeSequence()->push([], 429)->push([], 429)->push([], 429, ['Retry-After' => '42'])
+            ->push($this->answerPayload());
         $this->attempt($source, 1, 10)->handle($worker);
         $this->travel(10)->seconds();
         $this->attempt($source, 2, 30)->handle($worker);
@@ -305,8 +306,38 @@ final class TicketAiAutomationSendTest extends TestCase
             $job->failed($error);
         }
         Http::assertSentCount(3);
-        $this->assertSame('provider_retries_exhausted', TicketAiConversationEvent::sole()->reason);
+        $this->assertSame('provider_rate_limited', TicketAiConversationEvent::sole()->reason);
         $this->assertSame(0, TicketMessage::where('is_auto_reply', 1)->count());
+        $worker->process($source->ticket_id, $source->id, true);
+        $next = TicketMessage::create(['ticket_id' => $source->ticket_id, 'user_id' => 10, 'message' => '更新订阅仍然报错']);
+        $this->attempt($next, 1, 42)->handle($worker);
+        Http::assertSentCount(3);
+        $this->travel(42)->seconds();
+        $worker->process($source->ticket_id, $next->id, false);
+        $worker->process($source->ticket_id, $next->id, false);
+        Http::assertSentCount(4);
+        $this->assertSame($next->id, TicketAiConversationEvent::where('event', 'sent')->sole()->source_message_id);
+    }
+
+    public function test_legacy_provider_holds_need_same_scope_rate_limit_evidence_and_no_takeover(): void
+    {
+        (require base_path('database/migrations/2026_07_13_000002_create_ticket_ai_request_logs.php'))->up();
+        $service = app(TicketAiConversationService::class);
+        foreach (['missing', 'wrong_scope', 'staff', 'different_error', 'sensitive', 'rate_limited'] as $case) {
+            [$ticket, $source] = $this->fixture();
+            if ($case !== 'missing') {
+                TicketAiRequestLog::record(['ticket_id' => $ticket->id,
+                    'site_id' => $case === 'wrong_scope' ? 42 : null,
+                    'error_code' => $case === 'different_error' ? 'timeout' : 'rate_limited']);
+            }
+            $service->recordFailure($ticket->id, $source->id, 'provider_retries_exhausted');
+            if (in_array($case, ['staff', 'sensitive'], true)) {
+                TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => $case === 'staff' ? 99 : 10,
+                    'message' => $case === 'staff' ? '我来处理' : '申请退款']);
+            }
+            $next = TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => 10, 'message' => '如何导入？']);
+            $this->assertSame($case === 'rate_limited', $service->preflight($ticket, $next)['allow'], $case);
+        }
     }
 
     public function test_retry_after_is_respected_and_new_messages_or_staff_stop_old_retries(): void
@@ -469,17 +500,124 @@ final class TicketAiAutomationSendTest extends TestCase
         Http::assertSentCount(2);
     }
 
-    public function test_low_risk_model_hold_is_reconsidered_only_after_a_new_supplement_and_sent_once(): void
+    public function test_default_eight_answers_and_saved_limits_exclude_delivered_clarifications(): void
+    {
+        foreach ([8, 3, 1] as $limit) {
+            $this->settings($limit === 8 ? [] : ['ticket_ai_auto_reply_max_per_ticket' => $limit]);
+            [$ticket, $source, $template] = $this->fixture();
+            $template->update(['model' => 'system:clarification']);
+            $this->assertNotNull($this->send($ticket, $source, $template,
+                $this->approval($template) + ['grounding_type' => 'controlled_clarification']));
+            for ($n = 1; $n <= $limit + 1; $n++) {
+                $next = TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => 10, 'message' => "补充 $n"]);
+                $ticket->refresh()->update(['reply_status' => Ticket::REPLY_STATUS_WAITING_ADMIN]);
+                $draft = $template->replicate();
+                $draft->fill(['status' => 'generated', 'draft' => "排查 $n", 'model' => 'test-model'])->save();
+                $this->assertSame($n <= $limit, $this->send($ticket, $next, $draft) !== null, "limit $limit answer $n");
+            }
+            $state = TicketAiConversation::where('ticket_id', $ticket->id)->sole();
+            $this->assertSame('reply_limit_reached', $state->handoff_reason);
+            $this->assertSame(1, $state->follow_up_count);
+            $this->assertSame($limit, TicketAiConversationEvent::where('ticket_id', $ticket->id)->where('event', 'sent')->count());
+            $extra = TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => 10, 'message' => '再次补充']);
+            $this->assertFalse(app(TicketAiConversationService::class)->preflight($ticket, $extra)['allow']);
+        }
+    }
+
+    public function test_a_human_taking_over_during_the_first_draft_prevents_the_alternative_request(): void
+    {
+        [$ticket, $source, $first] = $this->fixture();
+        $first->update(['draft' => '请检查更新订阅时的网络连接。']);
+        $this->assertNotNull($this->send($ticket, $source, $first));
+        $ticket->refresh()->update(['reply_status' => Ticket::REPLY_STATUS_WAITING_ADMIN]);
+        $next = TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => 10, 'message' => '已检查，更新仍然失败']);
+        $worker = $this->retryWorker($next);
+        Http::fake(function () use ($ticket) {
+            $human = TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => 99, 'message' => '人工处理']);
+            app(TicketAiConversationService::class)->recordHumanReply($ticket, $human);
+            return Http::response($this->answerPayload());
+        });
+        $worker->process($ticket->id, $next->id, false);
+        Http::assertSentCount(1);
+        $this->assertSame('human_replied', TicketAiConversation::sole()->handoff_reason);
+        $this->assertSame(1, TicketMessage::where('is_auto_reply', 1)->count());
+    }
+
+    public function test_an_alternative_cannot_cycle_back_to_a_previously_sent_step(): void
+    {
+        [$ticket, $source, $first] = $this->fixture();
+        $this->assertNotNull($this->send($ticket, $source, $first));
+        $ticket->refresh()->update(['reply_status' => Ticket::REPLY_STATUS_WAITING_ADMIN]);
+        $next = TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => 10, 'message' => '已导入，仍然报错']);
+        $second = $first->replicate();
+        $second->fill(['draft' => '请检查客户端核心是否在运行。'])->save();
+        $this->assertNotNull($this->send($ticket, $next, $second));
+        $this->assertTrue(app(TicketAiConversationService::class)->isDuplicateDraft($ticket, $first->draft));
+    }
+
+    public static function alternativeAnswers(): array
+    {
+        return [
+            'different safe step' => ['请切换到另一网络后，单独测试订阅更新。', 'low', null],
+            'still duplicate' => ['请检查更新订阅时的网络连接。', 'low', 'duplicate_reply'],
+            'must review alternative' => ['请人工复核。', 'high', 'risk_not_low'],
+        ];
+    }
+
+    #[DataProvider('alternativeAnswers')]
+    public function test_duplicate_answer_gets_one_alternative_with_the_same_safety_gates(
+        string $draft, string $risk, ?string $reason
+    ): void {
+        [$ticket, $source, $first] = $this->fixture();
+        $first->update(['draft' => '请检查更新订阅时的网络连接。']);
+        $this->assertNotNull($this->send($ticket, $source, $first));
+        $ticket->refresh()->update(['reply_status' => Ticket::REPLY_STATUS_WAITING_ADMIN]);
+        $next = TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => 10, 'message' => '检查后更新订阅依然失败']);
+        $worker = $this->retryWorker($next);
+        $alternative = $this->answerPayload();
+        $alternative['choices'][0]['message']['content'] = json_encode([
+            'draft' => $draft, 'risk' => $risk, 'category' => '客户端连接', 'confidence' => 0.96,
+            'needs_human' => false, 'knowledge_refs' => [],
+        ]);
+        Http::fakeSequence()->push($this->answerPayload())->push($alternative);
+        $worker->process($ticket->id, $next->id, false);
+        $worker->process($ticket->id, $next->id, false);
+        Http::assertSentCount(2);
+        $this->assertStringContainsString('换一种安全', json_encode(Http::recorded()[1][0]->data(), JSON_UNESCAPED_UNICODE));
+        $this->assertSame($reason, TicketAiConversation::sole()->handoff_reason);
+        $this->assertSame($reason ? 1 : 2, TicketMessage::where('is_auto_reply', 1)->count());
+        if ($reason === null) {
+            $this->assertSame($draft, TicketMessage::latest('id')->first()->message);
+        }
+    }
+
+    public static function resumableHolds(): array
+    {
+        return [
+            'low-risk request for detail' => ['needs_human', 'low', 'generated'],
+            'technical reassessment' => ['risk_not_low', 'medium', 'generated'],
+            'fresh details after repeated draft' => ['duplicate_reply', 'low', 'discarded'],
+        ];
+    }
+
+    #[DataProvider('resumableHolds')]
+    public function test_model_hold_is_reconsidered_only_after_a_new_supplement_and_sent_once(
+        string $reason, string $risk, string $status
+    ): void
     {
         [$ticket, $source, $held] = $this->fixture();
-        $held->update(['needs_human' => true]);
+        $held->update(['needs_human' => $reason !== 'duplicate_reply', 'risk' => $risk,
+            'status' => $status, 'category' => '订阅与节点']);
         $conversation = app(TicketAiConversationService::class);
-        $conversation->recordRejected($ticket, $source, (int) $held->id, 'needs_human');
+        $conversation->recordRejected($ticket, $source, (int) $held->id, $reason);
         $this->assertFalse($conversation->preflight($ticket, $source)['allow']);
+        $repeat = TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => 10, 'message' => $source->message]);
+        $this->assertFalse($conversation->preflight($ticket, $repeat)['allow']);
         $supplement = TicketMessage::create(['ticket_id' => $ticket->id, 'user_id' => $ticket->user_id,
             'message' => 'Windows Clash，已补充版本，错误为核心尚未启动。']);
         $suggestion = $held->replicate();
-        $suggestion->fill(['needs_human' => false, 'draft' => '请先启动客户端核心，再测试已选节点。'])->save();
+        $suggestion->fill(['status' => 'generated', 'risk' => 'low', 'needs_human' => false,
+            'draft' => '请先启动客户端核心，再测试已选节点。'])->save();
         $assistant = $this->createMock(TicketAiAssistantService::class);
         $assistant->expects($this->once())->method('suggest')->willReturn($this->approval($suggestion));
         $worker = new TicketAiAutoReplyService($assistant);
@@ -493,7 +631,7 @@ final class TicketAiAutomationSendTest extends TestCase
         $this->assertSame(1, $state->auto_reply_count);
         $this->assertSame(['handoff', 'resumed', 'sent'], TicketAiConversationEvent::where('ticket_id', $ticket->id)->orderBy('id')->pluck('event')->all());
         $this->assertSame(1, TicketMessage::where('ticket_id', $ticket->id)->where('is_auto_reply', true)->count());
-        $this->assertSame('generated', $held->fresh()->status);
+        $this->assertSame($status, $held->fresh()->status);
         $this->assertSame('sent', $suggestion->fresh()->status);
     }
 
@@ -501,6 +639,14 @@ final class TicketAiAutomationSendTest extends TestCase
     {
         return [
             'medium risk' => [['risk' => 'medium'], []],
+            'medium security' => [['risk' => 'medium', 'category' => '账号安全'], ['reason' => 'risk_not_low']],
+            'medium payment' => [['risk' => 'medium', 'category' => '支付退款'], ['reason' => 'risk_not_low']],
+            'high technical' => [['risk' => 'high'], ['reason' => 'risk_not_low']],
+            'technical after human request' => [['risk' => 'medium'], ['reason' => 'risk_not_low', 'old_message' => '请转人工']],
+            'technical after withdrawal' => [['risk' => 'medium'], ['reason' => 'risk_not_low', 'old_message' => '我要提现']],
+            'no new evidence' => [['risk' => 'medium'], ['reason' => 'risk_not_low', 'new_message' => '在吗？']],
+            'account compromise' => [['risk' => 'medium'], ['reason' => 'risk_not_low', 'old_message' => '账号被盗了']],
+            'transfer to staff' => [['risk' => 'medium'], ['reason' => 'risk_not_low', 'old_message' => '请转接人工']],
             'high risk' => [['risk' => 'high'], []],
             'refund' => [['category' => '支付退款'], []],
             'account security' => [['category' => '账号安全'], []],

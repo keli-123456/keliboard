@@ -57,8 +57,11 @@ class ProcessTicketAiAutoReplyJob implements ShouldQueue
             app(TicketAiConversationService::class)->recordFailure(
                 $this->ticketId,
                 $this->sourceMessageId,
-                $exception instanceof TicketAiProviderException && $exception->retryable()
-                    ? 'provider_retries_exhausted' : 'automation_exception'
+                match (true) {
+                    $exception instanceof TicketAiProviderException && $exception->errorCode() === 'rate_limited' => 'provider_rate_limited',
+                    $exception instanceof TicketAiProviderException && $exception->retryable() => 'provider_retries_exhausted',
+                    default => 'automation_exception',
+                }
             );
         } catch (Throwable) {
         }

@@ -95,7 +95,7 @@ class TicketAiAssistantService
             'ticket_ai_auto_reply_min_confidence' => max(0.5, min(1.0, (float) admin_setting('ticket_ai_auto_reply_min_confidence', 0.9))),
             'ticket_ai_auto_reply_require_knowledge' => (bool) admin_setting('ticket_ai_auto_reply_require_knowledge', true),
             'ticket_ai_auto_reply_allowed_categories' => $this->publicAutoReplyCategories(),
-            'ticket_ai_auto_reply_max_per_ticket' => max(1, min(10, (int) admin_setting('ticket_ai_auto_reply_max_per_ticket', 3))),
+            'ticket_ai_auto_reply_max_per_ticket' => TicketAiConversationService::answerLimit(),
             'ticket_ai_base_url' => $settings['base_url'],
             'ticket_ai_allow_private_provider' => $settings['allow_private_provider'],
             'ticket_ai_model' => $settings['model'],
@@ -362,7 +362,11 @@ class TicketAiAssistantService
         }
     }
 
-    public function suggest(Ticket $ticket, ?string $instruction = null, ?int $adminId = null, ?int $automationSourceId = null, bool $lastAttempt = false): array
+    /** @param null|callable(array):bool $retryDuplicate */
+    public function suggest(
+        Ticket $ticket, ?string $instruction = null, ?int $adminId = null, ?int $automationSourceId = null,
+        bool $lastAttempt = false, ?callable $retryDuplicate = null
+    ): array
     {
         $workflowStartedAt = hrtime(true);
         $settings = $this->settings();
@@ -430,72 +434,88 @@ class TicketAiAssistantService
             }
             $imageHeld = $analysis !== null && $analysis['status'] !== 'ready' && empty($analysis['text_only']);
             $controlled = !$imageHeld && $controlledDraft !== null;
-            $completion = $imageHeld || $controlled ? null
-                : $this->completeSuggestion($providerSettings, $messages, $requestScope, $automatic, $deadline);
-            if ($completion !== null) {
-                $this->circuitBreaker->success($settings['base_url'], $settings['model']);
-            }
-            $result = $this->normalizeAiResult(
-                (string) ($completion['content'] ?? ''),
-                $knowledge,
-                $imageHeld ? ['draft' => $analysis['summary'],
-                    'category' => '客户端连接', 'risk' => 'medium', 'needs_human' => true, 'confidence' => 0.0]
-                    : ($controlled ? ['draft' => $controlledDraft, 'category' => '客户端连接',
-                        'risk' => 'low', 'needs_human' => false, 'confidence' => 1.0]
-                        : (is_array($completion['decoded']) ? $completion['decoded'] : null)),
-                $imageHeld || $controlled || (bool) $completion['structured']
-            );
-            $result = $this->businessContext->applyGuardrails(
-                $result,
-                (array) ($context['business'] ?? [])
-            );
-            if ($completion !== null && !$result['system_grounded'] && !$result['needs_human']) {
-                $result['draft'] = TicketAiConversationService::trimRepeatedQuestions($result['draft'], $context['support_progress']);
-            }
-            if ($controlled && !$result['needs_human'] && !$result['system_grounded']) {
-                $result['draft'] = $controlledDraft;
-                $result['official_reply'] = $proof + ['source_message_id' => $automationSourceId,
-                    'source_hash' => hash('sha256', $sourceText)];
-                $result['system_grounded'] = true;
-                $result['grounding_type'] = TicketAiOfficialLookup::GROUNDING;
-            } elseif ($lookup !== null && !$imageHeld && !$result['system_grounded']) {
-                $result = $this->applyOfficialReferences($result, $lookup['sources'], $completion['decoded'] ?? null, $automatic);
-            }
-            $result['image_analysis'] = $analysis;
-            if (!empty($analysis['text_only']) && preg_match('/(?:截图|图中|图片|screenshot|image)/iu', $result['draft'])) {
-                // Never auto-send claims about an image we could not verify.
-                $result['needs_human'] = true;
-            }
-            if ($imageHeld) {
-                $result['needs_human'] = true;
-                $result['risk'] = $result['risk'] === 'high' ? 'high' : 'medium';
-                $result['system_grounded'] = false;
-            }
-            $result['operational_evidence'] = (array) ($context['operations'] ?? []);
-            $riskEvidence = array_values(array_filter(
-                (array) ($context['risk']['evidence'] ?? []),
-                static fn (mixed $item): bool => is_array($item)
-            ));
-            $result['risk_evidence'] = $riskEvidence;
-            if ($result['risk_explanation'] === '' && $riskEvidence !== []) {
-                $result['risk_explanation'] = $this->summarizeRiskEvidence($riskEvidence);
-            }
-            if ($this->ticketAsksForRiskExplanation($context)) {
-                if ($riskEvidence === []) {
-                    $result['risk_explanation'] = '没有查询到可核验的近期风控事件，暂时无法判断具体原因，需要人工核查。';
-                    $result['needs_human'] = true;
-                } elseif (!$this->draftCoversRiskEvidence($result['draft'], $riskEvidence)) {
-                    $result['draft'] = $this->sanitizer->sanitize(
-                        rtrim($result['draft'])
-                        . "\n\n经查询，近期风控依据如下：\n"
-                        . $result['risk_explanation']
-                        . "\n如需申诉，请由客服结合账号实际使用情况进一步人工复核。",
-                        5000
-                    );
+            // One alternative shares the original deadline, evidence and image analysis.
+            for ($attempt = 0; $attempt < 2; $attempt++) {
+                $completion = $imageHeld || $controlled ? null
+                    : $this->completeSuggestion($providerSettings, $messages, $requestScope, $automatic, $deadline, $attempt === 0);
+                if ($completion !== null) {
+                    $this->circuitBreaker->success($settings['base_url'], $settings['model']);
                 }
-            }
-            if (TicketAiBusinessContextService::claimsServiceAction($result['draft'])) {
-                $result['needs_human'] = true;
+                $result = $this->normalizeAiResult(
+                    (string) ($completion['content'] ?? ''),
+                    $knowledge,
+                    $imageHeld ? ['draft' => $analysis['summary'],
+                        'category' => '客户端连接', 'risk' => 'medium', 'needs_human' => true, 'confidence' => 0.0]
+                        : ($controlled ? ['draft' => $controlledDraft, 'category' => '客户端连接',
+                            'risk' => 'low', 'needs_human' => false, 'confidence' => 1.0]
+                            : (is_array($completion['decoded']) ? $completion['decoded'] : null)),
+                    $imageHeld || $controlled || (bool) $completion['structured']
+                );
+                $result = $this->businessContext->applyGuardrails(
+                    $result,
+                    (array) ($context['business'] ?? [])
+                );
+                if ($completion !== null && !$result['system_grounded'] && !$result['needs_human']) {
+                    $result['draft'] = TicketAiConversationService::trimRepeatedQuestions($result['draft'], $context['support_progress']);
+                }
+                if ($controlled && !$result['needs_human'] && !$result['system_grounded']) {
+                    $result['draft'] = $controlledDraft;
+                    $result['official_reply'] = $proof + ['source_message_id' => $automationSourceId,
+                        'source_hash' => hash('sha256', $sourceText)];
+                    $result['system_grounded'] = true;
+                    $result['grounding_type'] = TicketAiOfficialLookup::GROUNDING;
+                } elseif ($lookup !== null && !$imageHeld && !$result['system_grounded']) {
+                    $result = $this->applyOfficialReferences($result, $lookup['sources'], $completion['decoded'] ?? null, $automatic);
+                }
+                $result['image_analysis'] = $analysis;
+                if (!empty($analysis['text_only']) && preg_match('/(?:截图|图中|图片|screenshot|image)/iu', $result['draft'])) {
+                    // Never auto-send claims about an image we could not verify.
+                    $result['needs_human'] = true;
+                }
+                if ($imageHeld) {
+                    $result['needs_human'] = true;
+                    $result['risk'] = $result['risk'] === 'high' ? 'high' : 'medium';
+                    $result['system_grounded'] = false;
+                }
+                $result['operational_evidence'] = (array) ($context['operations'] ?? []);
+                $riskEvidence = array_values(array_filter(
+                    (array) ($context['risk']['evidence'] ?? []),
+                    static fn (mixed $item): bool => is_array($item)
+                ));
+                $result['risk_evidence'] = $riskEvidence;
+                if ($result['risk_explanation'] === '' && $riskEvidence !== []) {
+                    $result['risk_explanation'] = $this->summarizeRiskEvidence($riskEvidence);
+                }
+                if ($this->ticketAsksForRiskExplanation($context)) {
+                    if ($riskEvidence === []) {
+                        $result['risk_explanation'] = '没有查询到可核验的近期风控事件，暂时无法判断具体原因，需要人工核查。';
+                        $result['needs_human'] = true;
+                    } elseif (!$this->draftCoversRiskEvidence($result['draft'], $riskEvidence)) {
+                        $result['draft'] = $this->sanitizer->sanitize(
+                            rtrim($result['draft'])
+                            . "\n\n经查询，近期风控依据如下：\n"
+                            . $result['risk_explanation']
+                            . "\n如需申诉，请由客服结合账号实际使用情况进一步人工复核。",
+                            5000
+                        );
+                    }
+                }
+                if (TicketAiBusinessContextService::claimsServiceAction($result['draft'])) {
+                    $result['needs_human'] = true;
+                }
+                if ($attempt > 0 || !$automatic || !$retryDuplicate || $completion === null
+                    || $this->remainingCompletionSeconds($deadline) < self::MIN_COMPLETION_SECONDS
+                    || !$retryDuplicate($result)) {
+                    break;
+                }
+                $this->recordRequestLog(array_merge($requestScope, $this->completionLogFields($completion), [
+                    'status' => TicketAiRequestLog::STATUS_SUCCESS,
+                ]));
+                array_splice($messages, -1, 0, [[
+                    'role' => 'system',
+                    'content' => '上一份草稿重复了已给出的答复或已问过的问题。请结合用户最新补充，换一种安全、可验证的排查方法，'
+                        . '不要改写原步骤或重复索要信息。证据不足或没有其他安全方案时设置 needs_human=true。仍须遵守原有格式和所有安全限制。',
+                ]]);
             }
             $suggestion = $this->persistSuggestion($scopeFields, $ticket, $adminId, $settings, $result, $instruction);
 
@@ -532,7 +552,7 @@ class TicketAiAssistantService
         }
     }
 
-    private function completeSuggestion(array $settings, array $messages, array $log, bool $automatic, ?int $deadline): array
+    private function completeSuggestion(array $settings, array $messages, array $log, bool $automatic, ?int $deadline, bool $allowFormatRetry = true): array
     {
         $retry = false;
         while (true) {
@@ -558,7 +578,7 @@ class TicketAiAssistantService
                     'latency_ms' => (int) round((hrtime(true) - $startedAt) / 1_000_000),
                     'prompt_chars' => $this->messageChars($messages),
                 ]));
-                if ($retry || !$automatic || $error->errorCode() !== 'invalid_response'
+                if ($retry || !$allowFormatRetry || !$automatic || $error->errorCode() !== 'invalid_response'
                     || !in_array($error->responseIssue, ['missing_content', 'truncated', 'invalid_schema', 'unstructured'], true)
                     || $this->remainingCompletionSeconds($deadline) < self::MIN_COMPLETION_SECONDS) {
                     throw $error;

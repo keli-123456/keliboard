@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Ticket;
 use App\Models\TicketAiConversation;
 use App\Models\TicketAiConversationEvent;
+use App\Models\TicketAiRequestLog;
 use App\Models\TicketAiSuggestion;
 use App\Models\TicketMessage;
 use Illuminate\Support\Facades\DB;
@@ -14,9 +15,27 @@ class TicketAiConversationService
 {
     private const RESUMABLE_HANDOFF_REASONS = ['category_not_allowed'];
     private const IMAGE_CLARIFICATION_SENT = 'image_clarification_sent';
+    private const TECHNICAL_CATEGORIES = ['客户端连接', '订阅与节点'];
+
+    public static function answerLimit(): int
+    {
+        return max(1, min(10, (int) (admin_setting('ticket_ai_auto_reply_max_per_ticket', 8) ?? 8)));
+    }
+
+    private function answerLimitReached(Ticket $ticket): bool
+    {
+        // Only a recorded, delivered clarification is free. Untracked legacy replies still count.
+        $clarifications = TicketAiConversationEvent::where('ticket_id', $ticket->id)
+            ->where('event', 'follow_up_sent')->whereIn('reason', ['clarification_sent', self::IMAGE_CLARIFICATION_SENT])
+            ->whereNotNull('reply_message_id')->select('reply_message_id');
+
+        return TicketMessage::where('ticket_id', $ticket->id)
+            ->where('is_auto_reply', 1)->where('auto_reply_rule', 'like', 'ai:%')
+            ->whereNotIn('id', $clarifications)->count() >= self::answerLimit();
+    }
 
     private const HUMAN_REQUEST_PATTERNS = [
-        '人工客服', '转人工', '找人工', '真人客服', '人工处理', '人工回复',
+        '人工客服', '转人工', '转接人工', '找人工', '真人客服', '人工处理', '人工回复',
         '找客服', '转接客服', '客服人员', '人工接管', '不要ai', '别用ai',
         '不要机器人', '别用机器人', 'human agent', 'live agent',
     ];
@@ -48,7 +67,7 @@ class TicketAiConversationService
             return ['allow' => false, 'reason' => 'ticket_closed', 'handoff' => false];
         }
         if ($state->status === TicketAiConversation::STATUS_HUMAN_REQUIRED) {
-            if (!$this->resumeLowRiskSupplement($ticket, $sourceMessage, $state)) {
+            if (!$this->resumeOnNewMessage($ticket, $sourceMessage, $state)) {
                 return ['allow' => false, 'reason' => $state->handoff_reason ?: 'human_required', 'handoff' => true];
             }
         }
@@ -73,13 +92,7 @@ class TicketAiConversationService
             return ['allow' => false, 'reason' => 'user_requested_human', 'handoff' => true];
         }
 
-        $sentCount = TicketMessage::query()
-            ->where('ticket_id', $ticket->id)
-            ->where('is_auto_reply', 1)
-            ->where('auto_reply_rule', 'like', 'ai:%')
-            ->count();
-        $maxPerTicket = max(1, min(10, (int) admin_setting('ticket_ai_auto_reply_max_per_ticket', 3)));
-        if ($sentCount >= $maxPerTicket) {
+        if ($this->answerLimitReached($ticket)) {
             $this->handoff($state, $sourceMessage, 'reply_limit_reached');
             return ['allow' => false, 'reason' => 'reply_limit_reached', 'handoff' => true];
         }
@@ -93,52 +106,51 @@ class TicketAiConversationService
         return ['allow' => true, 'reason' => null, 'handoff' => false];
     }
 
-    private function resumeLowRiskSupplement(Ticket $ticket, TicketMessage $source, TicketAiConversation $state): bool
+    private function resumeOnNewMessage(Ticket $ticket, TicketMessage $source, TicketAiConversation $state): bool
     {
-        if (!$this->broadMode() || $state->handoff_reason !== 'needs_human'
+        $reason = $state->handoff_reason;
+        $providerFailure = in_array($reason, ['provider_rate_limited', 'provider_retries_exhausted'], true);
+        $oldLimit = $reason === 'reply_limit_reached';
+        $modelHold = $this->broadMode() && in_array($reason, ['needs_human', 'risk_not_low', 'duplicate_reply'], true);
+        if ((!$providerFailure && !$oldLimit && !$modelHold)
             || (int) $source->ticket_id !== (int) $ticket->id || (int) $source->user_id !== (int) $ticket->user_id
             || (int) $source->id <= (int) $state->last_source_message_id
             || (int) TicketMessage::where('ticket_id', $ticket->id)->max('id') !== (int) $source->id) {
             return false;
         }
 
+        $event = TicketAiConversationEvent::where('conversation_id', $state->id)->latest('id')->first();
+        $scope = $this->scopeFields($ticket);
+        if (!$event || $event->event !== ($providerFailure ? 'failed' : 'handoff') || $event->reason !== $reason
+            || (int) $event->ticket_id !== (int) $ticket->id
+            || (int) $event->source_message_id !== (int) $state->last_source_message_id
+            || $event->only(array_keys($scope)) !== $scope) {
+            return false;
+        }
+
         $messages = TicketMessage::where('ticket_id', $ticket->id)->orderBy('id')->get();
+        $previous = $messages->find($state->last_source_message_id);
+        if (!$previous || (int) $previous->user_id !== (int) $ticket->user_id
+            || ($oldLimit && $this->answerLimitReached($ticket))
+            || ($reason === 'provider_retries_exhausted' && !$this->wasRateLimited($previous, $event))) {
+            return false;
+        }
+        if ($modelHold && (!$this->hasNewDetails($source, $previous) || !$this->canReassessSuggestion($ticket, $event))) {
+            return false;
+        }
+
         $business = app(TicketAiBusinessContextService::class);
+        $automation = app(TicketAiAutoReplyService::class);
         foreach ($messages as $message) {
             if ((int) $message->user_id !== (int) $ticket->user_id && !$message->is_auto_reply) {
                 return false;
             }
             if ((int) $message->user_id === (int) $ticket->user_id
                 && ($business->requiresHumanReview((string) $ticket->subject . "\n" . (string) $message->message)
-                    || $this->requestsHuman($ticket, $message))) {
+                    || $this->requestsHuman($ticket, $message)
+                    || $automation->exclusionReason($ticket, $message) !== null)) {
                 return false;
             }
-        }
-
-        // Only a persisted low-risk model hold can be reconsidered on a new user message.
-        $event = TicketAiConversationEvent::where('conversation_id', $state->id)->latest('id')->first();
-        if (!$event || $event->event !== 'handoff' || $event->reason !== 'needs_human'
-            || (int) $event->source_message_id !== (int) $state->last_source_message_id) {
-            return false;
-        }
-        $suggestion = TicketAiSuggestion::whereKey($event->suggestion_id)->where('ticket_id', $ticket->id)
-            ->whereNull('admin_id')->where('status', TicketAiSuggestion::STATUS_GENERATED)->first();
-        if (!$suggestion || !$suggestion->structured_output || $suggestion->risk !== 'low' || !$suggestion->needs_human
-            || !is_finite((float) $suggestion->confidence)
-            || (float) $suggestion->confidence < max(0.5, min(1.0, (float) admin_setting('ticket_ai_auto_reply_min_confidence', 0.9)))
-            || (float) $suggestion->confidence > 1
-            || !in_array($suggestion->category, ['客户端连接', '订阅与节点', '套餐订单', '其他'], true)
-            || ($suggestion->image_analysis !== null && ($suggestion->image_analysis['status'] ?? null) !== 'ready')) {
-            return false;
-        }
-        foreach (['site_id', 'agent_user_id', 'agent_domain_id'] as $field) {
-            if ((int) $suggestion->{$field} !== (int) $ticket->{$field}) {
-                return false;
-            }
-        }
-        $scopeType = $ticket->agent_user_id ? 'agent' : ($ticket->site_id ? 'site' : 'platform');
-        if ($suggestion->scope_type !== $scopeType) {
-            return false;
         }
 
         $state->status = TicketAiConversation::STATUS_ACTIVE;
@@ -149,10 +161,64 @@ class TicketAiConversationService
         $state->save();
         $this->recordEvent($state, 'resumed', 'user_supplement_resumed', [
             'source_message_id' => (int) $source->id,
-            'suggestion_id' => (int) $suggestion->id,
+            'suggestion_id' => $event->suggestion_id,
         ]);
 
         return true;
+    }
+
+    private function hasNewDetails(TicketMessage $source, TicketMessage $previous): bool
+    {
+        if ($source->attachments()->exists()) {
+            return true;
+        }
+        $text = $this->normalizedMessage($source);
+        return $text !== $this->normalizedMessage($previous)
+            && preg_match('/[\pL\pN]/u', $text) === 1
+            && !preg_match('/^(?:在吗|有人吗|你好|谢谢|好的|收到|hi|hello|thanks|ok)[\pP\s]*$/u', $text);
+    }
+
+    private function wasRateLimited(TicketMessage $previous, TicketAiConversationEvent $event): bool
+    {
+        // Older jobs used a single reason for all provider failures. Do not infer a 429 without evidence.
+        if (!DB::connection()->getSchemaBuilder()->hasTable('v2_ticket_ai_request_log')) {
+            return false;
+        }
+        $log = TicketAiRequestLog::where('ticket_id', $event->ticket_id)->whereNull('admin_id')
+            ->whereBetween('created_at', [(int) $previous->created_at, (int) $event->created_at])
+            ->latest('id')->first();
+        return $log && $log->status === TicketAiRequestLog::STATUS_FAILED && $log->error_code === 'rate_limited'
+            && $log->only(['scope_type', 'agent_user_id', 'agent_domain_id', 'site_id'])
+                === $event->only(['scope_type', 'agent_user_id', 'agent_domain_id', 'site_id']);
+    }
+
+    private function canReassessSuggestion(Ticket $ticket, TicketAiConversationEvent $event): bool
+    {
+        // A previous decision is evidence for reassessment, never permission to send that draft.
+        $duplicate = $event->reason === 'duplicate_reply';
+        $suggestion = TicketAiSuggestion::whereKey($event->suggestion_id)->where('ticket_id', $ticket->id)
+            ->whereNull('admin_id')->where('status', $duplicate
+                ? TicketAiSuggestion::STATUS_DISCARDED : TicketAiSuggestion::STATUS_GENERATED)->first();
+        if (!$suggestion || !$suggestion->structured_output
+            || !is_finite((float) $suggestion->confidence)
+            || (float) $suggestion->confidence < max(0.5, min(1.0, (float) admin_setting('ticket_ai_auto_reply_min_confidence', 0.9)))
+            || (float) $suggestion->confidence > 1
+            || ($suggestion->image_analysis !== null && ($suggestion->image_analysis['status'] ?? null) !== 'ready')) {
+            return false;
+        }
+        foreach ($this->scopeFields($ticket) as $field => $value) {
+            if ($suggestion->{$field} !== $value) {
+                return false;
+            }
+        }
+        $technical = in_array($suggestion->category, self::TECHNICAL_CATEGORIES, true);
+        return match ($event->reason) {
+            'needs_human' => $suggestion->risk === 'low' && $suggestion->needs_human
+                && ($technical || in_array($suggestion->category, ['套餐订单', '其他'], true)),
+            'risk_not_low' => $technical && $suggestion->risk === 'medium',
+            'duplicate_reply' => $technical && $suggestion->risk === 'low' && !$suggestion->needs_human,
+            default => false,
+        };
     }
 
     public function clarification(Ticket $ticket, TicketMessage $sourceMessage): ?string
@@ -314,12 +380,20 @@ class TicketAiConversationService
             return true;
         }
         $questions = self::questions($draft);
-        if (!$questions) {
+        if (!$questions && !$state?->last_draft_hash) {
             return false;
         }
         $recent = TicketMessage::where('ticket_id', $ticket->id)->latest('id')->limit(12)->get(['user_id', 'message'])
             ->map(fn ($row) => ['role' => (int) $row->user_id === (int) $ticket->user_id ? 'user' : 'assistant',
                 'content' => (string) $row->message])->all();
+        foreach ($recent as $turn) {
+            if ($turn['role'] === 'assistant' && trim($turn['content']) === trim($draft)) {
+                return true;
+            }
+        }
+        if (!$questions) {
+            return false;
+        }
         $progress = self::progress($recent, (string) $ticket->subject, $analysis);
         return (bool) array_intersect($questions, array_merge($progress['provided'], $progress['already_asked']));
     }
