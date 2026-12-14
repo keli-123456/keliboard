@@ -183,17 +183,17 @@ trait TestsMemberRetryAcceptance
         return ['legacy' => [false], 'aliyun_separate_member_A_records' => [true]];
     }
 
-    public function test_member_retry_acceptance_recent_setup_must_wait_for_account_cooldown(): void
+    public function test_member_retry_acceptance_recent_sibling_does_not_block_a_shared_account(): void
     {
-        try {
-            $this->memberRetryAcceptanceFixture(sourceAge: 120);
-            $this->fail('New source tasks must not bypass the account cooldown.');
-        } catch (\App\Services\ServerMachine\Cloud\CloudException $error) {
-            $this->assertSame('credential_group_exhausted', $error->getMessage());
-        }
-        $this->assertSame(2, MachineProvisionTask::query()->count());
-        $this->assertSame(0, MachineFailoverAttempt::query()->count());
-        $this->assertCount(0, $this->posts);
+        $f = $this->memberRetryAcceptanceFixture(sourceAge: 120);
+        $sibling = $f['b']['source']->fresh()->toArray();
+        $run = $this->advance($f['run']);
+        $this->assertSame('waiting_initialization', $run['members'][0]['phase'], json_encode($run));
+        $this->assertSame($f['account']->id, $this->task()->account_id);
+        $this->assertSame($sibling, $f['b']['source']->fresh()->toArray());
+        $this->assertSame(3, MachineProvisionTask::query()->count());
+        $this->assertSame(1, MachineFailoverAttempt::query()->count());
+        $this->assertCount(1, $this->posts);
         $this->assertSame(0, $this->candidateDeletes);
         $this->assertSame(0, $this->dnsWrites);
     }

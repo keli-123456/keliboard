@@ -361,11 +361,6 @@ final class MachineFailoverChildReplacement
             $ownership = app(MachineInstanceOwnership::class);
             $ownership->assertExclusive($policy);
             if (!$manual && app(MachineProvisionLimits::class)->memberDailyLimitBlocksReplacement($policy,$task->id)) throw new CloudException('daily_budget_reached');
-            $accounts = app(MachineCloudCredentialHealth::class)->sameAccountIds(\App\Models\MachineCloudAccount::query()->findOrFail($task->account_id));
-            $last = Task::query()->whereIn('account_id',$accounts)->where('id','!=',$task->id)
-                ->whereNotIn('id',array_keys(MachinePlannedRetry::cooled($policy, $manual)))
-                ->whereNotIn('id',app(MachineProvisionLimits::class)->absentInEpisode($policy))->max('dispatched_at');
-            if ($last && $last + $policy->cooldown_seconds > time()) throw new CloudException('cooldown_active');
             // Current reads after taking the service lock, even under MySQL REPEATABLE READ.
             $others = Member::query()->where('service_id',$svc->id)->where('id','!=',$member->id)
                 ->whereNotNull('auto_task_id')->lockForUpdate()->get(['id'])->count();

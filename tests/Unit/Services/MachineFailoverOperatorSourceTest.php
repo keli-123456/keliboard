@@ -782,6 +782,11 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 [$otherMember,$otherPolicy]=MachineTemplateRebind::resolve($service,$otherEntry,$automation);
                 self::assertSame($child,$otherMember->id);
                 self::assertSame('g6-standard-2',$otherPolicy->size);
+                // The first member has just been accepted on this group's only token.
+                self::assertGreaterThan(time()-120, $task->created_at);
+                $choice = app(\App\Services\ServerMachine\Cloud\MachineFailoverCredentials::class)
+                    ->selection(new \App\Models\MachineFailoverPolicy($otherEntry['policy'] + ['slot'=>$otherPolicy->slot]), describeCredentialWait:true);
+                self::assertSame($task->account_id, $choice['account_id']);
                 $otherTask=$this->acceptTemplateSource($peerTask,$otherEntry,$automation,$otherPolicy,$machine,true);
                 self::assertSame($before,$rows);
                 self::assertNull($scan->invoke($auto,$automation));
@@ -851,7 +856,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         $task=$source->replicate()->fill(['id'=>(string)\Illuminate\Support\Str::uuid(),'request_key'=>hash('sha256',$marker),
             'payload'=>['pending_source'=>$pin,'plan'=>$plan,'request'=>$request],'marker'=>$marker,'status'=>'queued',
             'installation_id'=>str_repeat($second ? '8' : '5',32),'machine_id'=>$machine->id,'machine_authority'=>$next->machine_authority,'slot'=>$next->slot,
-            'deadline_at'=>time()+1800,'evidence'=>[],'dispatched_at'=>null,'external_id'=>null,'provider_created_at'=>null,'public_ips'=>null]);
+            'created_at'=>time()-41,'deadline_at'=>time()+1800,'evidence'=>[],'dispatched_at'=>null,'external_id'=>null,'provider_created_at'=>null,'public_ips'=>null]);
         $task->save();
         $pending=app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class);
         DB::transaction(fn()=>$pending->assertTask($task,$pin,true,true));

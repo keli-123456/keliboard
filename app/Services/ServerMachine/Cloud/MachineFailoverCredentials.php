@@ -62,8 +62,8 @@ class MachineFailoverCredentials
             $ids = $health->sameAccountIds($full);
             $history = Task::query()->creationAttempts()->whereIn('account_id', $ids);
             $attempts = (clone $history)->where('created_at', '>=', time() - 86400)->count();
-            $last = (clone $history)->whereNotIn('id', array_keys(MachinePlannedRetry::cooled($policy, $manualPreview)))->max('created_at');
-            if ($last !== null && $last + $policy->cooldown_seconds > time()) continue;
+            // Account history ranks eligible tokens; it is not a cross-member timer.
+            $last = $history->max('created_at');
             try { $limits->assertAvailable($full); } catch (CloudException $error) {
                 if (!in_array($error->getMessage(), ['daily_budget', 'task_active', 'credential_capacity_full'], true)) throw $error;
                 continue;
@@ -116,6 +116,9 @@ class MachineFailoverCredentials
             'reason' => 'single_credential', 'next_account_id' => null, 'next_account_revision' => null];
         $health = app(MachineCloudCredentialHealth::class); $pool = $this->pool($policy->credential_group_id, $policy->provider);
         $current = Account::query()->findOrFail($task->account_id); $plan = $task->payload['plan']; $candidates = [];
+        // A legacy POST without a no-create receipt must not rotate through a
+        // possible alias of the same account. This guard belongs to this task only.
+        $requireDistinct = $task->dispatched_at !== null && !MachineManualCredentialRetry::proven($task);
         $limits = app(MachineProvisionLimits::class);
         $absent = $limits->absentInEpisode($policy);
         $remaining = $manual || $policy->daily_limit === 0 || MachineFailoverOperatorPermit::current()?->coversMemberReplacement($policy->id)
@@ -125,8 +128,8 @@ class MachineFailoverCredentials
         foreach ($pool['accounts'] as $row) {
             $account = Account::query()->findOrFail($row->id); $ids = $health->sameAccountIds($account);
             $history = Task::query()->creationAttempts()->whereIn('account_id', $ids);
-            $last = (clone $history)->whereNotIn('id', array_merge($absent, array_keys(MachinePlannedRetry::cooled($policy, $manual))))->max('created_at');
-            $available = true;
+            $last = $history->max('created_at');
+            $available = !$requireDistinct || !in_array($current->id, $ids, true);
             try { $limits->assertAvailable($account); } catch (CloudException $error) {
                 if (!in_array($error->getMessage(), ['daily_budget', 'task_active', 'credential_capacity_full'], true)) throw $error;
                 $available = false;
@@ -135,8 +138,7 @@ class MachineFailoverCredentials
                 'credential_key' => $health->credentialKey($account), 'identity_key' => $health->identityKey($account),
                 'attempts' => (clone $history)->where('created_at', '>=', time() - 86400)->count(), 'last_attempt_at' => $last ?? 0,
                 'eligible' => $health->status($account, $plan)['eligible'] && $available,
-                'budget_available' => $remaining > 0
-                    && ($last === null || $last + $policy->cooldown_seconds <= time())];
+                'budget_available' => $remaining > 0];
         }
         usort($candidates, fn ($a, $b) => [$a['attempts'], $a['last_attempt_at'], $a['id']] <=> [$b['attempts'], $b['last_attempt_at'], $b['id']]);
         return app(MachineCredentialRotationPlanner::class)->decide($failure, ['id' => $current->id, 'provider' => $current->provider,

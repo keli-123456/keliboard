@@ -119,9 +119,24 @@ class MachineFailoverShadowTest extends TestCase
     }
     public function test_collected_failure_makes_only_a_virtual_plan_with_shared_account_capacity(): void
     {
+        foreach (Task::query()->where('account_id', $this->account->id)->get() as $index => $task) {
+            $task->update(['created_at' => $this->clock - 45, 'dispatched_at' => $this->clock - 44,
+                'external_id' => (string) (901 + $index)]);
+        }
         $this->trigger(); $before = $this->database(); DB::enableQueryLog(); $view = $this->view(); $queries = DB::getQueryLog(); DB::disableQueryLog();
         $this->assertSame(['would_replace', 'waiting'], array_column($view['members'], 'decision'));
+        foreach ($view['members'] as $member) {
+            $this->assertSame(2, $member['budget']['account_attempts_24h']);
+            $this->assertNull($member['budget']['cooldown_until']);
+            $this->assertNotContains('replacement_cooldown', $member['blockers']);
+        }
         $this->assertContains('shared_account_wait', $view['members'][1]['blockers']); $this->assertSame(1, $view['planned_attempts']);
+        // A confirmed cleanup can delay its own retry but must not occupy the sibling's lane.
+        $retry = [$this->policies[0]->id => ['confirmed_at' => $this->clock - 1, 'retry_at' => $this->clock + 59]];
+        $next = app(MachineFailoverShadow::class)->report($this->service['id'], 1, $this->admin->id, retries: $retry);
+        $byPolicy = array_column($next['members'], null, 'policy_id');
+        $this->assertSame('would_replace', $byPolicy[$this->policies[1]->id]['decision']);
+        $this->assertContains('replacement_cooldown', $byPolicy[$this->policies[0]->id]['blockers']);
         $this->assertEquals(0, $view['planned_monthly_reservation_usd']); $this->assertFalse($view['monetary_gate']); $this->assertFalse($view['writes_reserved']);
         $this->assertSame($before, $this->database());
         foreach ($queries as $query) $this->assertDoesNotMatchRegularExpression('/^\s*(insert|update|delete|replace|alter|create|drop)\b/i', $query['query']);

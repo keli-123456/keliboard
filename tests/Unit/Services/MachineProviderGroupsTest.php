@@ -745,7 +745,7 @@ class MachineProviderGroupsTest extends TestCase
             throw new CloudException('outcome_uncertain');
         });
         app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateCleanupClient::class,$client);
-        $task->refresh()->update(['created_at'=>time()-2001,'dispatched_at'=>time()-2000]);
+        $task->refresh()->update(['created_at'=>time()-151,'dispatched_at'=>time()-150]);
         $ip = '8.8.8.8';
         $inventory->method('snapshots')->willReturnCallback(function () use ($task,$clock,$config,$ip,$report) {
             $at = $clock->at;
@@ -1105,9 +1105,8 @@ class MachineProviderGroupsTest extends TestCase
         $this->bindTestSettings(['app_url' => 'https://panel.example.test', 'server_entry_probe_enable' => true,
             'server_entry_probe_interval' => 5,'server_entry_probe_targets' => ['1.1.1.1','9.9.9.9']]);
         $now = time(); $machine = $this->machine;
-        // For automatic replacement the seed still counts in today's audit, but its cooldown is over.
-        $age = $manual ? 90000 : 7200;
-        DB::table('v2_machine_provision_task')->where('id',$seed->id)->update(['created_at'=>$now-$age,'dispatched_at'=>$now-$age+100]);
+        // A recent first machine on the same token must not block either replacement path.
+        DB::table('v2_machine_provision_task')->where('id',$seed->id)->update(['created_at'=>$now-180,'dispatched_at'=>$now-179]);
         DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->update(['changed_at'=>$now-100]);
         $member->auto_joined_at=$now-60; $member->save();
         $policy = Policy::query()->findOrFail($member->policy_id);
@@ -1475,9 +1474,9 @@ class MachineProviderGroupsTest extends TestCase
         $step=function () use ($task,$scan){$task->refresh()->update(['next_check_at'=>0]);$scan();};
         $at = time();
         if ($this->unreachableChild) {
-            // Model a create outside account cooldown, but a just-confirmed deletion.
+            // Both the creation and the subsequent cleanup are recent.
             $at -= 100;
-            $task->update(['dispatched_at'=>time()-1900,'created_at'=>time()-1901]);
+            $task->update(['dispatched_at'=>time()-170,'created_at'=>time()-171]);
             $clock = new class extends \App\Services\ServerMachine\Cloud\MachineCandidateRetry {
                 public int $at;
                 protected function clock(): int { return $this->at; }
@@ -2202,11 +2201,17 @@ class MachineProviderGroupsTest extends TestCase
 
     public function test_group_selection_skips_busy_members_and_never_uses_other_providers(): void
     {
+        (require base_path('database/migrations/2026_11_07_140000_create_machine_failover_services.php'))->up();
+        (require base_path('database/migrations/2026_11_16_120000_add_machine_provision_limits.php'))->up();
         $policy = $this->policy(); $credentials = app(MachineFailoverCredentials::class);
         $this->assertSame($this->linode->id, $credentials->selection($policy)['account_id']);
         $this->history($policy, $this->linode, 'outcome_unknown', 'different-slot');
         $choice = $credentials->selection($policy); $this->assertSame($this->second->id, $choice['account_id']);
-        $this->history($policy, $this->second, 'failed', 'different-slot');
+        $other = $this->history($policy, $this->second, 'accepted', 'different-slot');
+        $other->update(['external_id'=>'8801', 'dispatched_at'=>time()-1]);
+        $this->assertSame($this->second->id, $credentials->selection($policy)['account_id']);
+        $this->second->forceFill(['provision_limits'=>['max_instances'=>1]])->save();
+        $this->code('credential_capacity_full', fn () => app(MachineProvisionLimits::class)->assertAvailable($this->second->fresh()));
         $this->code('credential_group_exhausted', fn () => $credentials->selection($policy));
         $empty = app(MachineCloudGroupService::class)->save(['name' => 'Empty']);
         $this->code('credential_group_empty', fn () => $credentials->pool($empty->id, 'linode'));
@@ -2224,6 +2229,8 @@ class MachineProviderGroupsTest extends TestCase
         $task = $this->history($policy,$this->linode);
         $task->update(['payload'=>['plan'=>$plan],'reason'=>'provider_forbidden',
             'evidence'=>['credential_failure'=>$failure,'credential_failure_operation'=>'preflight']]);
+        $this->history($policy, $this->second, 'accepted', 'sibling-slot')
+            ->update(['external_id'=>'8802','dispatched_at'=>time()-1]);
         app(\App\Services\ServerMachine\Cloud\MachineCloudCredentialHealth::class)->record($this->linode,
             new \App\Services\ServerMachine\Cloud\CloudRequestFailure($failure),'preflight',$task->id,$plan);
         self::assertSame($this->second->id,$credentials->selection($policy)['account_id']);
@@ -2231,6 +2238,26 @@ class MachineProviderGroupsTest extends TestCase
         $task->update(['dispatched_at'=>time()]);
         $this->code('credential_group_daily_budget',fn () => $credentials->selection($policy));
         self::assertNull($credentials->rotationPlan($policy,$task,$failure)['next_account_id']);
+    }
+
+    public function test_unknown_account_alias_requires_no_create_proof_only_for_the_original_post(): void
+    {
+        (require base_path('database/migrations/2026_11_07_160000_create_machine_credential_health.php'))->up();
+        $this->second->update(['credentials'=>['api_token'=>'different-fixture-token']]);
+        $policy = $this->policy();
+        $credentials = app(MachineFailoverCredentials::class);
+        $plan = $credentials->selection($policy) + $policy->only(['region','size','image']);
+        $failure = app(\App\Services\ServerMachine\Cloud\CloudFailurePolicy::class)->response('linode','POST',401);
+        $evidence = ['credential_failure'=>$failure, 'credential_failure_operation'=>'create'];
+        $task = $this->history($policy, $this->linode);
+        $task->update(['payload'=>['plan'=>$plan], 'dispatched_at'=>time()-1, 'evidence'=>$evidence]);
+        $next = fn () => $credentials->rotationPlan($policy, $task, $failure, manual:true)['next_account_id'];
+        self::assertNull($next());
+        $evidence['manual_no_create'] = \App\Services\ServerMachine\Cloud\MachineManualCredentialRetry::seal($task,'create',$failure);
+        $task->update(['evidence'=>$evidence]);
+        self::assertSame($this->second->id, $next());
+        $task->update(['dispatched_at'=>$task->dispatched_at-1]);
+        self::assertNull($next());
     }
 
     public function test_group_cannot_multiply_the_policy_daily_budget_across_tokens(): void

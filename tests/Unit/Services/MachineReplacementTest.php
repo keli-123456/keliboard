@@ -306,11 +306,14 @@ class MachineReplacementTest extends TestCase
         $this->assertSame(0, Replacement::count()); Http::assertNothingSent();
     }
 
-    public function test_account_wide_cooldown_is_checked_before_reserving(): void
+    public function test_recent_account_creation_allows_one_replacement_reservation_and_dispatch(): void
     {
         $this->policy->fill(['daily_limit' => 2])->save(); $this->source->fill(['created_at' => time() - 10])->save();
-        $this->code('replacement_cooldown', fn () => $this->queue());
-        $this->assertSame(0, Replacement::count()); Http::assertNothingSent();
+        $task = $this->queue();
+        $this->assertSame($task->id, $this->queue()->id);
+        $this->assertSame(1, Replacement::count()); Http::assertNothingSent();
+        $this->assertSame('waiting_initialization', $this->poll($task)->status);
+        $this->assertSame(1, $this->posts);
     }
 
     public function test_simulated_initialization_reports_and_ipv4_stop_at_forwarding_acceptance(): void

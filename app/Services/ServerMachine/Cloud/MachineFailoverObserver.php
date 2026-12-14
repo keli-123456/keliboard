@@ -396,7 +396,6 @@ class MachineFailoverObserver
                 if (MachineProvisionLimits::reached($usage['used'], $settings['max_instances'])) $blockers[] = 'credential_capacity_full';
             } catch (CloudException $error) { $blockers[] = $error->getMessage(); }
             $lastDispatch = (clone $tasks)->max('dispatched_at');
-            if ($lastDispatch !== null && $lastDispatch + $policy->cooldown_seconds > $now) $blockers[] = 'cooldown_active';
         }
         if (!Schema::hasTable('v2_machine_cloud_task') || !Schema::hasTable('v2_machine_cloud_resource')) $blockers[] = 'cloud_history_unavailable';
         elseif (MachineCloudTask::query()->whereIn('resource_id', MachineCloudResource::query()->where('account_id', $accountId)->select('id'))
@@ -418,7 +417,7 @@ class MachineFailoverObserver
                 'region' => $policy->region, 'size' => $policy->size, 'image' => $policy->image,
                 'monthly_limit_usd' => $policy->monthly_limit_usd, 'daily_limit' => $policy->daily_limit, 'account_attempts_24h' => $attempts,
                 'last_dispatched_at' => $lastDispatch === null ? null : (int) $lastDispatch,
-                'cooldown_until' => $lastDispatch === null ? null : (int) $lastDispatch + $policy->cooldown_seconds,
+                'cooldown_until' => null,
                 'pricing_checked' => false, 'external_ownership_verified' => false, 'forwarding_verified' => false]]);
     }
 

@@ -408,11 +408,14 @@ class MachineFailoverObserverTest extends TestCase
             'updated_at' => $this->clock - $age, 'dispatched_at' => $this->clock - $age, 'deadline_at' => $this->clock + 120]);
     }
 
-    public function test_daily_limit_and_cooldown_include_other_policies_on_the_same_account(): void
+    public function test_account_history_still_limits_budget_and_concurrency_but_not_placement_time(): void
     {
         config(['machine_provision.daily_limit_per_account' => 1]);
         $this->attempt('needs_review'); $this->trigger(); $plan = Plan::query()->firstOrFail();
-        foreach (['daily_budget_reached', 'active_creation_task', 'cooldown_active'] as $code) $this->assertContains($code, $plan->blockers);
+        foreach (['daily_budget_reached', 'active_creation_task'] as $code) $this->assertContains($code, $plan->blockers);
+        $this->assertNotContains('cooldown_active', $plan->blockers);
+        $this->assertNotNull($plan->evidence['last_dispatched_at']);
+        $this->assertNull($plan->evidence['cooldown_until']);
         $this->assertSame(1, $plan->evidence['account_attempts_24h']);
         $this->assertSame(1, MachineProvisionTask::query()->count()); Http::assertNothingSent(); Bus::assertNothingDispatched();
     }

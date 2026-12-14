@@ -626,7 +626,7 @@ trait TestsHandoverDispatch
 
     public static function accountGuardsForManualReplacement(): array
     {
-        return ['account daily limit' => [1, 3600], 'cooldown' => [0, 30]];
+        return ['account daily limit' => [1, 30], 'recent creations without a daily limit' => [0, 30]];
     }
 
     #[DataProvider('accountGuardsForManualReplacement')]
@@ -646,11 +646,16 @@ trait TestsHandoverDispatch
                 'status' => 'failed', 'external_id' => null, 'created_at' => time() - $age])->save();
         }
         config(['machine_provision.daily_limit_per_account' => $accountLimit]);
-        $this->code('credential_group_exhausted', fn () => app(\App\Services\ServerMachine\Cloud\MachineFailoverCredentials::class)
-            ->selection($fixture['policy'], operatorPreview: true));
         $view = $operator->preview($service['id'], $service['revision'], $this->admin->id, $member);
-        self::assertSame('credential_group_exhausted', $view['blocker'], json_encode($view));
-        self::assertNull($view['confirmation']);
+        if ($accountLimit) {
+            $this->code('credential_group_exhausted', fn () => app(\App\Services\ServerMachine\Cloud\MachineFailoverCredentials::class)
+                ->selection($fixture['policy'], operatorPreview: true));
+            self::assertSame('credential_group_exhausted', $view['blocker'], json_encode($view));
+            self::assertNull($view['confirmation']);
+        } else {
+            self::assertNull($view['blocker'], json_encode($view));
+            self::assertNotEmpty($view['confirmation']);
+        }
         self::assertSame(0, Execution::query()->count());
         self::assertCount(0, $this->posts);
         self::assertSame(0, $this->dnsWrites);
@@ -735,7 +740,7 @@ trait TestsHandoverDispatch
                 config(['machine_failover.manual_record_enrollment_scopes' => $webPolicy]);
             }
             $next = $preview($member);
-            self::assertSame($retry ? 'credential_group_exhausted' : null,$next['blocker'],json_encode($next));
+            self::assertNull($next['blocker'],json_encode($next));
             self::assertSame(1, Grant::query()->count());
         }
     }
@@ -2939,11 +2944,6 @@ trait TestsHandoverDispatch
         self::assertSame($record, $this->records[$recordKey]);
         self::assertSame('active', MachineOwnedInstance::query()->where('task_id', $source['source']->id)->sole()->status);
         self::assertSame(1, ManagedRecord::query()->count());
-        if ($provider === 'vultr') {
-            // Unverified account aliases share a cooldown; releasing the writer must not erase it.
-            self::assertSame('credential_group_exhausted', $preview()['blocker']);
-            $task->forceFill(['created_at' => time() - $source['policy']->cooldown_seconds - 1])->save();
-        }
         self::assertNull($preview()['blocker']);
     }
 

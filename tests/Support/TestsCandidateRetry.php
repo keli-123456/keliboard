@@ -110,8 +110,7 @@ trait TestsCandidateRetry
     private function finishCandidateCooldown(): void
     {
         $this->retryClock->at += 301;
-        // Preserve the production wall-clock policy guard while advancing the isolated retry clock.
-        Task::query()->whereKey($this->task()->id)->update(['created_at' => time() - 301]);
+        // Expire only the old Agent observations, not the account's creation history.
         $task = $this->task(); $key = 'machine_addresses:' . $task->machine_id . ':' . $task->machine_authority;
         $rows = Cache::get($key); $rows[$task->installation_id]['at'] = time() - 301; Cache::put($key, $rows, 300);
         $key = 'node_instances:' . $task->machine_id; $rows = Cache::get($key);
