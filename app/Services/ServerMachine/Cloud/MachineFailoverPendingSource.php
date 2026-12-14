@@ -25,6 +25,7 @@ final class MachineFailoverPendingSource
         $service = Service::query()->useWritePdo()->findOrFail($auto->service_id);
         $reason = null;
         foreach ($service->pending_members ?? [] as $row) {
+            if (MachineTemplateRebind::entry($service) && !isset($row['rebind'])) continue;
             $pin = ['service' => $service->id, 'service_revision' => $service->revision, 'generation' => (int) $auto->generation,
                 'admin' => (int) $auto->admin_id, 'id' => $row['id'], 'revision' => $row['revision'],
                 'template' => hash('sha256', MachineIntentJson::encode($row['policy']))];
@@ -243,6 +244,10 @@ final class MachineFailoverPendingSource
             || MachineFailoverMember::query()->where('machine_id', $template['machine_id'])->where('service_id', '!=', $svc->id)->exists())
             throw new CloudException('initial_source_scope_changed');
         app(MachineFailoverServiceRegistry::class)->actor($pin['admin']);
+        if (isset($row['rebind'])) {
+            [, $target] = MachineTemplateRebind::resolve($svc,$row,$auto);
+            if (!isset($row['first_task_id'])) app(MachineInstanceOwnership::class)->assertExclusive($target);
+        }
         return [$svc, $row];
     }
 
@@ -276,6 +281,11 @@ final class MachineFailoverPendingSource
         foreach (['provider','region','size','image'] as $key)
             if ($plan[$key] !== $template[$key]) throw new CloudException('initial_source_scope_changed');
         if ($bind || ($lock && !$task->dispatched_at)) {
+            if (isset($row['rebind'])) {
+                $policy = Policy::findOrFail($row['rebind']['policy']);
+                if ($task->machine_authority !== $policy->machine_authority) throw new CloudException('source_identity_changed');
+                app(MachineInstanceOwnership::class)->assertExclusive($policy);
+            }
             $this->assertRetry($pin,$row);
             app(MachineCandidateRetry::class)->assertCleanupClear($svc->id);
             $others = self::occupied($svc,$task->id);
@@ -436,7 +446,12 @@ final class MachineFailoverPendingSource
             $release = MachineFailoverAgentRelease::reported($row->payload, $runtime);
             $ips = array_values(array_filter($row->public_ips, fn ($ip) => MachineEntryProbe::publicIp($ip) === $ip && !str_contains($ip, ':')));
             if (!$release || count($ips) !== 1) throw new CloudException('source_identity_unverified');
-            if (!$rotation) {
+            $rebind = !$rotation && isset($entry['rebind']);
+            if ($rebind) {
+                $auto = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$svc->id)->lockForUpdate()->first();
+                [$member,$policy] = MachineTemplateRebind::resolve($svc,$entry,$auto);
+                if ($row->machine_authority !== $policy->machine_authority) throw new CloudException('source_identity_changed');
+            } elseif (!$rotation) {
                 $policy = new Policy($entry['policy'] + ['slot' => $row->slot, 'machine_authority' => $row->machine_authority,
                     'updated_by' => $pin['admin'], 'revision' => 1, 'monthly_limit_usd' => 0]);
                 $policy->isolation_confirmed = true;
@@ -458,7 +473,7 @@ final class MachineFailoverPendingSource
                     ->update(['active_policy_id' => null, 'status' => 'retained']) !== 1) throw new CloudException('source_changed');
                 $member->auto_task_id = null;
                 $member->save();
-            } else {
+            } elseif (!$rebind) {
                 $policy->save();
                 // Inherit service checks, not a sibling's DNS or handover grant.
                 $inherit = Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at');
@@ -467,6 +482,8 @@ final class MachineFailoverPendingSource
                     'priority' => min(100, 1 + (int) MachineFailoverMember::query()->where('service_id', $svc->id)->max('priority'))]);
                 if ($inherit) $member->auto_joined_at = time();
                 $member->save();
+            }
+            if (!$rotation) {
                 $svc->pending_members = array_values(array_filter($svc->pending_members, fn ($item) => $item['id'] !== $pin['id'])) ?: null;
                 $svc->save();
             }
@@ -478,6 +495,10 @@ final class MachineFailoverPendingSource
                 ['first_resource_id' => $resource->id, 'ipv4_probe' => 'reachable', 'first_report_times' => $acceptance['first_report_times'],
                     'first_ipv4_checked_at' => $acceptance['first_ipv4_checked_at'],
                     'reports' => ['ready' => true, 'agent' => 'fresh', 'nodes' => ($acceptance['mode'] ?? null) === 'agent_only' ? 'not_bound' : 'fresh']])])->save();
+            if ($rebind) {
+                if (!MachineTemplateRebind::ready($member,$instance,$row,$entry['rebind'])) throw new CloudException('candidate_not_ready');
+                if ($entry['dns']) app(MachineMemberBindingDns::class)->hold($entry['dns']+['rebind'=>$entry['rebind']],$member,$instance,$svc);
+            }
             DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $row->id, 'state' => 'accepted', 'reason' => '', 'created_at' => time()]);
         });
         // Do not change the active instance under an in-flight child DNS publication.

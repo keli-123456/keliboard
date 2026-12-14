@@ -17,7 +17,7 @@ use App\Services\ServerMachine\MachineAddressInventory;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
-/** A rebind never enrolls, adds or removes a record. Publish only after a second, address-specific confirmation. */
+/** Only update existing managed records, after manual confirmation or signed, accepted first-build handoff. */
 final class MachineMemberBindingDns
 {
     private ?array $dispatch = null;
@@ -105,7 +105,7 @@ final class MachineMemberBindingDns
         $owner->fill(['status'=>'dns_pending','active_policy_id'=>null,'verification'=>['binding_dns'=>$plan]])->save();
     }
 
-    private function pending(callable $check,array $input,int $admin,DnsSet $set): array
+    private function pending(callable $check,array $input,int $admin,DnsSet $set,?object $auto): array
     {
         [$m,$policy,$i] = $check();
         $plan = $i->verification['binding_dns'] ?? [];
@@ -113,13 +113,19 @@ final class MachineMemberBindingDns
             || ($plan['preview']['confirmation'] ?? null) !== $input['confirmation'] || $plan['set'] !== $set->id
             || $plan['scope'] !== MachineMemberIpv6Sync::scope($set)
             || $plan['generation'] !== (int)DB::table(MachineMemberIpv6Sync::SETTINGS)->where('set_id',$set->id)->value('generation')
-            || $plan['digest'] !== $this->managed->submissionProof($m->service_id,$plan['binding'],$admin))
+            || (!$auto && $plan['digest'] !== $this->managed->submissionProof($m->service_id,$plan['binding'],$admin)))
             throw new CloudException('config_changed');
         $this->assertIdle($m);
         $snapshot = $this->services->snapshot($m->service_id,$input['expected_revision']);
         $task = Task::findOrFail($i->task_id);
-        if ($plan['context'] !== $this->services->fingerprint($snapshot) || !MachineFailoverSourceAdmission::rebound($m,$i,$task))
+        if ($plan['context'] !== $this->services->fingerprint($snapshot))
             throw new CloudException('source_identity_changed');
+        if ($auto) {
+            $proof = $plan['rebind'] ?? throw new CloudException('binding_incomplete');
+            if ($plan['context'] !== $auto->context_hash || $plan['digest'] !== $proof['digest']
+                || !MachineTemplateRebind::ready($m,$i,$task,$proof)) throw new CloudException('source_identity_changed');
+            $this->managed->assertAutomaticRebind($m->service_id,$proof,$auto);
+        } elseif (!MachineFailoverSourceAdmission::rebound($m,$i,$task)) throw new CloudException('source_identity_changed');
         $candidate = clone $i;
         $candidate->fill(['status'=>'active','active_policy_id'=>$policy->id]);
         $ips = app(MachineNativeDnsAdmission::class)->sourcePin($policy,$candidate)['addresses'];
@@ -136,13 +142,13 @@ final class MachineMemberBindingDns
         return [$m,$i,$plan,$snapshot];
     }
 
-    public function sync(array $input,int $admin,callable $check): array
+    public function sync(array $input,int $admin,callable $check,?object $auto = null): array
     {
         MachineFailoverOperatorPermit::requireEnabled();
         if (!app(MachineNativeDnsAdmission::class)->available()) throw new CloudException('migration_required');
         $set = DnsSet::where('service_id',$input['service_id'])->first() ?? throw new CloudException('config_changed');
-        return $this->ipv6->locked($set,function (DnsSet $set) use ($input,$admin,$check) {
-            $pending = fn () => $this->pending($check,$input,$admin,$set);
+        return $this->ipv6->locked($set,function (DnsSet $set) use ($input,$admin,$check,$auto) {
+            $pending = fn () => $this->pending($check,$input,$admin,$set,$auto);
             [$m,$owner,$plan] = DB::transaction($pending);
             $credential = MachineDnsCredential::findOrFail($set->credential_id);
             $binding = $this->managed->find($m->service_id);
@@ -182,7 +188,7 @@ final class MachineMemberBindingDns
                 $rows = $this->verifyInventory($set,$m,$pin,$plan,$inventory);
                 $before = $inventory;
             }
-            return DB::transaction(function () use ($pending,$set,$admin,$binding,$before) {
+            return DB::transaction(function () use ($pending,$set,$admin,$binding,$before,$auto) {
                 [$m,$i,$p,$snapshot] = $pending();
                 if (!$p['anchor'] && $this->peer($m)->where('record_id',$p['records']['A']['id'])
                     ->where('task_id',$p['previous_task'])->where('published_ip',$p['records']['A']['from'])
@@ -196,7 +202,7 @@ final class MachineMemberBindingDns
                 $p['verified_at'] = time();
                 $i->fill(['verification'=>['binding_dns'=>$p],'active_policy_id'=>$m->policy_id,'status'=>'active'])->save();
                 app(MachineInstanceOwnership::class)->assertExclusive(Policy::findOrFail($m->policy_id));
-                $this->managed->completeRebind($binding,$snapshot,$admin,$before);
+                $this->managed->completeRebind($binding,$snapshot,$admin,$before,$auto,$p['rebind'] ?? null);
                 return $this->services->present(Service::findOrFail($m->service_id));
             });
         });

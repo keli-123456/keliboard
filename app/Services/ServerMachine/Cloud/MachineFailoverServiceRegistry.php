@@ -79,6 +79,7 @@ class MachineFailoverServiceRegistry
         $result['service_auto_available'] = app(MachineFailoverServiceAuto::class)->available();
         $result['member_rebind_available'] = $result['service_auto_available'] && $result['source_monitoring_available'];
         $result['member_unbind_available'] = $result['member_rebind_available'];
+        $result['template_rebind_available'] = $result['member_unbind_available'] && $result['pending_members_available'];
         $managed = Schema::hasTable(MachineFailoverManagedRecord::TABLE)
             ? DB::table(MachineFailoverManagedRecord::TABLE)->whereIn('active_service_id', $services->modelKeys())->pluck('active_service_id')->flip() : collect();
         $slots = Schema::hasTable('v2_machine_failover_dns_slot')
@@ -147,9 +148,15 @@ class MachineFailoverServiceRegistry
                 $entry['first_locked'] = !$task || $task->dispatched_at || !in_array($task->status, ['failed','cancelled'], true);
             }
         }
+        // A first build for a rebound member is a task, not a second row in the roster.
+        $building = [];
+        foreach ($view['pending_members'] ?? [] as $item) {
+            if (isset($item['rebind'])) $building[$item['rebind']['member']] = $item['first_status'] ?? 'pending';
+        }
+        if ($building) $view['pending_members'] = array_values(array_filter($view['pending_members'], fn($e) => !isset($e['rebind']))) ?: null;
         return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => Schema::hasTable('v2_machine_failover_dns_set') ? \App\Models\MachineFailoverDnsSet::query()->where('service_id', $service->id)->count() : 0,
-            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval, $diagnoseCredentials, $paused) {
+            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval, $diagnoseCredentials, $paused, $building) {
                 $policy = $policies->get($member->policy_id);
                 $current = $policy?->revision === $member->policy_revision;
                 $sources = $registered->get($member->policy_id, collect());
@@ -159,7 +166,7 @@ class MachineFailoverServiceRegistry
                 $info = null;
                 $blockers = [];
                 $binding = $paused->get($member->policy_id);
-                if (!$binding && $monitor && $current && $member->enabled && $policy->machine_id === $member->machine_id) {
+                if (!$binding && !isset($building[$member->id]) && $monitor && $current && $member->enabled && $policy->machine_id === $member->machine_id) {
                     $info = $this->monitorEvidence($policy, $sources->count() === 1 ? $sources->first() : null, $interval);
                     if ($diagnoseCredentials && $policy->credential_group_id && $policy->provider) {
                         try {
@@ -170,7 +177,9 @@ class MachineFailoverServiceRegistry
                         }
                     }
                 }
-                return $member->toArray() + ($binding ? ['binding_state' => $binding->status,
+                $state = isset($building[$member->id]) ? ['binding_state'=>'first_pending','first_status'=>$building[$member->id]] : [];
+                if (isset($binding?->verification['binding_dns']['rebind'])) $state = ['binding_state'=>'first_dns'];
+                return $member->toArray() + $state + ($binding ? ['binding_state' => $binding->status,
                     'binding_dns' => $binding->verification['binding_dns']['preview'] ?? null] : [])
                     + ['policy_name' => $policy?->name, 'policy_current' => $current,
                     'source_monitoring' => $monitoring] + ($monitor ? ['check_evidence' => $info] : [])
@@ -236,6 +245,7 @@ class MachineFailoverServiceRegistry
         [$view, $newlyEnabled] = $this->locked(fn () => DB::transaction(function () use ($input, $admin, $name, $cap, $monitor) {
             $this->actor($admin); $service = isset($input['id']) ? Service::query()->lockForUpdate()->findOrFail($input['id']) : new Service();
             if ($service->exists && $service->revision !== $input['expected_revision']) throw new CloudException('config_changed');
+            if (MachineTemplateRebind::entry($service)) throw new CloudException('binding_incomplete');
             if (count($input['members']) + count($service->pending_members ?? []) > 10) throw new CloudException('invalid_members');
             if (!$service->exists && Service::query()->count() >= 50) throw new CloudException('limit_reached');
             if ($service->exists && Run::query()->where('service_id', $service->id)->where('status', 'running')->exists()) throw new CloudException('run_active');
@@ -296,6 +306,11 @@ class MachineFailoverServiceRegistry
         $this->actor($admin);
         if (!$this->available()) throw new CloudException('migration_required');
         $mode = $input['mode'] ?? 'admit';
+        if ($monitor && $mode === 'rebind_template') {
+            if (!$this->monitoringAvailable() || !app(MachineFailoverServiceAuto::class)->available()
+                || !Schema::hasColumn('v2_machine_failover_service','pending_members')) throw new CloudException('migration_required');
+            return app(MachineFailoverSourceAdmission::class)->bindTemplate($input,$admin);
+        }
         if ($monitor && in_array($mode, ['rebind','end_wait','unbind','restore_binding','sync_binding_dns'], true)) {
             if (!$this->monitoringAvailable() || !app(MachineFailoverServiceAuto::class)->available())
                 throw new CloudException('migration_required');
@@ -494,7 +509,7 @@ class MachineFailoverServiceRegistry
 
     private function pendingPosition(array $rows, array $input): int
     {
-        foreach ($rows as $i => $row) if ($row['id'] === $input['pending_id'] && $row['revision'] === $input['pending_revision']) return $i;
+        foreach ($rows as $i => $row) if (!isset($row['rebind']) && $row['id'] === $input['pending_id'] && $row['revision'] === $input['pending_revision']) return $i;
         throw new CloudException('config_changed');
     }
 
@@ -507,6 +522,7 @@ class MachineFailoverServiceRegistry
             $service = Service::query()->lockForUpdate()->findOrFail($input['service_id']);
             if ($service->revision !== $input['expected_revision']) throw new CloudException('config_changed');
             $rows = $service->pending_members ?? [];
+            if (MachineTemplateRebind::entry($service)) throw new CloudException('binding_incomplete');
             $pos = isset($input['pending_id']) ? $this->pendingPosition($rows, $input) : null;
             if ($pos !== null && isset($rows[$pos]['first_task_id']) && !\App\Models\MachineProvisionTask::query()
                 ->whereKey($rows[$pos]['first_task_id'])->whereNull('dispatched_at')->whereIn('status', ['failed','cancelled'])->exists())

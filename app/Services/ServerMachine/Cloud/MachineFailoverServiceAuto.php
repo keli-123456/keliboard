@@ -86,7 +86,10 @@ final class MachineFailoverServiceAuto
             if ((bool) ($row->enabled ?? false) === $enabled) return self::present($row, $timing);
             $hash = $binding = null;
             if ($enabled) {
-                if (\App\Models\MachineOwnedInstance::whereIn('status',['unbound','dns_pending'])
+                $first = MachineTemplateRebind::entry($current);
+                $pending = MachineTemplateRebind::pendingDns($service);
+                $proof = $first['rebind'] ?? $pending?->verification['binding_dns']['rebind'] ?? null;
+                if (($pending && ($first || !$proof)) || \App\Models\MachineOwnedInstance::where('status','unbound')
                     ->whereIn('policy_id',MachineFailoverMember::where('service_id',$service)->select('policy_id'))->exists())
                     throw new CloudException('binding_incomplete');
                 MachineFailoverOperatorPermit::requireEnabled();
@@ -94,7 +97,11 @@ final class MachineFailoverServiceAuto
                 $snapshot = $this->registry->snapshot($service, $revision);
                 $hash = $this->registry->fingerprint($snapshot);
                 $binding = app(MachineFailoverManagedDns::class)->find($service);
-                if ($binding) app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin,
+                if ($proof) MachineTemplateRebind::verify($proof,$admin,$hash,$binding?->id);
+                if ($binding && $proof) {
+                    if ($proof['digest'] !== app(MachineFailoverManagedDns::class)->submissionProof($service,$binding->id,$admin))
+                        throw new CloudException('managed_dns_scope_changed');
+                } elseif ($binding) app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin,
                     $binding->payload['pin']['member_id'], initiating: true);
                 else app(MachineFailoverOperator::class)->grant($service, $revision, $admin, $hash);
             }
@@ -195,6 +202,17 @@ final class MachineFailoverServiceAuto
             $snapshot = $this->registry->latestSnapshot($service);
             $scopeVerified = $snapshot['service']['revision'] === (int) $row->service_revision
                 && hash_equals((string) $row->context_hash, $this->registry->fingerprint($snapshot));
+            $first = MachineTemplateRebind::entry(MachineFailoverService::findOrFail($service));
+            $pending = MachineTemplateRebind::pendingDns($service);
+            if ($first || $pending) {
+                if ($first && $pending) return 'binding_incomplete';
+                if (!$scopeVerified) return 'config_changed';
+                if ($pending) {
+                    MachineTemplateRebind::publish($pending,$row);
+                    return null;
+                }
+                return app(MachineFailoverPendingSource::class)->advance($row);
+            }
             $observer = app(MachineFailoverObserver::class);
             $qualified = [];
             $retries = [];
@@ -297,7 +315,7 @@ final class MachineFailoverServiceAuto
             $reason = preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
         }
         // A missing/failing probe belongs to that source, not to an unprovisioned sibling.
-        if ($scopeVerified && Schema::hasColumn('v2_machine_failover_service', 'pending_members')) {
+        if ($scopeVerified && empty($first) && empty($pending) && Schema::hasColumn('v2_machine_failover_service', 'pending_members')) {
             $firstIssue = app(MachineFailoverPendingSource::class)->advance($row);
             $reason ??= $firstIssue;
         }

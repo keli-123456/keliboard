@@ -257,7 +257,19 @@ final class MachineFailoverManagedDns
         }
     }
 
-    private function assertAutomationOwnsBinding(Binding $binding, int $admin, int $generation): void
+    // A staged move deliberately changes the service revision, not the authority over the old record.
+    public function assertAutomaticRebind(int $service, array $proof, object $auto): void
+    {
+        $binding = $this->find($service);
+        if (!$binding || !app()->runningInConsole() || (int)$auto->service_id !== $service
+            || $binding->admin_id !== (int)$auto->admin_id || $binding->id !== $auto->binding_id
+            || self::bindingDigest($binding) !== $proof['digest']) throw new CloudException('managed_dns_scope_changed');
+        MachineTemplateRebind::verify($proof,(int)$auto->admin_id,$auto->context_hash,$binding->id);
+        $this->assertNoLegacyWriter($binding->payload['pin']['hostname']);
+        $this->assertAutomationOwnsBinding($binding,(int)$auto->admin_id,(int)$auto->generation,$auto);
+    }
+
+    private function assertAutomationOwnsBinding(Binding $binding, int $admin, int $generation, ?object $rebind = null): void
     {
         MachineFailoverOperatorPermit::requireEnabled();
         $this->registry->actor($admin);
@@ -267,8 +279,8 @@ final class MachineFailoverManagedDns
             throw new CloudException('managed_dns_scope_changed');
         $row = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $binding->service_id)->first();
         if (!$row || !$row->enabled || $generation < 1 || (int)$row->generation !== $generation || (int)$row->admin_id !== $admin
-            || $row->binding_id !== $binding->id || (int)$row->service_revision !== $binding->service_revision
-            || !hash_equals($binding->context_hash, (string)$row->context_hash)) throw new CloudException('managed_dns_scope_changed');
+            || $row->binding_id !== $binding->id || (int)$row->service_revision !== (int)($rebind->service_revision ?? $binding->service_revision)
+            || !hash_equals($rebind->context_hash ?? $binding->context_hash, (string)$row->context_hash)) throw new CloudException('managed_dns_scope_changed');
 
         // Settings continuity retains the original manual receipt, even when the active binding is a successor.
         $receipt = $binding->payload['stop_receipt']['manual_attestation_sha256'];
@@ -378,6 +390,11 @@ final class MachineFailoverManagedDns
     {
         if (DB::transactionLevel() < 1) throw new CloudException('operator_scope_changed');
         $this->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true, automaticGeneration: $automaticGeneration);
+        return $this->successor($binding,$snapshot,$admin,$member,$review);
+    }
+
+    private function successor(Binding $binding,array $snapshot,int $admin,int $member,?array $review): Binding
+    {
         if (!isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) return $binding;
         if ($this->exactContext($binding, $snapshot)) {
             if (!isset($binding->payload['settings_scope']))
@@ -399,14 +416,25 @@ final class MachineFailoverManagedDns
     }
 
     /** Caller holds the service and hostname locks and has reconciled only the confirmed record IDs. */
-    public function completeRebind(Binding $binding, array $snapshot, int $admin, array $inventory): void
+    public function completeRebind(Binding $binding, array $snapshot, int $admin, array $inventory, ?object $auto = null, ?array $proof = null): void
     {
         $member = $binding->payload['pin']['member_id'];
         $context = $this->registry->fingerprint($snapshot);
+        if ($auto) {
+            if (!$proof || $context !== $auto->context_hash || DB::transactionLevel() < 1) throw new CloudException('config_changed');
+            $this->assertAutomaticRebind($binding->service_id,$proof,$auto);
+        }
         $scope = ['service_id'=>$binding->service_id,'service_revision'=>$snapshot['service']['revision'],'context_hash'=>$context];
         $review = $this->reviewInventory($scope,$member,$snapshot,$this->oneA($snapshot,$member),$inventory);
         $this->anchorMemberTemplate($binding,$snapshot,$member);
-        $this->bindingForStart($binding,$snapshot,$admin,$member,['context'=>$context]+$review);
+        if (!$auto) {
+            $this->bindingForStart($binding,$snapshot,$admin,$member,['context'=>$context]+$review);
+            return;
+        }
+        $next = $this->successor($binding,$snapshot,$admin,$member,['context'=>$context]+$review);
+        if ($next->id !== $binding->id && DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$binding->service_id)
+            ->where('enabled',true)->where('generation',$auto->generation)->where('binding_id',$binding->id)
+            ->update(['binding_id'=>$next->id]) !== 1) throw new CloudException('config_changed');
     }
 
     public function forGrant(?Grant $grant): ?Binding

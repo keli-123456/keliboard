@@ -1,0 +1,154 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\ServerMachine\Cloud;
+
+use App\Models\MachineCloudAccount;
+use App\Models\MachineCloudResource;
+use App\Models\MachineCloudTask;
+use App\Models\MachineFailoverMember as Member;
+use App\Models\MachineFailoverPolicy as Policy;
+use App\Models\MachineFailoverService as Service;
+use App\Models\MachineOwnedInstance as Instance;
+use App\Models\MachineProvisionTask as Task;
+use App\Models\ServerMachine;
+use Illuminate\Support\Facades\DB;
+
+/** Reuse the normal first-instance queue, but promote into the existing member and its own DNS slots. */
+final class MachineTemplateRebind
+{
+    public static function entry(Service $service): ?array
+    {
+        foreach ($service->pending_members ?? [] as $entry) if (isset($entry['rebind'])) return $entry;
+        return null;
+    }
+
+    public static function checkTarget(Policy $policy, Member $member): void
+    {
+        $machine = ServerMachine::query()->lockForUpdate()->findOrFail($policy->machine_id);
+        $ownership = app(MachineInstanceOwnership::class);
+        $peers = $ownership->siblings($machine,$policy->id,$member->service_id);
+        if (!$machine->is_active || !$machine->token || (!$peers->count() && $machine->last_seen_at >= time()-300))
+            throw new CloudException('target_not_empty');
+        $resources = MachineCloudResource::where('machine_id',$machine->id)
+            ->whereNotIn('id',$peers->pluck('resource_id')->filter())->lockForUpdate()->get();
+        foreach ($resources as $resource) {
+            // Only the existing cleanup reconciler can establish two separate provider misses.
+            $meta = $resource->cleanup_meta ?? [];
+            $account = MachineCloudAccount::lockForUpdate()->find($resource->account_id);
+            if (!$account || $account->provider !== $resource->provider || $resource->cleanup_state !== 'missing'
+                || ($meta['missing_revision'] ?? null) !== $account->revision || empty($meta['missing_at'])
+                || $meta['missing_at'] > time()-3600 || isset($meta['sent_at']) || $resource->armed || $resource->auto_boot
+                || !empty($meta['keep']) || $resource->active_task_id || $resource->dns_hold || !$resource->manual_hold
+                || $resource->machine_authority !== $policy->machine_authority
+                || Instance::where('resource_id',$resource->id)->exists()
+                || MachineCloudTask::where('resource_id',$resource->id)->whereNotIn('status',MachineCloudTask::TERMINAL)->exists()
+                || Task::where('account_id',$resource->account_id)->where('external_id',$resource->external_id)
+                    ->whereNotIn('status',['failed','cancelled'])->exists()
+                || MachineCloudCleanup::addressReferenced($resource)) throw new CloudException('target_resource_unconfirmed');
+            $resource->forceFill(['machine_id'=>null,'installation_id'=>null,'machine_authority'=>null,
+                'cleanup_meta'=>['former_machine'=>$machine->id,'former_installation'=>$resource->installation_id]+$meta,
+                'cleanup_state'=>'archived','cleanup_archived_at'=>time(),'revision'=>$resource->revision+1])->save();
+        }
+        $ownership->assertExclusive($policy);
+    }
+
+    private static function template(Policy $policy): array
+    {
+        return $policy->only(['name','machine_id','credential_group_id','provider','region','size','image','create_ipv6',
+            'monthly_limit_usd','failure_threshold','stale_after_seconds','cooldown_seconds','daily_limit']);
+    }
+
+    public static function stage(string $id, Member $member, Policy $policy, Instance $prior, ?array $dns, string $context, int $admin): array
+    {
+        $proof = ['member'=>$member->id,'policy'=>$policy->id,'previous'=>$prior->id,
+            'admin'=>$admin,'context'=>$context,'id'=>$id,'binding'=>$dns['binding'] ?? null,'digest'=>$dns['digest'] ?? null];
+        $proof['seal'] = self::seal($proof);
+        return ['id'=>$id,'revision'=>$policy->revision,'policy'=>self::template($policy),'rebind'=>$proof,'dns'=>$dns];
+    }
+
+    private static function seal(array $proof): string
+    {
+        $key = config('app.key');
+        if (!is_string($key) || strlen($key)<32) throw new CloudException('source_identity_unverified');
+        return hash_hmac('sha256','template-rebind:'.MachineIntentJson::encode($proof),$key);
+    }
+
+    public static function verify(array $proof,int $admin,string $context,?string $binding): void
+    {
+        $seal = $proof['seal'] ?? '';
+        unset($proof['seal']);
+        if (!is_string($seal) || !hash_equals(self::seal($proof),$seal) || $admin !== $proof['admin']
+            || $context !== $proof['context'] || $proof['binding'] !== $binding) throw new CloudException('config_changed');
+    }
+
+    public static function resolve(Service $service, array $entry,object $auto): array
+    {
+        $proof = $entry['rebind'];
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $hash = $registry->fingerprint($registry->snapshot($service->id,$service->revision));
+        self::verify($proof,(int)$auto->admin_id,$hash,$auto->binding_id);
+        $member = Member::where('service_id',$service->id)->where('enabled',true)->findOrFail($proof['member']);
+        $policy = Policy::findOrFail($proof['policy']);
+        $machine = ServerMachine::findOrFail($policy->machine_id);
+        $prior = Instance::findOrFail($proof['previous']);
+        $receipt = $prior->verification['rebind'] ?? [];
+        if ($auto->context_hash !== $hash || $entry['id'] !== $proof['id'] || $policy->slot !== MachineFailoverPendingSource::slot($entry)
+            || $member->machine_id !== $policy->machine_id || $member->policy_id !== $policy->id
+            || $member->policy_revision !== $entry['revision'] || $policy->revision !== $entry['revision']
+            || $prior->status !== 'detached' || $prior->active_policy_id || ($receipt['to_policy_id'] ?? null) !== $policy->id
+            || ($receipt['service_id'] ?? null) !== $service->id || ($receipt['member_id'] ?? null) !== $member->id
+            || !$machine->is_active || !$machine->token || !hash_equals($policy->machine_authority,hash('sha256',$machine->token))
+            || !MachineIntentJson::same(self::template($policy),$entry['policy']) || Instance::where('policy_id',$policy->id)->exists()
+            || ($entry['dns']['digest'] ?? null) !== $proof['digest']) throw new CloudException('initial_source_scope_changed');
+        if ($proof['binding']) {
+            $managed = app(MachineFailoverManagedDns::class);
+            // HTTP callbacks can verify an existing receipt; only the worker can initiate a write.
+            $binding = $managed->find($service->id);
+            if (!$binding || $binding->id !== $proof['binding'] || $binding->admin_id !== $proof['admin']
+                || MachineFailoverManagedDns::bindingDigest($binding) !== $proof['digest']) throw new CloudException('managed_dns_scope_changed');
+            if (app()->runningInConsole()) $managed->assertAutomaticRebind($service->id,$proof,$auto);
+        }
+        return [$member,$policy];
+    }
+
+    public static function ready(Member $member,Instance $owner,Task $task,array $proof): bool
+    {
+        $pin = $task->payload['pending_source'] ?? [];
+        return $proof['member'] === $member->id && $proof['policy'] === $owner->policy_id && $owner->task_id === $task->id
+            && ($pin['id'] ?? null) === $proof['id'] && ($pin['service'] ?? null) === $member->service_id
+            && $task->slot === MachineFailoverPendingSource::slot($pin) && $task->machine_id === $member->machine_id
+            && $task->installation_id === $owner->installation_id && $task->status === 'accepted' && $task->dispatched_at
+            && $task->bootstrap_state === 'succeeded' && $owner->resource_id === ($task->evidence['first_resource_id'] ?? null)
+            && MachineFailoverMemberDns::accepted($task->evidence ?? [],(int)$task->dispatched_at,(int)$task->finished_at);
+    }
+
+    public static function pendingDns(int $service): ?Instance
+    {
+        return Instance::where('status','dns_pending')->whereIn('policy_id',Member::where('service_id',$service)->select('policy_id'))->first();
+    }
+
+    public static function publish(Instance $owner,object $auto): void
+    {
+        $plan = $owner->verification['binding_dns'];
+        $proof = $plan['rebind'] ?? throw new CloudException('binding_incomplete');
+        $check = function () use ($owner,$auto,$proof) {
+            $service = Service::lockForUpdate()->findOrFail($auto->service_id);
+            $current = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service->id)->lockForUpdate()->first();
+            if (!$current?->enabled || $current->generation !== $auto->generation || $current->service_revision !== $service->revision
+                || $current->binding_id !== $auto->binding_id || $current->admin_id !== $auto->admin_id
+                || $current->context_hash !== $auto->context_hash) throw new CloudException('config_changed');
+            app(MachineFailoverServiceRegistry::class)->actor((int)$auto->admin_id);
+            $member = Member::where('service_id',$service->id)->where('enabled',true)->lockForUpdate()->findOrFail($proof['member']);
+            $policy = Policy::lockForUpdate()->findOrFail($member->policy_id);
+            $currentOwner = Instance::where('policy_id',$policy->id)->lockForUpdate()->findOrFail($owner->id);
+            if ($currentOwner->policy_revision !== $policy->revision || $member->policy_revision !== $policy->revision
+                || $member->machine_id !== $policy->machine_id || $member->auto_task_id || $member->credential_wait_task_id
+                || ($currentOwner->verification['binding_dns']['rebind'] ?? null) !== $proof) throw new CloudException('config_changed');
+            return [$member,$policy,$currentOwner];
+        };
+        app(MachineMemberBindingDns::class)->sync(['service_id'=>(int)$auto->service_id,
+            'expected_revision'=>(int)$auto->service_revision,'confirmation'=>$plan['preview']['confirmation']],(int)$auto->admin_id,$check,$auto);
+    }
+}

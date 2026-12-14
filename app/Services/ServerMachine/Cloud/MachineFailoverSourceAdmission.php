@@ -91,6 +91,37 @@ final class MachineFailoverSourceAdmission
         return $this->admitReviewed($scope, $proof, $input);
     }
 
+    public function bindTemplate(array $input, int $admin): array
+    {
+        $keys = ['service_id','expected_revision','generation','member_id','policy_id','policy_revision','machine_id'];
+        foreach ($keys as $key) {
+            if (!is_int($input[$key] ?? null) || $input[$key] < ($key === 'generation' ? 0 : 1)) throw new CloudException('invalid_members');
+        }
+        if (($input['confirmed'] ?? null) !== true || $input['mode'] !== 'rebind_template'
+            || array_diff(array_keys($input), [...$keys,'mode','confirmed'])) throw new CloudException('invalid_members');
+        MachineFailoverOperatorPermit::requireLegacyClosed();
+        return $this->registry->locked(fn () => DB::transaction(function () use ($input,$admin) {
+            $this->registry->actor($admin);
+            [$member,$old] = $this->rebindTarget($input,true);
+            $service = MachineFailoverService::findOrFail($member->service_id);
+            if ($service->pending_members || !$old->credential_group_id || $old->dns_scope || $old->dns_credential_id || $old->dns_hostname)
+                throw new CloudException('initial_source_scope_changed');
+            $prior = MachineOwnedInstance::where('policy_id',$old->id)->where('status','unbound')->lockForUpdate()->first();
+            if (!$prior) throw new CloudException('binding_incomplete');
+            $entryId = (string) Str::uuid();
+            $dns = $this->stageRebind($input,$admin,$entryId);
+            $member->refresh();
+            $next = MachineFailoverPolicy::findOrFail($member->policy_id);
+            MachineTemplateRebind::checkTarget($next,$member);
+            $service->fill(['revision'=>$service->revision+1,'updated_by'=>$admin])->save();
+            $snapshot = $this->registry->snapshot($service->id,$service->revision);
+            $service->pending_members = [MachineTemplateRebind::stage($entryId,$member,$next,$prior,$dns,
+                $this->registry->fingerprint($snapshot),$admin)];
+            $service->save();
+            return $this->registry->present($service);
+        }));
+    }
+
     public function bindingAction(array $input, int $admin): array
     {
         $mode = $input['mode'];
@@ -159,7 +190,7 @@ final class MachineFailoverSourceAdmission
     private function rebindTarget(array $input, bool $lock): array
     {
         $id = $input['service_id'];
-        $changing = $input['mode'] === 'rebind';
+        $changing = in_array($input['mode'],['rebind','rebind_template'],true);
         $service = MachineFailoverService::query()->useWritePdo()->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($id);
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $id);
         $state = ($lock ? $auto->lockForUpdate() : $auto)->first();
@@ -212,7 +243,7 @@ final class MachineFailoverSourceAdmission
         return [$member, $old];
     }
 
-    private function stageRebind(array $input, int $admin): ?array
+    private function stageRebind(array $input, int $admin, ?string $firstId = null): ?array
     {
         [$member, $old] = $this->rebindTarget($input, true);
         $machine = ServerMachine::query()->lockForUpdate()->findOrFail($input['machine_id']);
@@ -235,8 +266,9 @@ final class MachineFailoverSourceAdmission
             $next = $old->replicate();
         }
         $next->fill(['revision' => $next->exists ? $old->revision + 1 : 1, 'machine_id' => $machine->id,
-            'machine_authority' => hash('sha256', (string) $machine->token), 'isolation_confirmed' => false,
-            'slot' => MachineFailoverExistingSource::slot($input['existing_source_proof']), 'updated_by' => $admin])->save();
+            'machine_authority' => hash('sha256', (string) $machine->token), 'isolation_confirmed' => $firstId !== null,
+            'slot' => $firstId ? MachineFailoverPendingSource::slot(['id'=>$firstId]) : MachineFailoverExistingSource::slot($input['existing_source_proof']),
+            'updated_by' => $admin])->save();
         if ($active) {
             $receipt = ['service_id' => $member->service_id, 'member_id' => $member->id, 'to_policy_id' => $next->id,
                 'admin_id' => $admin, 'at' => time()];
