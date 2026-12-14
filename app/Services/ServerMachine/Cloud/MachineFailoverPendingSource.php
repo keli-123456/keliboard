@@ -24,8 +24,9 @@ final class MachineFailoverPendingSource
     {
         $service = Service::query()->useWritePdo()->findOrFail($auto->service_id);
         $reason = null;
+        $first = MachineTemplateRebind::entry($service);
         foreach ($service->pending_members ?? [] as $row) {
-            if (MachineTemplateRebind::entry($service) && !isset($row['rebind'])) continue;
+            if ($first && $row['id'] !== $first['id']) continue;
             $pin = ['service' => $service->id, 'service_revision' => $service->revision, 'generation' => (int) $auto->generation,
                 'admin' => (int) $auto->admin_id, 'id' => $row['id'], 'revision' => $row['revision'],
                 'template' => hash('sha256', MachineIntentJson::encode($row['policy']))];

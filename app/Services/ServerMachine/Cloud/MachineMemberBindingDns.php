@@ -62,9 +62,24 @@ final class MachineMemberBindingDns
         }
         $snapshot = $this->services->snapshot($m->service_id,$revision);
         if (!app(MachineNativeDnsAdmission::class)->available()) throw new CloudException('migration_required');
-        $this->managed->entryPolicy($binding,$admin,$snapshot);
         $pin = $binding->payload['pin'];
         $set = DnsSet::where('service_id',$m->service_id)->findOrFail($pin['set_id']);
+        $service = Service::findOrFail($m->service_id);
+        $first = MachineTemplateRebind::entry($service);
+        if ($first) {
+            // A staged anchor no longer has an active source. Its verified plan pins the still-published A.
+            MachineTemplateRebind::review($service,$first,$admin,$binding->id);
+            $saved = $first['dns'];
+            if ($first['rebind']['member'] === $m->id || $saved['set'] !== $set->id
+                || $saved['scope'] !== MachineMemberIpv6Sync::scope($set)
+                || $saved['anchor_ttl'] !== ($binding->payload['publication_ttl'] ?? $pin['ttl'])
+                || $saved['digest'] !== $this->managed->submissionProof($m->service_id,$binding->id,$admin))
+                throw new CloudException('managed_dns_scope_changed');
+            $primaryIp = $saved['anchor_ip'];
+        } else {
+            $this->managed->entryPolicy($binding,$admin,$snapshot);
+            $primaryIp = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$pin['member_id']]['addresses']['A'];
+        }
         $anchor = $pin['member_id'] === $m->id;
         $peer = $this->peer($m)->first();
         if ($anchor === (bool)$m->auto_joined_at || ($anchor && $peer)
@@ -82,9 +97,8 @@ final class MachineMemberBindingDns
                 || (int)($v6->publication_ttl ?? $set->ttl) !== $ttl) throw new CloudException('ipv6_ownership_unconfirmed');
             $records['AAAA'] = ['id'=>$v6->record_id,'from'=>$v6->address];
         }
-        $primary = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$pin['member_id']];
         return ['binding'=>$binding->id,'digest'=>MachineFailoverManagedDns::bindingDigest($binding),'admin'=>$admin,
-            'anchor_ip'=>$primary['addresses']['A'],'anchor_ttl'=>$binding->payload['publication_ttl'] ?? $pin['ttl'],
+            'anchor_ip'=>$primaryIp,'anchor_ttl'=>$binding->payload['publication_ttl'] ?? $pin['ttl'],
             'anchor'=>$anchor,'set'=>$set->id,'scope'=>MachineMemberIpv6Sync::scope($set),'generation'=>(int)($sync->generation ?? 0),
             'records'=>$records,'previous_task'=>$old->task_id];
     }
@@ -120,11 +134,13 @@ final class MachineMemberBindingDns
         $task = Task::findOrFail($i->task_id);
         if ($plan['context'] !== $this->services->fingerprint($snapshot))
             throw new CloudException('source_identity_changed');
+        $batch = [];
         if ($auto) {
             $proof = $plan['rebind'] ?? throw new CloudException('binding_incomplete');
             if ($plan['context'] !== $auto->context_hash || $plan['digest'] !== $proof['digest']
                 || !MachineTemplateRebind::ready($m,$i,$task,$proof)) throw new CloudException('source_identity_changed');
             $this->managed->assertAutomaticRebind($m->service_id,$proof,$auto);
+            $batch = MachineTemplateRebind::idleBatch(Service::findOrFail($m->service_id),$admin,$auto->binding_id);
         } elseif (!MachineFailoverSourceAdmission::rebound($m,$i,$task)) throw new CloudException('source_identity_changed');
         $candidate = clone $i;
         $candidate->fill(['status'=>'active','active_policy_id'=>$policy->id]);
@@ -139,7 +155,7 @@ final class MachineMemberBindingDns
         foreach ($plan['preview']['addresses'] as $change) {
             if (($ips[$change['type']] ?? null) !== $change['to']) throw new CloudException('source_identity_changed');
         }
-        return [$m,$i,$plan,$snapshot];
+        return [$m,$i,$plan,$snapshot,$batch];
     }
 
     public function sync(array $input,int $admin,callable $check,?object $auto = null): array
@@ -189,7 +205,7 @@ final class MachineMemberBindingDns
                 $before = $inventory;
             }
             return DB::transaction(function () use ($pending,$set,$admin,$binding,$before,$auto) {
-                [$m,$i,$p,$snapshot] = $pending();
+                [$m,$i,$p,$snapshot,$batch] = $pending();
                 if (!$p['anchor'] && $this->peer($m)->where('record_id',$p['records']['A']['id'])
                     ->where('task_id',$p['previous_task'])->where('published_ip',$p['records']['A']['from'])
                     ->where('desired_ip',$p['records']['A']['from'])->update(['task_id'=>$i->task_id,'desired_ip'=>$i->ip,
@@ -203,7 +219,22 @@ final class MachineMemberBindingDns
                 $i->fill(['verification'=>['binding_dns'=>$p],'active_policy_id'=>$m->policy_id,'status'=>'active'])->save();
                 app(MachineInstanceOwnership::class)->assertExclusive(Policy::findOrFail($m->policy_id));
                 $this->managed->completeRebind($binding,$snapshot,$admin,$before,$auto,$p['rebind'] ?? null);
-                return $this->services->present(Service::findOrFail($m->service_id));
+                $service = Service::findOrFail($m->service_id);
+                if ($batch) {
+                    // Only advance the queued members' anchor receipt after the verified readback.
+                    $next = $this->managed->find($service->id);
+                    if (!$next || !MachineIntentJson::same($binding->payload['pin'],$next->payload['pin'])
+                        || $next->context_hash !== $p['context'] || $next->admin_id !== $admin)
+                        throw new CloudException('managed_dns_scope_changed');
+                    foreach ($batch as $id => [,,,,$dns]) {
+                        if ($dns['anchor'] || $dns['anchor_ip'] !== $p['anchor_ip'] || $dns['scope'] !== $p['scope'])
+                            throw new CloudException('managed_dns_scope_changed');
+                        $batch[$id][4] = ['binding'=>$next->id,'digest'=>MachineFailoverManagedDns::bindingDigest($next),
+                            'anchor_ip'=>$p['anchor'] ? $i->ip : $p['anchor_ip']] + $dns;
+                    }
+                    MachineTemplateRebind::restage($service,$batch,$p['context'],$admin);
+                }
+                return $this->services->present($service);
             });
         });
     }

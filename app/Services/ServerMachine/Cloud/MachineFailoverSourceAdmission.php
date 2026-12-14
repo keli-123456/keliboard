@@ -99,7 +99,7 @@ final class MachineFailoverSourceAdmission
         }
         $edit = $input['mode'] === 'edit_rebind_template';
         $template = $input['template'] ?? null;
-        if (($input['confirmed'] ?? null) !== true || (!$edit && $input['mode'] !== 'rebind_template')
+        if (($input['confirmed'] ?? null) !== true || (!$edit && !in_array($input['mode'],['rebind_template','switch_template'],true))
             || array_diff(array_keys($input), [...$keys,'mode','confirmed','template'])) throw new CloudException('invalid_members');
         if ($edit || array_key_exists('template',$input)) {
             if (!is_array($template) || !is_int($template['credential_group_id'] ?? null)
@@ -113,26 +113,21 @@ final class MachineFailoverSourceAdmission
             $service = MachineFailoverService::findOrFail($member->service_id);
             if (!$old->credential_group_id || $old->dns_scope || $old->dns_credential_id || $old->dns_hostname)
                 throw new CloudException('initial_source_scope_changed');
+            $managed = app(MachineFailoverManagedDns::class);
+            $binding = $managed->find($service->id);
+            $batch = MachineTemplateRebind::idleBatch($service,$admin,$binding?->id);
+            if ($batch && $binding) $managed->submissionProof($service->id,$binding->id,$admin);
             if ($edit) {
-                $entry = MachineTemplateRebind::entry($service);
-                if (!$entry || count($service->pending_members) !== 1 || $entry['rebind']['member'] !== $member->id
-                    || $entry['rebind']['policy'] !== $old->id) throw new CloudException('config_changed');
-                // Even a released attempt still owns its retry key and its original template.
-                if (isset($entry['first_task_id']) || isset($entry['retry_after_task'])
-                    || MachineProvisionTask::where('slot',$old->slot)->exists()) throw new CloudException('task_active');
-                $managed = app(MachineFailoverManagedDns::class);
-                $binding = $managed->find($service->id);
-                [,,$prior] = MachineTemplateRebind::review($service,$entry,$admin,$binding?->id);
-                if ($binding) $managed->submissionProof($service->id,$binding->id,$admin);
+                if (!isset($batch[$member->id])) throw new CloudException('config_changed');
+                [$entryId,,,$prior,$dns] = $batch[$member->id];
                 app(MachineMemberBindingDns::class)->assertIdle($member);
                 app(MachineInstanceOwnership::class)->assertExclusive($old);
                 $next = $old;
-                $entryId = $entry['id'];
-                $dns = $entry['dns'];
             } else {
-                if ($service->pending_members) throw new CloudException('initial_source_scope_changed');
-                $prior = MachineOwnedInstance::where('policy_id',$old->id)->where('status','unbound')->lockForUpdate()->first();
-                if (!$prior) throw new CloudException('binding_incomplete');
+                $direct = $input['mode'] === 'switch_template';
+                if ($direct && !$batch) throw new CloudException('config_changed');
+                $prior = MachineOwnedInstance::where('policy_id',$old->id)->where('status',$direct ? 'active' : 'unbound')->lockForUpdate()->first();
+                if (!$prior || isset($batch[$member->id])) throw new CloudException('binding_incomplete');
                 $entryId = (string) Str::uuid();
                 $dns = $this->stageRebind($input,$admin,$entryId);
                 $member->refresh();
@@ -152,9 +147,8 @@ final class MachineFailoverSourceAdmission
             }
             $service->fill(['revision'=>$service->revision+1,'updated_by'=>$admin])->save();
             $snapshot = $this->registry->snapshot($service->id,$service->revision);
-            $service->pending_members = [MachineTemplateRebind::stage($entryId,$member,$next,$prior,$dns,
-                $this->registry->fingerprint($snapshot),$admin)];
-            $service->save();
+            $batch[$member->id] = [$entryId,$member,$next,$prior,$dns];
+            MachineTemplateRebind::restage($service,$batch,$this->registry->fingerprint($snapshot),$admin);
             return $this->registry->present($service);
         });
         return $this->registry->locked(fn () => $template === null ? $save()
@@ -229,7 +223,7 @@ final class MachineFailoverSourceAdmission
     private function rebindTarget(array $input, bool $lock): array
     {
         $id = $input['service_id'];
-        $changing = in_array($input['mode'],['rebind','rebind_template'],true);
+        $changing = in_array($input['mode'],['rebind','rebind_template','switch_template'],true);
         $service = MachineFailoverService::query()->useWritePdo()->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($id);
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id', $id);
         $state = ($lock ? $auto->lockForUpdate() : $auto)->first();
@@ -264,11 +258,13 @@ final class MachineFailoverSourceAdmission
         if (MachineFailoverExecution::query()->where('service_id', $id)->exists())
             app(MachineFailoverHandover::class)->assertSettledForManaged($id);
         if (!$changing) return [$member,$old];
+        if ($input['mode'] === 'rebind' && MachineTemplateRebind::entry($service))
+            throw new CloudException('binding_incomplete');
         if (MachineOwnedInstance::whereIn('status',['unbound','dns_pending'])->whereIn('policy_id',
             MachineFailoverMember::where('service_id',$id)->whereKeyNot($member->id)->select('policy_id'))->exists())
             throw new CloudException('binding_incomplete');
         $unbound = MachineOwnedInstance::query()->where('policy_id',$old->id)->where('status','unbound')->exists();
-        if (!$unbound && ($old->dns_scope || $old->dns_credential_id || app(MachineFailoverManagedDns::class)->find($id)
+        if (!$unbound && $input['mode'] !== 'switch_template' && ($old->dns_scope || $old->dns_credential_id || app(MachineFailoverManagedDns::class)->find($id)
             || (Schema::hasTable('v2_machine_failover_dns_slot') && DB::table('v2_machine_failover_dns_slot')
                 ->where('member_id', $member->id)->exists()))) throw new CloudException('rebind_dns_bound');
         if (MachineFailoverMember::query()->where('machine_id', $input['machine_id'])->where('service_id', '!=', $id)->exists())
@@ -289,7 +285,10 @@ final class MachineFailoverSourceAdmission
         $instances = MachineOwnedInstance::query()->where('policy_id', $old->id)->lockForUpdate()->get();
         $active = $instances->where('status', 'active')->first();
         $dns = null;
-        if (!$active && ($active = $instances->firstWhere('status','unbound'))) {
+        if ($input['mode'] === 'switch_template') {
+            if (!$firstId || !$active || $active->active_policy_id !== $old->id) throw new CloudException('binding_incomplete');
+            $dns = app(MachineMemberBindingDns::class)->prior($member,$active,$input['expected_revision'],$admin);
+        } elseif (!$active && ($active = $instances->firstWhere('status','unbound'))) {
             // Reconstitute the original source only inside this transaction to validate its exact existing DNS scope.
             $this->restoreOwner($active,$member);
             $dns = app(MachineMemberBindingDns::class)->prior($member,$active,$input['expected_revision'],$admin);

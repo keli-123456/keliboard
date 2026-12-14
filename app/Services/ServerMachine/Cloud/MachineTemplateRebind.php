@@ -20,8 +20,40 @@ final class MachineTemplateRebind
 {
     public static function entry(Service $service): ?array
     {
-        foreach ($service->pending_members ?? [] as $entry) if (isset($entry['rebind'])) return $entry;
-        return null;
+        // The anchor must be verified before a peer can check the primary A record.
+        $first = null;
+        foreach ($service->pending_members ?? [] as $entry) {
+            if (!isset($entry['rebind'])) continue;
+            if ($entry['dns']['anchor'] ?? false) return $entry;
+            $first ??= $entry;
+        }
+        return $first;
+    }
+
+    /** Capture only untouched, verified reservations before changing the service fingerprint or DNS receipt. */
+    public static function idleBatch(Service $service, int $admin, ?string $binding): array
+    {
+        $batch = [];
+        foreach ($service->pending_members ?? [] as $entry) {
+            if (!isset($entry['rebind'])) throw new CloudException('initial_source_scope_changed');
+            if (isset($entry['first_task_id']) || isset($entry['retry_after_task'])) throw new CloudException('task_active');
+            [$member,$policy,$prior] = self::review($service,$entry,$admin,$binding);
+            if (isset($batch[$member->id])) throw new CloudException('config_changed');
+            if (Task::where('slot',$policy->slot)->exists()) throw new CloudException('task_active');
+            $batch[$member->id] = [$entry['id'],$member,$policy,$prior,$entry['dns']];
+        }
+        return $batch;
+    }
+
+    public static function restage(Service $service,array $batch,string $context,int $admin): void
+    {
+        if (DB::transactionLevel() < 1 || !$batch) throw new CloudException('config_changed');
+        $entries = [];
+        foreach ($batch as [$id,$member,$policy,$prior,$dns]) {
+            $entries[] = self::stage($id,$member,$policy,$prior,$dns,$context,$admin);
+        }
+        $service->pending_members = $entries;
+        $service->save();
     }
 
     public static function checkTarget(Policy $policy, Member $member): void
@@ -63,7 +95,8 @@ final class MachineTemplateRebind
     public static function stage(string $id, Member $member, Policy $policy, Instance $prior, ?array $dns, string $context, int $admin): array
     {
         $proof = ['member'=>$member->id,'policy'=>$policy->id,'previous'=>$prior->id,
-            'admin'=>$admin,'context'=>$context,'id'=>$id,'binding'=>$dns['binding'] ?? null,'digest'=>$dns['digest'] ?? null];
+            'admin'=>$admin,'context'=>$context,'id'=>$id,'binding'=>$dns['binding'] ?? null,'digest'=>$dns['digest'] ?? null,
+            'plan_hash'=>MachineFailoverHandoverEvidence::hash([$dns,self::template($policy)])];
         $proof['seal'] = self::seal($proof);
         return ['id'=>$id,'revision'=>$policy->revision,'policy'=>self::template($policy),'rebind'=>$proof,'dns'=>$dns];
     }
@@ -85,6 +118,8 @@ final class MachineTemplateRebind
 
     public static function resolve(Service $service, array $entry,object $auto): array
     {
+        if ((self::entry($service)['id'] ?? null) !== $entry['id'] || self::pendingDns($service->id))
+            throw new CloudException('binding_incomplete');
         [$member,$policy] = self::review($service,$entry,(int)$auto->admin_id,$auto->binding_id,(string)$auto->context_hash);
         if ($auto->binding_id && app()->runningInConsole()) {
             app(MachineFailoverManagedDns::class)->assertAutomaticRebind($service->id,$entry['rebind'],$auto);
@@ -99,6 +134,9 @@ final class MachineTemplateRebind
         $registry = app(MachineFailoverServiceRegistry::class);
         $hash = $registry->fingerprint($registry->snapshot($service->id,$service->revision));
         self::verify($proof,$admin,$hash,$bindingId);
+        // Single reservations saved before batch support have the original signed scope only.
+        if (isset($proof['plan_hash']) && !hash_equals($proof['plan_hash'],
+            MachineFailoverHandoverEvidence::hash([$entry['dns'],$entry['policy']]))) throw new CloudException('config_changed');
         $member = Member::where('service_id',$service->id)->where('enabled',true)->findOrFail($proof['member']);
         $policy = Policy::findOrFail($proof['policy']);
         $machine = ServerMachine::findOrFail($policy->machine_id);

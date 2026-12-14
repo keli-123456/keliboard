@@ -95,6 +95,8 @@ class MachineFailoverServiceRegistry
                 && in_array($automatic['blocker'], ['credential_group_exhausted', 'waiting_for_credential'], true);
             $view = $this->present($service, $timing && $service->id === $monitorService, $diagnose);
             foreach ($view['members'] as $i => $member) {
+                if ($automatic['enabled'] || $scan?->scan_ticket || ($view['latest_run']['status'] ?? '') === 'running')
+                    unset($view['members'][$i]['switch_template_available']);
                 if (isset($member['auto_task_id']) || isset($member['credential_wait_task_id'])) $view['members'][$i]['rebind_blocker'] = 'task_active';
                 elseif (!in_array($member['binding_state'] ?? null,['unbound','first_pending'],true) && ($managed->has($service->id) || $slots->has($member['id'])))
                     $view['members'][$i]['rebind_blocker'] = 'rebind_dns_bound';
@@ -157,9 +159,11 @@ class MachineFailoverServiceRegistry
             ];
         }
         if ($building) $view['pending_members'] = array_values(array_filter($view['pending_members'], fn($e) => !isset($e['rebind']))) ?: null;
+        $idleBatch = $building && !$view['pending_members'] && $paused->isEmpty()
+            && !in_array(false,array_column($building,'first_template_editable'),true);
         return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => Schema::hasTable('v2_machine_failover_dns_set') ? \App\Models\MachineFailoverDnsSet::query()->where('service_id', $service->id)->count() : 0,
-            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval, $diagnoseCredentials, $paused, $building) {
+            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval, $diagnoseCredentials, $paused, $building, $idleBatch) {
                 $policy = $policies->get($member->policy_id);
                 $current = $policy?->revision === $member->policy_revision;
                 $sources = $registered->get($member->policy_id, collect());
@@ -181,6 +185,11 @@ class MachineFailoverServiceRegistry
                     }
                 }
                 $state = $building[$member->id] ?? [];
+                if ($state) $state['first_template_editable'] = $idleBatch;
+                if ($idleBatch && !$state && $monitoring === 'registered' && $policy?->credential_group_id
+                    && !$policy->dns_scope && !$policy->dns_credential_id && !$policy->dns_hostname
+                    && $member->enabled && !$member->auto_task_id && !$member->credential_wait_task_id)
+                    $state['switch_template_available'] = true;
                 if (isset($binding?->verification['binding_dns']['rebind'])) $state = ['binding_state'=>'first_dns'];
                 return $member->toArray() + $state + ($binding ? ['binding_state' => $binding->status,
                     'binding_dns' => $binding->verification['binding_dns']['preview'] ?? null] : [])
@@ -309,7 +318,7 @@ class MachineFailoverServiceRegistry
         $this->actor($admin);
         if (!$this->available()) throw new CloudException('migration_required');
         $mode = $input['mode'] ?? 'admit';
-        if ($monitor && in_array($mode, ['rebind_template','edit_rebind_template'],true)) {
+        if ($monitor && in_array($mode, ['rebind_template','edit_rebind_template','switch_template'],true)) {
             if (!$this->monitoringAvailable() || !app(MachineFailoverServiceAuto::class)->available()
                 || !Schema::hasColumn('v2_machine_failover_service','pending_members')) throw new CloudException('migration_required');
             return app(MachineFailoverSourceAdmission::class)->bindTemplate($input,$admin);

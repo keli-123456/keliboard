@@ -88,8 +88,8 @@ final class MachineFailoverServiceAuto
             if ($enabled) {
                 $first = MachineTemplateRebind::entry($current);
                 $pending = MachineTemplateRebind::pendingDns($service);
-                $proof = $first['rebind'] ?? $pending?->verification['binding_dns']['rebind'] ?? null;
-                if (($pending && ($first || !$proof)) || \App\Models\MachineOwnedInstance::where('status','unbound')
+                $proof = $pending ? ($pending->verification['binding_dns']['rebind'] ?? null) : ($first['rebind'] ?? null);
+                if (($pending && !$proof) || \App\Models\MachineOwnedInstance::where('status','unbound')
                     ->whereIn('policy_id',MachineFailoverMember::where('service_id',$service)->select('policy_id'))->exists())
                     throw new CloudException('binding_incomplete');
                 MachineFailoverOperatorPermit::requireEnabled();
@@ -97,6 +97,7 @@ final class MachineFailoverServiceAuto
                 $snapshot = $this->registry->snapshot($service, $revision);
                 $hash = $this->registry->fingerprint($snapshot);
                 $binding = app(MachineFailoverManagedDns::class)->find($service);
+                if ($pending && $first) MachineTemplateRebind::idleBatch($current,$admin,$binding?->id);
                 if ($proof) MachineTemplateRebind::verify($proof,$admin,$hash,$binding?->id);
                 if ($binding && $proof) {
                     if ($proof['digest'] !== app(MachineFailoverManagedDns::class)->submissionProof($service,$binding->id,$admin))
@@ -205,7 +206,6 @@ final class MachineFailoverServiceAuto
             $first = MachineTemplateRebind::entry(MachineFailoverService::findOrFail($service));
             $pending = MachineTemplateRebind::pendingDns($service);
             if ($first || $pending) {
-                if ($first && $pending) return 'binding_incomplete';
                 if (!$scopeVerified) return 'config_changed';
                 if ($pending) {
                     MachineTemplateRebind::publish($pending,$row);
