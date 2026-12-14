@@ -39,12 +39,15 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             '17 member revision must not be downgraded' => [17, false, 'edit-future'],
             '41 new member' => [41, false, 'add'],
             'two independent installations on the same panel machine' => [41, false, 'add', true],
+            'rebind after stop with a reporting sibling' => [17, false, 'rebind', true],
             'pending template admits only its own installation' => [17, false, 'add', true, true]];
     }
 
     #[DataProvider('sourceKinds')]
     public function test_operator_adopts_and_observes_only_a_verified_existing_source_without_enabling_writes(int $machineId, bool $private, string $flow = 'cli', bool $shared = false, bool $pending = false): void
     {
+        $rebind = $flow === 'rebind';
+        if ($rebind) $flow = 'add';
         foreach (['2026_11_07_180000_create_machine_failover_native_journal.php', '2026_11_18_000000_create_machine_failover_handover_grants.php',
             '2026_06_12_000002_create_v2_server_machine_release_table.php', '2026_07_14_000001_add_binary_sha256_to_server_machine_release.php'] as $file)
             (require base_path('database/migrations/' . $file))->up();
@@ -70,7 +73,8 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             $probe = ['schema' => 1, 'revision' => $config['revision'], 'state' => 'ready', 'checked_at' => $this->clock,
                 'targets' => array_map(fn ($t, $i) => ['id' => $t['id'], 'status' => $reachable && $i === 0 ? 'reachable' : 'unreachable',
                     'source_ip' => $ip], $config['targets'], array_keys($config['targets']))];
-            app(MachineAddressInventory::class)->record($machine, $source->installation_id, ['public_ipv4' => $ip],
+            $reporter = $machine->id === $source->machine_id ? $machine : ServerMachine::query()->findOrFail($source->machine_id);
+            app(MachineAddressInventory::class)->record($reporter, $source->installation_id, ['public_ipv4' => $ip],
                 $this->clock, $change + $runtime, $probe);
         };
         $sample(true);
@@ -308,6 +312,103 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             self::assertSame(['g6-standard-4', 'g6-standard-2'], array_column(array_column($snap['members'], 'policy'), 'size'));
             try { $policies->save($edit, $this->admin->id); self::fail('Old template revisions cannot be replayed.'); }
             catch (CloudException $error) { self::assertSame('config_changed', $error->getMessage()); }
+            if ($rebind) {
+                $target = ServerMachine::query()->create(['name' => 'Verified target', 'token' => 'target-token', 'is_active' => true]);
+                $fresh = $resource->replicate()->fill(['external_id' => '8383', 'machine_id' => $target->id,
+                    'machine_authority' => hash('sha256', $target->token), 'installation_id' => str_repeat('f', 32),
+                    'public_ips' => ['8.26.56.28'], 'label' => 'fixture-rebind']);
+                $fresh->save();
+                $sample(true, [], $fresh);
+                Http::fake(['https://api.linode.com/v4/linode/instances/8383*' => Http::response(['id' => 8383,
+                    'label' => $fresh->label, 'created' => $fresh->provider_created_at, 'status' => 'running',
+                    'region' => $fresh->region, 'type' => $fresh->size, 'ipv4' => $fresh->public_ips])]);
+                $checked = app(MachineFailoverExistingSource::class)->inspect($target->id, service: $service['id']);
+                $change = ['mode' => 'rebind', 'service_id' => $service['id'], 'expected_revision' => $both['revision'] + 1,
+                    'generation' => 1, 'member_id' => $both['members'][1]['id'], 'policy_id' => $b->id, 'policy_revision' => $new['revision'],
+                    'machine_id' => $target->id, 'existing_source_proof' => $checked['proof']];
+                $reject = function (string $why, array $override = []) use ($registry, $change) {
+                    try { $registry->addSourceMember($override + $change, $this->admin->id, true); self::fail('Unsafe rebind'); }
+                    catch (CloudException $error) { self::assertSame($why, $error->getMessage()); }
+                };
+                $state = DB::table($auto)->where('service_id', $service['id']);
+                $state->update(['enabled' => true]);
+                $reject('rebind_auto_enabled');
+                $state->update(['enabled' => false]);
+                $reject('config_changed', ['generation' => 0]);
+                $reject('member_policy_changed', ['member_id' => $both['members'][0]['id']]);
+                (require base_path('database/migrations/2026_12_10_120000_add_failover_member_credential_wait.php'))->up();
+                $link = DB::table('v2_machine_failover_member')->where('id', $change['member_id']);
+                $link->update(['credential_wait_task_id' => $bTask->id]);
+                $reject('task_active');
+                $link->update(['credential_wait_task_id' => null]);
+                (require base_path('database/migrations/2026_12_07_000001_create_failover_operator_requests.php'))->up();
+                $tickets = DB::table('v2_failover_operator_request');
+                $tickets->insert(['request_key' => str_repeat('c', 64), 'admin_id' => $this->admin->id,
+                    'service_id' => $service['id'], 'active_service_id' => $service['id'], 'confirmation_hash' => str_repeat('d', 64),
+                    'status' => 'queued', 'created_at' => time(), 'expires_at' => time() + 60]);
+                $reject('task_active');
+                $tickets->update(['status' => 'checking', 'started_at' => time(), 'expires_at' => time() - 1]);
+                $reject('task_active');
+                $tickets->update(['started_at' => time() - 3600]);
+                $native = '90000000-0000-4000-8000-000000000001';
+                DB::table('v2_machine_failover_execution')->insert(['id' => $native, 'service_id' => $service['id'],
+                    'service_revision' => $change['expected_revision'], 'admin_id' => $this->admin->id,
+                    'request_key' => 'rebind-fixture', 'context_hash' => 'fixture', 'intent_hash' => 'fixture',
+                    'payload' => '{}', 'status' => 'needs_review', 'deadline_at' => $this->clock,
+                    'created_at' => $this->clock, 'updated_at' => $this->clock]);
+                $reject('handover_execution_pending');
+                DB::table('v2_machine_failover_execution')->where('id', $native)->update(['status' => 'stopped']);
+                (require base_path('database/migrations/2026_11_09_180000_create_machine_failover_dns_sets.php'))->up();
+                $set = DB::table('v2_machine_failover_dns_set')->insertGetId(['service_id' => $service['id'],
+                    'credential_id' => 1, 'credential_revision' => 1, 'provider' => 'aliyun', 'zone' => 'example.test',
+                    'zone_name' => 'example.test', 'hostname' => 'test.example.test', 'scope' => str_repeat('a', 64),
+                    'ttl' => 600, 'updated_by' => $this->admin->id, 'created_at' => $this->clock, 'updated_at' => $this->clock]);
+                DB::table('v2_machine_failover_dns_slot')->insert(['set_id' => $set, 'member_id' => $change['member_id'],
+                    'type' => 'A', 'line' => 'default', 'marker' => 'fixture', 'created_at' => $this->clock, 'updated_at' => $this->clock]);
+                $reject('rebind_dns_bound');
+                $overview = $registry->overview();
+                self::assertTrue($overview['member_rebind_available']);
+                $display = collect($overview['services'])->firstWhere('id', $service['id']);
+                self::assertSame('rebind_dns_bound', $display['members'][1]['rebind_blocker']);
+                self::assertArrayNotHasKey('rebind_blocker', $display['members'][0]);
+                DB::table('v2_machine_failover_dns_slot')->where('set_id', $set)->delete();
+                DB::table('v2_machine_failover_dns_set')->where('id', $set)->delete();
+                $bTask->update(['status' => 'waiting_initialization']);
+                $reject('task_active');
+                $bTask->update(['status' => 'accepted']);
+                $reject('source_identity_changed', ['existing_source_proof' => str_repeat('0', 64)]);
+                $release->update(['status' => 'inactive']);
+                $reject('source_release_unverified');
+                self::assertSame('active', $bSource->fresh()->status);
+                self::assertSame($snap, $registry->snapshot($service['id'], $change['expected_revision']));
+                $release->update(['status' => 'active']);
+                $result = $registry->addSourceMember($change, $this->admin->id, true);
+                self::assertSame([$machineId, $target->id], array_column($result['members'], 'machine_id'));
+                self::assertSame(['registered', 'registered'], array_column($result['members'], 'source_monitoring'));
+                self::assertSame($change['member_id'], $result['members'][1]['id']);
+                $rebound = $b->newQuery()->findOrFail($result['members'][1]['policy_id']);
+                self::assertNotSame($b->id, $rebound->id);
+                self::assertSame('g6-standard-2', $rebound->size);
+                self::assertSame($b->failure_threshold, $rebound->failure_threshold);
+                self::assertSame('detached', $bSource->fresh()->status);
+                self::assertNull($bSource->fresh()->active_policy_id);
+                self::assertFalse($b->newQuery()->selectable()->whereKey($b->id)->exists());
+                self::assertFalse(app(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class)->canUse($b->fresh()));
+                self::assertNotContains($b->id, array_column($registry->overview()['policies'], 'id'));
+                self::assertSame($new['revision'], $b->fresh()->revision);
+                self::assertSame($machineId, $second->fresh()->machine_id);
+                self::assertSame($fresh->installation_id, MachineOwnedInstance::query()->where('active_policy_id', $rebound->id)->sole()->installation_id);
+                self::assertFalse(MachineFailoverObservation::query()->where('policy_id', $rebound->id)->exists());
+                $reject('config_changed');
+                $this->tick(); $sample(true); $sample(false, [], $second); $sample(true, [], $fresh);
+                $observer->collectOperator();
+                foreach ([$policy->fresh(), $rebound] as $current)
+                    self::assertSame('healthy', $observer->summary($current, $this->clock)['probe']['state']);
+                self::assertSame(0, DB::table('v2_machine_dns_log')->count());
+                self::assertFalse(MachineProvisionTask::query()->where('machine_id', $target->id)->whereNotNull('dispatched_at')->exists());
+                Bus::assertNothingDispatched();
+                return;
+            }
             MachineOwnedInstance::query()->where('active_policy_id', $b->id)->update(['active_policy_id' => null]);
             self::assertSame('source_unverified', $observer->summary($b, $this->clock)['probe']['reason']);
             try { $migration->down(); self::fail('Rollback must retain both members.'); }

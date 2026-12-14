@@ -57,7 +57,7 @@ class MachineFailoverObserver
 
     private function legacyPolicies(): \Illuminate\Database\Eloquent\Builder
     {
-        $policies = Policy::query();
+        $policies = Policy::query()->selectable();
         if (Schema::hasTable(MachineFailoverServiceAuto::TABLE)) {
             $policies->whereNotIn('id', Member::query()->select('policy_id')->where('enabled', true)
                 ->whereIn('service_id', DB::table(MachineFailoverServiceAuto::TABLE)->select('service_id')->where('enabled', true)));

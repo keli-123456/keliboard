@@ -42,6 +42,7 @@ class MachineInstanceOwnership
     {
         $machine = ServerMachine::query()->findOrFail($policy->machine_id);
         $owned = $this->verifiedInstances($policy, $machine);
+        if ($owned->contains('status', 'detached')) throw new CloudException('ownership_mismatch');
         // Siblings share panel credentials, never ownership of each other's cloud resources.
         $peers = $this->siblings($machine, $policy->id);
         $known = $owned->concat($peers);
@@ -72,8 +73,20 @@ class MachineInstanceOwnership
         $members = MachineFailoverMember::query()->where('service_id', $service)->where('machine_id', $machine->id)->get()->keyBy('policy_id');
         $peers = collect();
         foreach ($others as $other) {
-            if ($members->get($other->id)?->policy_revision !== $other->revision) throw new CloudException('machine_in_use');
-            $peers = $peers->concat($this->verifiedInstances($other, $machine));
+            $instances = $this->verifiedInstances($other, $machine);
+            if ($members->get($other->id)?->policy_revision !== $other->revision) {
+                // A former source can still report alongside a sibling. Recognize it, never make it active.
+                $live = $instances->where('status', '!=', 'absent');
+                $former = $live->first();
+                $receipt = $former?->verification['rebind'] ?? [];
+                if ($live->count() !== 1 || $former->status !== 'detached' || $former->active_policy_id !== null
+                    || !$former->resource_id || $former->policy_revision !== $other->revision
+                    || ($receipt['service_id'] ?? null) !== $service || !isset($receipt['member_id'])
+                    || MachineFailoverMember::query()->where('policy_id', $other->id)->exists()
+                    || !MachineFailoverMember::query()->where('service_id', $service)->whereKey($receipt['member_id'])->exists())
+                    throw new CloudException('machine_in_use');
+            }
+            $peers = $peers->concat($instances);
         }
         return $peers;
     }

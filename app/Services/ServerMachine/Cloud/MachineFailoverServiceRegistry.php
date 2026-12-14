@@ -3,6 +3,7 @@ namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineCloudAccount;
 use App\Models\MachineDnsCredential;
+use App\Models\MachineFailoverManagedRecord;
 use App\Models\MachineFailoverMember as Member;
 use App\Models\MachineFailoverObservation;
 use App\Models\MachineFailoverPolicy as Policy;
@@ -70,22 +71,32 @@ class MachineFailoverServiceRegistry
         $result['shared_machine_members_available'] = Schema::hasIndex('v2_machine_failover_member', 'failover_member_machine_policy');
         $result['pending_members_available'] = $result['shared_machine_members_available'] && Schema::hasColumn('v2_machine_failover_service', 'pending_members');
         $members = Member::query()->get()->keyBy('policy_id');
-        $result['policies'] = Policy::query()->orderBy('id')->limit(100)->get()->map(fn ($policy) => $policy->only(['id', 'name', 'revision', 'machine_id',
+        $result['policies'] = Policy::query()->selectable()->orderBy('id')->limit(100)->get()->map(fn ($policy) => $policy->only(['id', 'name', 'revision', 'machine_id',
             'region', 'size', 'image', 'dns_hostname', 'monthly_limit_usd', 'isolation_confirmed']) + ['provider' => app(MachineFailoverCredentials::class)->provider($policy),
                 'used_service_id' => $members->get($policy->id)?->service_id])->all();
         $services = Service::query()->orderBy('id')->limit(50)->get();
         $activity = app(MachineFailoverServiceActivity::class)->overview($services->modelKeys());
         $result['service_auto_available'] = app(MachineFailoverServiceAuto::class)->available();
+        $result['member_rebind_available'] = $result['service_auto_available'] && $result['source_monitoring_available'];
+        $managed = Schema::hasTable(MachineFailoverManagedRecord::TABLE)
+            ? DB::table(MachineFailoverManagedRecord::TABLE)->whereIn('active_service_id', $services->modelKeys())->pluck('active_service_id')->flip() : collect();
+        $slots = Schema::hasTable('v2_machine_failover_dns_slot')
+            ? DB::table('v2_machine_failover_dns_slot')->whereIn('member_id', $members->modelKeys())->distinct()->pluck('member_id')->flip() : collect();
         $timing = $result['service_auto_available'] && app(MachineFailoverServiceAuto::class)->timingAvailable();
         $auto = $result['service_auto_available'] ? DB::table(MachineFailoverServiceAuto::TABLE)
             ->whereIn('service_id', $services->modelKeys())->get()->keyBy('service_id') : collect();
         $alerts = $timing ? $this->collectionAlerts($auto->where('enabled', true)->keys()->all()) : [];
-        $result['services'] = $services->map(function ($service) use ($auto, $timing, $monitorService, $activity, $alerts) {
+        $result['services'] = $services->map(function ($service) use ($auto, $timing, $monitorService, $activity, $alerts, $managed, $slots) {
             $scan = $auto->get($service->id);
             $automatic = MachineFailoverServiceAuto::present($scan, $timing);
             $diagnose = $automatic['enabled'] && $scan->service_revision === $service->revision
                 && in_array($automatic['blocker'], ['credential_group_exhausted', 'waiting_for_credential'], true);
-            return $this->present($service, $timing && $service->id === $monitorService, $diagnose)
+            $view = $this->present($service, $timing && $service->id === $monitorService, $diagnose);
+            foreach ($view['members'] as $i => $member) {
+                if ($managed->has($service->id) || $slots->has($member['id'])) $view['members'][$i]['rebind_blocker'] = 'rebind_dns_bound';
+                elseif (isset($member['auto_task_id']) || isset($member['credential_wait_task_id'])) $view['members'][$i]['rebind_blocker'] = 'task_active';
+            }
+            return $view
                 + ['activity' => $activity[$service->id] ?? null, 'collection_interrupted' => isset($alerts[$service->id]),
                     'automatic' => $automatic];
         })->all();
@@ -229,7 +240,7 @@ class MachineFailoverServiceRegistry
                 if (!is_array($row) || array_diff(array_keys($row), ['policy_id', 'policy_revision', 'name', 'priority', 'enabled', 'attempt_limit'])
                     || !is_int($row['policy_id'] ?? null) || !is_int($row['policy_revision'] ?? null) || !is_bool($row['enabled'] ?? null)
                     || !is_int($row['priority'] ?? null) || $row['priority'] < 1 || $row['priority'] > 100) throw new CloudException('invalid_members');
-                $policy = Policy::query()->find($row['policy_id']);
+                $policy = Policy::query()->selectable()->find($row['policy_id']);
                 if (!$policy || $policy->revision !== $row['policy_revision']) throw new CloudException('member_policy_changed');
                 if (isset($seen[$policy->id]) || (isset($machines[$policy->machine_id]) && (!$service->exists ||
                     Member::query()->where('service_id', $service->id)->where('machine_id', $policy->machine_id)
@@ -278,6 +289,11 @@ class MachineFailoverServiceRegistry
         $this->actor($admin);
         if (!$this->available()) throw new CloudException('migration_required');
         $mode = $input['mode'] ?? 'admit';
+        if ($monitor && $mode === 'rebind') {
+            if (!$this->monitoringAvailable() || !app(MachineFailoverServiceAuto::class)->available())
+                throw new CloudException('migration_required');
+            return $this->withSourceEvidence(fn () => app(MachineFailoverSourceAdmission::class)->rebind($input, $admin));
+        }
         $pendingId = $input['pending_id'] ?? null;
         if (!in_array($mode, ['template', 'discard', 'admit'], true)
             || (($pendingId !== null || isset($input['pending_revision'])) && (!is_string($pendingId) || !\Illuminate\Support\Str::isUuid($pendingId)

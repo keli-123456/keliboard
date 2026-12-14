@@ -62,7 +62,7 @@ final class MachineFailoverAcceptedReports
         if (!MachineFailoverOperatorPermit::enabled() || !$machine->is_active || count($ids) < 2 || count($ids) > 8
             || count(array_unique($ids)) !== count($ids) || !Schema::hasColumn('v2_machine_failover_member','auto_task_id')) return null;
         $members = MachineFailoverMember::query()->useWritePdo()->where('machine_id', $machine->id)->get();
-        if (!$members->contains(fn ($m) => $m->enabled && $m->auto_joined_at !== null)) return null;
+        $shared = $members->contains(fn ($m) => $m->enabled && $m->auto_joined_at !== null);
         if ($members->pluck('service_id')->unique()->count() !== 1) return null;
         $service = $members->first()->service_id;
         $manualMember = null;
@@ -72,7 +72,8 @@ final class MachineFailoverAcceptedReports
         } catch (CloudException) { return null; }
         if (MachineCloudResource::query()->useWritePdo()->where('machine_id', $machine->id)
             ->whereNotIn('id', $known->pluck('resource_id')->filter())->exists()) return null;
-        $allowed = $known->filter(fn ($i) => $i->resource_id && in_array($i->status,['active','retained'],true))->pluck('installation_id');
+        if (!$shared && !$known->contains('status', 'detached')) return null;
+        $allowed = $known->filter(fn ($i) => $i->resource_id && in_array($i->status,['active','retained','detached'],true))->pluck('installation_id');
         $tasks = MachineProvisionTask::query()->useWritePdo()->whereIn('id',$members->pluck('auto_task_id')->filter())
             ->whereNotNull('dispatched_at')->get();
         foreach ($tasks as $task) {

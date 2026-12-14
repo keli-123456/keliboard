@@ -68,7 +68,7 @@ class MachineFailoverPolicyService
         if (Schema::hasTable('v2_machine_dns_credential')) {
             $result['dns_credentials'] = MachineDnsCredential::query()->orderBy('id')->get(['id', 'name', 'provider', 'revision']);
         }
-        $result['policies'] = Policy::query()->orderByDesc('id')->limit(100)->get()->map(fn ($policy) => $this->present($policy));
+        $result['policies'] = Policy::query()->selectable()->orderByDesc('id')->limit(100)->get()->map(fn ($policy) => $this->present($policy));
         $result['replacements'] = app(MachineReplacementService::class)->overview();
         return $result;
     }
@@ -97,7 +97,8 @@ class MachineFailoverPolicyService
             $work = function () use ($input, $values, $admin, $proof, $existing, $afterSave, $memberService, $edit) {
                 $credentialWork = fn () => DB::transaction(function () use ($input, $values, $admin, $proof, $existing, $afterSave, $memberService, $edit) {
                     $this->actor($admin);
-                    $policy = isset($input['id']) ? Policy::query()->findOrFail($input['id']) : new Policy();
+                    $policy = isset($input['id']) ? Policy::query()->selectable()->find($input['id']) : new Policy();
+                    if (!$policy) throw new CloudException('config_changed');
                     if (!$policy->exists && !array_key_exists('monthly_limit_usd', $values)) $policy->monthly_limit_usd = 0;
                     if ($policy->exists && $policy->revision !== $input['expected_revision']) throw new CloudException('config_changed');
                     if (MachineFailoverExistingSource::isDraft($policy) && $proof === null) throw new CloudException('source_identity_unverified');
@@ -110,7 +111,7 @@ class MachineFailoverPolicyService
                             if ($policy->{$field} !== $values[$field]) throw new CloudException('owned_identity_locked');
                         }
                     }
-                    if (!$policy->exists && Policy::query()->count() >= 100) throw new CloudException('limit_reached');
+                    if (!$policy->exists && Policy::query()->selectable()->count() >= 100) throw new CloudException('limit_reached');
                     $grouped = isset($values['credential_group_id']);
                     if ($policy->exists && $policy->create_ipv6 !== null && $policy->provider !== ($values['provider'] ?? null)
                         && !array_key_exists('create_ipv6',$values)) $values['create_ipv6'] = null;

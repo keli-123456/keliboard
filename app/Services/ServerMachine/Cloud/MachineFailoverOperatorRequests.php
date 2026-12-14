@@ -22,6 +22,19 @@ final class MachineFailoverOperatorRequests
         return Schema::hasTable(self::TABLE);
     }
 
+    public static function pendingForService(int $service, bool $lock): bool
+    {
+        if (!self::available()) return false;
+        $query = DB::table(self::TABLE)->useWritePdo()->where('active_service_id', $service);
+        $row = ($lock ? $query->lockForUpdate() : $query)->first();
+        if (!$row) return false;
+        return match ($row->status) {
+            'queued' => $row->expires_at > time(),
+            'checking' => !$row->started_at || $row->started_at + MachineFailoverQueue::RETRY_AFTER > time(),
+            default => true,
+        };
+    }
+
     private static function key(int $admin, string $request): string
     {
         return hash('sha256', json_encode([$admin, $request], JSON_THROW_ON_ERROR));

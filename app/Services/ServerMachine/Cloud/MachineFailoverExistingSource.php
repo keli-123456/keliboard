@@ -37,6 +37,15 @@ final class MachineFailoverExistingSource
         return self::PREFIX . $proof;
     }
 
+    public function verifyRebind(int $machineId, int $service, string $expected): void
+    {
+        [, , , $proof, $ips] = $this->evidence($machineId, null, service: $service);
+        $v4 = array_values(array_filter($ips, fn ($ip) => !str_contains($ip, ':')));
+        if (!hash_equals($expected, $proof) || count($v4) !== 1) throw new CloudException('source_identity_changed');
+        $remote = $this->inspect($machineId, null, $v4[0], $service);
+        if (!hash_equals($expected, $remote['proof'])) throw new CloudException('source_identity_changed');
+    }
+
     public function inspect(int $machineId, ?int $policyId = null, ?string $expectedIp = null, ?int $service = null): array
     {
         [$resource, $account, $ip, $proof, $ips] = $this->evidence($machineId, $policyId, service: $service);
