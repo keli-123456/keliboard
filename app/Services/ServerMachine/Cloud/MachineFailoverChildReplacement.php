@@ -112,6 +112,23 @@ final class MachineFailoverChildReplacement
             && in_array($task->evidence['credential_failure']['kind'], ['auth_invalid','permission_denied'], true));
     }
 
+    public function endWait(Member $member, Policy $policy, Instance $source, string $expected, int $admin): void
+    {
+        if (DB::transactionLevel() < 1 || !$expected || $member->credential_wait_task_id !== $expected || $member->auto_task_id)
+            throw new CloudException('config_changed');
+        $task = Task::query()->lockForUpdate()->find($expected);
+        $pin = $task?->payload['pending_source'] ?? [];
+        if (!$task || !$this->mayPark($task) || $task->machine_id !== $member->machine_id || $task->slot !== $policy->slot
+            || ($pin['operation'] ?? null) !== self::MODE || ($pin['service'] ?? null) !== $member->service_id
+            || ($pin['member'] ?? null) !== $member->id || ($pin['policy'] ?? null) !== $policy->id
+            || ($pin['source'] ?? null) !== $source->id || $source->active_policy_id !== $policy->id
+            || $source->status !== 'active' || isset($task->evidence['wait_ended']))
+            throw new CloudException('original_intent_only');
+        $task->fill(['evidence' => $task->evidence + ['wait_ended' => ['admin_id' => $admin, 'at' => time()]]])->save();
+        $member->credential_wait_task_id = null;
+        $member->save();
+    }
+
     private function rejectedKey(Task $task): string
     {
         $key = $task->payload['credential_fingerprint'] ?? '';

@@ -40,13 +40,16 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             '41 new member' => [41, false, 'add'],
             'two independent installations on the same panel machine' => [41, false, 'add', true],
             'rebind after stop with a reporting sibling' => [17, false, 'rebind', true],
+            'managed child rebind' => [17, false, 'managed-child', true],
+            'managed anchor rebind' => [17, false, 'managed-anchor', true],
             'pending template admits only its own installation' => [17, false, 'add', true, true]];
     }
 
     #[DataProvider('sourceKinds')]
     public function test_operator_adopts_and_observes_only_a_verified_existing_source_without_enabling_writes(int $machineId, bool $private, string $flow = 'cli', bool $shared = false, bool $pending = false): void
     {
-        $rebind = $flow === 'rebind';
+        $managed = str_starts_with($flow,'managed-') ? $flow : null;
+        $rebind = $flow === 'rebind' || $managed;
         if ($rebind) $flow = 'add';
         foreach (['2026_11_07_180000_create_machine_failover_native_journal.php', '2026_11_18_000000_create_machine_failover_handover_grants.php',
             '2026_06_12_000002_create_v2_server_machine_release_table.php', '2026_07_14_000001_add_binary_sha256_to_server_machine_release.php'] as $file)
@@ -74,7 +77,8 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 'targets' => array_map(fn ($t, $i) => ['id' => $t['id'], 'status' => $reachable && $i === 0 ? 'reachable' : 'unreachable',
                     'source_ip' => $ip], $config['targets'], array_keys($config['targets']))];
             $reporter = $machine->id === $source->machine_id ? $machine : ServerMachine::query()->findOrFail($source->machine_id);
-            app(MachineAddressInventory::class)->record($reporter, $source->installation_id, ['public_ipv4' => $ip],
+            app(MachineAddressInventory::class)->record($reporter, $source->installation_id, ['public_ipv4' => $ip]
+                + (isset($source->public_ips[1]) ? ['public_ipv6'=>$source->public_ips[1]] : []),
                 $this->clock, $change + $runtime, $probe);
         };
         $sample(true);
@@ -317,6 +321,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 $fresh = $resource->replicate()->fill(['external_id' => '8383', 'machine_id' => $target->id,
                     'machine_authority' => hash('sha256', $target->token), 'installation_id' => str_repeat('f', 32),
                     'public_ips' => ['8.26.56.28'], 'label' => 'fixture-rebind']);
+                if ($managed) $fresh->public_ips = ['8.26.56.28','2606:4700::1112'];
                 $fresh->save();
                 $sample(true, [], $fresh);
                 Http::fake(['https://api.linode.com/v4/linode/instances/8383*' => Http::response(['id' => 8383,
@@ -340,6 +345,33 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 $link = DB::table('v2_machine_failover_member')->where('id', $change['member_id']);
                 $link->update(['credential_wait_task_id' => $bTask->id]);
                 $reject('task_active');
+                $action = ['machine_id'=>$machineId,'confirmed'=>true]+array_diff_key($change,array_flip(['mode','existing_source_proof']));
+                $end = ['mode'=>'end_wait','wait_id'=>$bTask->id]+$action;
+                try { $registry->addSourceMember($end,$this->admin->id,true); self::fail('Cannot cancel an accepted task'); }
+                catch (CloudException $e) { self::assertSame('original_intent_only',$e->getMessage()); }
+                $refused = $bTask->replicate()->fill(['id'=>(string)\Illuminate\Support\Str::uuid(),'request_key'=>hash('sha256','park'),
+                    'installation_id'=>str_repeat('7',32),'marker'=>'failed-check','status'=>'failed','reason'=>'provider_rejected',
+                    'external_id'=>null,'provider_created_at'=>null,'public_ips'=>null,'payload'=>['pending_source'=>[
+                        'service'=>$service['id'],'member'=>$change['member_id'],'policy'=>$b->id,'source'=>$bSource->id,
+                        'operation'=>\App\Services\ServerMachine\Cloud\MachineFailoverChildReplacement::MODE]],
+                    'evidence'=>['credential_failure_operation'=>'preflight','credential_failure'=>['provider'=>'linode',
+                        'http_status'=>422,'kind'=>'request_rejected','outcome'=>'rejected']]]);
+                $refused->save();
+                $link->update(['credential_wait_task_id'=>$refused->id]);
+                $end['wait_id'] = $refused->id;
+                $state->update(['enabled'=>true]);
+                try { $registry->addSourceMember($end,$this->admin->id,true); self::fail('Automation must be off'); }
+                catch (CloudException $e) { self::assertSame('rebind_auto_enabled',$e->getMessage()); }
+                $state->update(['enabled'=>false]);
+                $refused->update(['dispatched_at'=>time()]);
+                try { $registry->addSourceMember($end,$this->admin->id,true); self::fail('Ambiguous dispatch must remain parked'); }
+                catch (CloudException $e) { self::assertSame('original_intent_only',$e->getMessage()); }
+                self::assertSame($refused->id,$link->value('credential_wait_task_id'));
+                $refused->update(['dispatched_at'=>null]);
+                $registry->addSourceMember($end,$this->admin->id,true);
+                self::assertNull($link->value('credential_wait_task_id'));
+                self::assertSame($this->admin->id,$refused->fresh()->evidence['wait_ended']['admin_id']);
+                self::assertSame('failed',$refused->fresh()->status);
                 $link->update(['credential_wait_task_id' => null]);
                 (require base_path('database/migrations/2026_12_07_000001_create_failover_operator_requests.php'))->up();
                 $tickets = DB::table('v2_failover_operator_request');
@@ -373,6 +405,10 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 self::assertArrayNotHasKey('rebind_blocker', $display['members'][0]);
                 DB::table('v2_machine_failover_dns_slot')->where('set_id', $set)->delete();
                 DB::table('v2_machine_failover_dns_set')->where('id', $set)->delete();
+                if ($managed) {
+                    $this->exerciseManagedBinding($managed,$registry,$action,$change,$instance,$bSource->fresh(),$fresh);
+                    return;
+                }
                 $bTask->update(['status' => 'waiting_initialization']);
                 $reject('task_active');
                 $bTask->update(['status' => 'accepted']);
@@ -382,6 +418,16 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 self::assertSame('active', $bSource->fresh()->status);
                 self::assertSame($snap, $registry->snapshot($service['id'], $change['expected_revision']));
                 $release->update(['status' => 'active']);
+                $act = fn ($mode,$generation) => $registry->addSourceMember(['mode'=>$mode,'generation'=>$generation]+$action,$this->admin->id,true);
+                $unbound = $act('unbind',1);
+                self::assertSame('unbound',$unbound['members'][1]['binding_state']);
+                self::assertNull($bSource->fresh()->active_policy_id);
+                self::assertSame('active',$instance->fresh()->status);
+                $reject('config_changed');
+                $act('restore_binding',2);
+                self::assertSame($b->id,$bSource->fresh()->active_policy_id);
+                $act('unbind',3);
+                $change['generation'] = 4;
                 $result = $registry->addSourceMember($change, $this->admin->id, true);
                 self::assertSame([$machineId, $target->id], array_column($result['members'], 'machine_id'));
                 self::assertSame(['registered', 'registered'], array_column($result['members'], 'source_monitoring'));
@@ -428,6 +474,117 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         self::assertFalse(config('machine_failover.operator_enabled'));
         Http::assertSentCount($flow === 'enable' ? 1 : 2);
         foreach (Http::recorded() as [$request]) self::assertSame('GET', $request->method());
+        Bus::assertNothingDispatched();
+    }
+
+    private function exerciseManagedBinding(string $scenario,MachineFailoverServiceRegistry $registry,array $action,array $change,
+        MachineOwnedInstance $anchor,MachineOwnedInstance $peer,MachineCloudResource $fresh): void
+    {
+        foreach (['2026_11_09_200000_create_machine_dns_set_runtime','2026_11_10_010000_create_machine_native_address_proofs',
+            '2026_12_01_000000_create_machine_failover_managed_records','2026_12_04_000001_add_failover_member_auto_enrollment',
+            '2026_12_04_120000_create_failover_member_a_publications','2026_12_04_180000_add_failover_member_ipv6',
+            '2026_12_04_233000_track_inherited_member_a','2026_12_05_010000_track_managed_dns_ttl'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $sid=$change['service_id']; $rev=$change['expected_revision']; $admin=$this->admin->id;
+        $first = DB::table('v2_machine_failover_member')->where('policy_id',$anchor->policy_id)->first();
+        $child = $action['member_id'];
+        DB::table('v2_machine_failover_member')->where('id',$child)->update(['auto_joined_at'=>time()-120]);
+        $host='demo.example.test';
+        DB::table('v2_machine_dns_credential')->insert(['id'=>99,'name'=>'synthetic','provider'=>'aliyun','credentials'=>'unused',
+            'revision'=>1,'created_at'=>time(),'updated_at'=>time()]);
+        $set=\App\Models\MachineFailoverDnsSet::create(['service_id'=>$sid,'revision'=>2,'credential_id'=>99,'credential_revision'=>1,
+            'provider'=>'aliyun','zone'=>'example.test','zone_name'=>'example.test','hostname'=>$host,'ttl'=>1,'scope'=>str_repeat('a',64),'updated_by'=>$admin]);
+        $mark = fn($n)=>'keli-set-'.str_repeat((string)$n,48);
+        $pin=['id'=>'500','set_id'=>$set->id,'set_revision'=>1,'member_id'=>$first->id,'hostname'=>$host,'credential_id'=>99,
+            'credential_revision'=>1,'ttl'=>600,'remark_hash'=>hash('sha256','original'),'slot_marker'=>$mark(1)];
+        $scope=\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::scope($pin);
+        $authority=['admin_id'=>$admin,'service_revision'=>$rev,'member_id'=>$first->id,'record_id'=>'500','hostname'=>$host];
+        config(['machine_failover.member_a_sets'=>[$sid=>$scope],'machine_failover.manual_record_enrollment_scopes'=>[$sid=>$authority],
+            'machine_failover.operator_enabled'=>true,'queue.connections.redis_failover_operator'=>['driver'=>'redis','retry_after'=>9999]]);
+        $rows = [];
+        foreach ([[$first->id,'A',$anchor->ip],[$first->id,'AAAA','2606:4700::1110'],[$child,'A',$peer->ip],[$child,'AAAA','2606:4700::1111']] as $n=>[$mid,$family,$ip]) {
+            $id=(string)(500+$n);
+            DB::table('v2_machine_failover_dns_slot')->insert(['set_id'=>$set->id,'member_id'=>$mid,'type'=>$family,'line'=>'default',
+                'marker'=>$mark($n+1),'created_at'=>time(),'updated_at'=>time()]);
+            $rows[]=['id'=>$id,'hostname'=>$host,'type'=>$family,'line'=>'default','ttl'=>1,'marker'=>$n===0?'original':'',
+                'content'=>$ip,'proxied'=>false,'locked'=>false];
+            if ($family==='AAAA') DB::table('v2_failover_member_aaaa')->insert(['set_id'=>$set->id,'member_id'=>$mid,'record_id'=>$id,
+                'address'=>$ip,'state'=>'verified','publication_ttl'=>1]);
+        }
+        DB::table('v2_failover_member_a')->insert(['service_id'=>$sid,'member_id'=>$child,'scope_hash'=>MachineFailoverHandoverEvidence::hash($scope),
+            'record_id'=>'502','desired_ip'=>$peer->ip,'published_ip'=>$peer->ip,'task_id'=>$peer->task_id,'verified_at'=>time(),'publication_ttl'=>1]);
+        DB::table('v2_failover_ipv6_sync')->insert(['set_id'=>$set->id,'scope_hash'=>\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::scope($set),
+            'enabled'=>true,'admin_id'=>$admin,'generation'=>1]);
+        $binding=\App\Models\MachineFailoverManagedRecord::create(['id'=>(string)\Illuminate\Support\Str::uuid(),'service_id'=>$sid,
+            'active_service_id'=>$sid,'service_revision'=>$rev,'admin_id'=>$admin,'enrolled_at'=>time(),'context_hash'=>str_repeat('a',64),
+            'proof_hash'=>str_repeat('c',64),'payload'=>['pin'=>$pin,'publication_ttl'=>1,
+                'stop_receipt'=>['manual_attestation_sha256'=>str_repeat('c',64)],'authority_sha256'=>MachineFailoverHandoverEvidence::hash($authority)]]);
+        $snapshot=$registry->snapshot($sid,$rev);
+        $binding->update(['context_hash'=>$registry->fingerprint($snapshot)]);
+        $before = $rows;
+        $writes = [];
+        $client=$this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
+        $client->method('inspectRecordSet')->willReturnCallback(function () use (&$rows) { return $rows; });
+        $client->method('syncReboundAddress')->willReturnCallback(function ($c,$s,$a,$publisher) use (&$rows,&$writes) {
+            $publisher->consume($c,$s,$a);
+            self::assertSame('update',$a['kind']);
+            $id=$a['before']['id']; $writes[]=$id;
+            $rows[(int)$id-500]['content']=$a['after']['content'];
+            if (count($writes)===1) throw new CloudException('dns_outcome_unknown');
+            return $id;
+        });
+        app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$client);
+        $offset = $scenario==='managed-anchor' ? 0 : 2;
+        if (!$offset) {
+            $fields=['member_id'=>$first->id,'policy_id'=>$first->policy_id,'policy_revision'=>$first->policy_revision];
+            $change=$fields+$change; $action=$fields+$action;
+        }
+        $apply = fn($input)=>$registry->addSourceMember($input,$admin,true);
+        $apply(['mode'=>'unbind']+$action);
+        $auto = app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto::class);
+        try { $auto->configure($sid,$rev,2,true,$admin); self::fail('Unbound source cannot resume'); }
+        catch (CloudException $e) { self::assertSame('binding_incomplete',$e->getMessage()); }
+        $result=$apply(['generation'=>2]+$change);
+        $new=$result['members'][$offset/2];
+        self::assertSame('dns_pending',$new['binding_state']);
+        try { $auto->configure($sid,$rev+1,2,true,$admin); self::fail('Unconfirmed DNS cannot resume'); }
+        catch (CloudException $e) { self::assertSame('binding_incomplete',$e->getMessage()); }
+        self::assertSame($before,$rows);
+        self::assertSame([],$writes);
+        $sync=['mode'=>'sync_binding_dns','generation'=>2,'expected_revision'=>$rev+1,'machine_id'=>$fresh->machine_id,
+            'policy_id'=>$new['policy_id'],'policy_revision'=>$new['policy_revision'],'confirmation'=>$new['binding_dns']['confirmation']]+$action;
+        try { $apply(['confirmation'=>str_repeat('f',64)]+$sync); self::fail('Stale confirmation'); }
+        catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
+        $rows[2-$offset]['content']='8.8.4.4';
+        try { $apply($sync); self::fail('Another member changed before sync'); }
+        catch (CloudException $e) { self::assertContains($e->getMessage(),['dns_ownership_changed','managed_dns_identity_changed']); }
+        $rows=$before;
+        $rows[$offset+1]['marker']='foreign';
+        try { $apply($sync); self::fail('A foreign AAAA must block both writes'); }
+        catch (CloudException $e) { self::assertSame('ipv6_ownership_unconfirmed',$e->getMessage()); }
+        self::assertSame([],$writes);
+        $rows=$before;
+        try { $apply($sync); self::fail('Lost reply must stop the write sequence'); }
+        catch (CloudException $e) { self::assertSame('dns_outcome_unknown',$e->getMessage()); }
+        self::assertCount(1,$writes);
+        $lost=$rows; $rows=$before;
+        try { $apply($sync); self::fail('No replay before readback'); }
+        catch (CloudException $e) { self::assertSame('dns_outcome_unknown',$e->getMessage()); }
+        self::assertCount(1,$writes);
+        $rows=$lost;
+        $done=$apply($sync);
+        self::assertSame([(string)(500+$offset),(string)(501+$offset)],$writes);
+        $before[$offset]['content']=$fresh->public_ips[0]; $before[$offset+1]['content']=$fresh->public_ips[1];
+        self::assertSame($before,$rows);
+        self::assertSame('registered',$done['members'][$offset/2]['source_monitoring']);
+        $managed=app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class);
+        $managed->assertCurrent($managed->find($sid),$registry->snapshot($sid,$rev+1),$admin,$first->id,initiating:true);
+        try { $apply($sync); self::fail('Replayed publication must not write'); }
+        catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
+        self::assertCount(2,$writes);
+        self::assertSame('active',($offset ? $anchor : $peer)->fresh()->status);
+        self::assertSame('detached',($offset ? $peer : $anchor)->fresh()->status);
+        self::assertFalse((bool)DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->value('enabled'));
         Bus::assertNothingDispatched();
     }
 }

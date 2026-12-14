@@ -82,6 +82,13 @@ class DnsProviderClient
         return $this->writeRecordSet($credential, $set, $action, $knownId);
     }
 
+    public function syncReboundAddress(MachineDnsCredential $credential, array $set, array $action,
+        \App\Services\ServerMachine\Cloud\MachineMemberBindingDns $publisher): string
+    {
+        $publisher->consume($credential,$set,$action);
+        return $this->writeRecordSet($credential,$set,$action,$action['before']['id']);
+    }
+
     public function publishMemberA(MachineDnsCredential $credential, array $set, array $action,
         \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns $publisher): string
     {

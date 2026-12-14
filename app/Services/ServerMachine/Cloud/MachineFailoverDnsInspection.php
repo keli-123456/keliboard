@@ -171,7 +171,7 @@ final class MachineFailoverDnsInspection
         $fresh = array_filter($reports, fn ($r) => ($r['at'] ?? 0) >= $now - 180);
         if (count($fresh) > 1) {
             // Exclude only authenticated, active installations belonging to this machine's sibling policies.
-            $siblings = app(MachineInstanceOwnership::class)->siblings($machine, $policy->id)->where('status', 'active');
+            $siblings = app(MachineInstanceOwnership::class)->siblings($machine, $policy->id)->whereIn('status', ['active','detached','unbound','dns_pending']);
             if ($siblings->contains('installation_id', $instance->installation_id)) return [null, [], null];
             foreach ($siblings as $sibling) {
                 $id = $sibling->installation_id;

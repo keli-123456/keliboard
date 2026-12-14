@@ -72,8 +72,8 @@ final class MachineFailoverAcceptedReports
         } catch (CloudException) { return null; }
         if (MachineCloudResource::query()->useWritePdo()->where('machine_id', $machine->id)
             ->whereNotIn('id', $known->pluck('resource_id')->filter())->exists()) return null;
-        if (!$shared && !$known->contains('status', 'detached')) return null;
-        $allowed = $known->filter(fn ($i) => $i->resource_id && in_array($i->status,['active','retained','detached'],true))->pluck('installation_id');
+        if (!$shared && $known->whereIn('status',['detached','unbound','dns_pending'])->isEmpty()) return null;
+        $allowed = $known->filter(fn ($i) => $i->resource_id && in_array($i->status,['active','retained','detached','unbound','dns_pending'],true))->pluck('installation_id');
         $tasks = MachineProvisionTask::query()->useWritePdo()->whereIn('id',$members->pluck('auto_task_id')->filter())
             ->whereNotNull('dispatched_at')->get();
         foreach ($tasks as $task) {
@@ -155,9 +155,14 @@ final class MachineFailoverAcceptedReports
             || ($manualMember !== null && $manualMember !== $member->id)) return [];
         $task = MachineProvisionTask::query()->useWritePdo()->find($i->task_id);
         $pin = $task?->payload['pending_source'] ?? [];
-        if (!$task || $task->status !== 'accepted' || ($task->evidence['ipv4_probe'] ?? null) !== 'reachable') return [];
+        if (!$task || $task->status !== 'accepted') return [];
+        $rebound = MachineFailoverSourceAdmission::rebound($member,$i,$task);
+        if (!$rebound && ($task->evidence['ipv4_probe'] ?? null) !== 'reachable') return [];
         $since = $member->auto_joined_at;
-        if (!$since) {
+        if ($rebound) {
+            $since = $task->finished_at;
+            if (!$since) return [];
+        } elseif (!$since) {
             if ($publisher === null && !self::$dnsRead && !app()->bound(self::MONITOR)) return [];
             $since = app(MachineNativeDnsAdmission::class)->acceptedReportSince($member,$i,$task);
             if (!$since) return [];

@@ -193,12 +193,14 @@ final class MachineFailoverMemberDns
                 $source = app(MachineNativeDnsAdmission::class)->sourcePin($policy,$instance);
                 $task = Task::query()->findOrFail($instance->task_id);
                 $identity = $task->payload['pending_source'] ?? [];
+                $rebound = MachineFailoverSourceAdmission::rebound($child,$instance,$task);
+                if ($rebound) $identity = ['service'=>$child->service_id,'member'=>$child->id,'id'=>$task->id];
                 $ip = $source['addresses']['A'] ?? null;
                 if (($identity['service'] ?? null) !== $child->service_id || !isset($identity['id'])
                     || (isset($identity['member']) && $identity['member'] !== $child->id)
                     || $policy->slot !== MachineFailoverPendingSource::slot($identity)
-                    || $task->bootstrap_state !== 'succeeded' || ($task->evidence['first_resource_id'] ?? null) !== $instance->resource_id
-                    || !self::accepted($task->evidence ?? [], (int)$task->dispatched_at,(int)$task->finished_at)
+                    || (!$rebound && ($task->bootstrap_state !== 'succeeded' || ($task->evidence['first_resource_id'] ?? null) !== $instance->resource_id
+                    || !self::accepted($task->evidence ?? [], (int)$task->dispatched_at,(int)$task->finished_at)))
                     || !is_string($ip) || $ip !== $instance->ip || !filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4)
                     || \App\Services\ServerMachine\MachineEntryProbe::publicIp($ip) !== $ip) throw new CloudException('member_dns_acceptance_unverified');
                 $credential = MachineDnsCredential::query()->findOrFail($set['credential_id']);

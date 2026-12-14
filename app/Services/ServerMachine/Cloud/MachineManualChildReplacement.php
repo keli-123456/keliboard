@@ -39,13 +39,15 @@ final class MachineManualChildReplacement
         $i = Instance::query()->where('active_policy_id',$p->id)->where('status','active')->first();
         $t = $i ? Task::query()->find($i->task_id) : null;
         $identity = $t?->payload['pending_source'] ?? [];
+        $rebound = $i && $t && MachineFailoverSourceAdmission::rebound($child,$i,$t);
+        if ($rebound) $identity = ['service'=>$service,'member'=>$id,'id'=>$t->id];
         if (!$i || !$t || $t->status !== 'accepted' || !$i->resource_id || $i->policy_id !== $p->id
             || $p->revision !== $child->policy_revision || $i->policy_revision !== $p->revision || $child->machine_id !== $p->machine_id
             || !$p->isolation_confirmed || !$p->credential_group_id || ($identity['service'] ?? null) !== $service || empty($identity['id'])
             || ($identity['member'] ?? $id) !== $id || $p->slot !== MachineFailoverPendingSource::slot($identity)
-            || $i->installation_id !== $t->installation_id || $t->bootstrap_state !== 'succeeded'
+            || $i->installation_id !== $t->installation_id || (!$rebound && ($t->bootstrap_state !== 'succeeded'
             || ($t->evidence['first_resource_id'] ?? null) !== $i->resource_id
-            || !MachineFailoverMemberDns::accepted($t->evidence ?? [],(int)$t->dispatched_at,(int)$t->finished_at)
+            || !MachineFailoverMemberDns::accepted($t->evidence ?? [],(int)$t->dispatched_at,(int)$t->finished_at)))
             || !MachineMemberDnsExecutionScope::allowsChild($snapshot,$child)) throw new CloudException('source_ownership_unverified');
         app(MachineNativeDnsAdmission::class)->sourcePin($p,$i);
         app(MachineInstanceOwnership::class)->assertExclusive($p);

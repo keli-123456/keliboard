@@ -42,7 +42,7 @@ class MachineInstanceOwnership
     {
         $machine = ServerMachine::query()->findOrFail($policy->machine_id);
         $owned = $this->verifiedInstances($policy, $machine);
-        if ($owned->contains('status', 'detached')) throw new CloudException('ownership_mismatch');
+        if ($owned->whereIn('status', ['detached','unbound','dns_pending'])->isNotEmpty()) throw new CloudException('ownership_mismatch');
         // Siblings share panel credentials, never ownership of each other's cloud resources.
         $peers = $this->siblings($machine, $policy->id);
         $known = $owned->concat($peers);

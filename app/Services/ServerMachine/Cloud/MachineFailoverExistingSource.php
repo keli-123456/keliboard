@@ -66,7 +66,8 @@ final class MachineFailoverExistingSource
             || ($instance['provider_created_at'] ?? null) !== $resource->provider_created_at
             || ($instance['region'] ?? null) !== $resource->region || ($instance['size'] ?? null) !== $resource->size
             || ($expectedIp !== null && ($instance['label'] ?? null) !== $resource->label)
-            || ($instance['status'] ?? null) !== 'running' || !in_array($ip, $instance['public_ips'] ?? [], true)) {
+            || ($instance['status'] ?? null) !== 'running' || !in_array($ip, $instance['public_ips'] ?? [], true)
+            || ($service !== null && $expectedIp !== null && array_diff($ips, $instance['public_ips'] ?? []))) {
             throw new CloudException('source_identity_unverified');
         }
         $this->assertCurrent($machineId, $policyId, $proof, service: $service);

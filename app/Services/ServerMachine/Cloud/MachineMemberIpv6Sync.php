@@ -153,7 +153,7 @@ final class MachineMemberIpv6Sync
         self::settings($set->id)->update(['scope_hash'=>self::scope($set),'next_check'=>0,'generation'=>DB::raw('generation + 1')]);
     }
 
-    private function locked(DnsSet $set, callable $work): mixed
+    public function locked(DnsSet $set, callable $work): mixed
     {
         return $this->services->locked(fn () => Cache::lock('machine-dns:hostname:'.hash('sha256',$set->hostname),120)->block(2,
             fn () => Cache::lock('machine-dns:credential:'.$set->credential_id,120)->block(2, function () use ($set,$work) {

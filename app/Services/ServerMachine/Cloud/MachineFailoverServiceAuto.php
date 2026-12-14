@@ -86,6 +86,9 @@ final class MachineFailoverServiceAuto
             if ((bool) ($row->enabled ?? false) === $enabled) return self::present($row, $timing);
             $hash = $binding = null;
             if ($enabled) {
+                if (\App\Models\MachineOwnedInstance::whereIn('status',['unbound','dns_pending'])
+                    ->whereIn('policy_id',MachineFailoverMember::where('service_id',$service)->select('policy_id'))->exists())
+                    throw new CloudException('binding_incomplete');
                 MachineFailoverOperatorPermit::requireEnabled();
                 MachineFailoverOperatorPermit::requireConsumer();
                 $snapshot = $this->registry->snapshot($service, $revision);

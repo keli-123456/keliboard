@@ -42,6 +42,11 @@ final class MachineFailoverManagedDns
         try {
             $rows = $this->provider->inspectRecordSet($credential, $set);
         } catch (DnsException) { throw new CloudException('dns_inventory_unconfirmed'); }
+        return $this->reviewInventory($scope,$member,$snapshot,$set,$rows);
+    }
+
+    private function reviewInventory(array $scope,int $member,array $snapshot,array $set,array $rows): array
+    {
         $binding = $this->find($scope['service_id']);
         if ($binding) {
             if (!MachineFailoverMemberDns::matchesProvider($binding->payload['pin'],$set['provider'],$set['zone']))
@@ -391,6 +396,17 @@ final class MachineFailoverManagedDns
             'active_service_id' => $binding->service_id, 'service_revision' => $revision, 'admin_id' => $admin, 'context_hash' => $context,
             'proof_hash' => MachineFailoverHandoverEvidence::hash(['settings_continuity_v1', $binding->id, $binding->proof_hash, $context, $review]),
             'enrolled_at' => $binding->enrolled_at, 'payload' => $payload]);
+    }
+
+    /** Caller holds the service and hostname locks and has reconciled only the confirmed record IDs. */
+    public function completeRebind(Binding $binding, array $snapshot, int $admin, array $inventory): void
+    {
+        $member = $binding->payload['pin']['member_id'];
+        $context = $this->registry->fingerprint($snapshot);
+        $scope = ['service_id'=>$binding->service_id,'service_revision'=>$snapshot['service']['revision'],'context_hash'=>$context];
+        $review = $this->reviewInventory($scope,$member,$snapshot,$this->oneA($snapshot,$member),$inventory);
+        $this->anchorMemberTemplate($binding,$snapshot,$member);
+        $this->bindingForStart($binding,$snapshot,$admin,$member,['context'=>$context]+$review);
     }
 
     public function forGrant(?Grant $grant): ?Binding
