@@ -8,6 +8,7 @@ use App\Http\Controllers\V2\Admin\PluginController;
 use App\Models\Plugin;
 use App\Services\Plugin\PluginConfigService;
 use App\Services\Plugin\PluginManager;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Http\Request;
@@ -138,6 +139,47 @@ final class PluginSourceIsolationTest extends TestCase
         $plugin = (new \ReflectionMethod(PluginManager::class, 'loadPlugin'))->invoke($this->manager, 'bundled_probe');
         $this->assertNull($plugin);
         $this->assertSame('{"setting":"saved-value"}', Plugin::where('code', 'bundled_probe')->firstOrFail()->config);
+    }
+
+    public function test_worker_without_plugin_mount_cannot_uninstall_plugins_used_by_web(): void
+    {
+        $this->files->deleteDirectory($this->root . '/plugins-core');
+        $this->files->deleteDirectory($this->root . '/plugins');
+        $row = ['code' => 'bundled_probe', 'type' => 'feature', 'config' => '{"setting":"preserved"}'];
+        $plugin = Plugin::create($row + ['is_enabled' => true]);
+        $before = $plugin->fresh()->getRawOriginal();
+        $this->manager->initializeEnabledPlugins();
+        $this->assertSame([$row], app('cache.store')->get('plugins:enabled:list'));
+        $this->assertSame($before, $plugin->fresh()?->getRawOriginal());
+
+        $this->manager->registerPluginSchedules(\Mockery::mock(Schedule::class));
+        $this->assertSame([$row], app('cache.store')->get('plugins:enabled:list'));
+        $this->assertSame($before, $plugin->fresh()?->getRawOriginal());
+
+        $this->fixture('plugins-core', 'bundled_probe');
+        $controller = new PluginController($this->manager, new PluginConfigService());
+        $entry = $controller->index(Request::create('/plugins'))->getData(true)['data'][0];
+        $this->assertTrue($entry['is_installed']);
+        $this->assertTrue($entry['is_enabled']);
+        $this->assertSame('preserved', $entry['config']['setting']['value']);
+    }
+
+    public function test_failed_enable_preserves_disabled_registration_and_config(): void
+    {
+        foreach (['bundled_probe', 'missing_upload'] as $code) {
+            if ($code === 'bundled_probe') {
+                $this->fixture('plugins-core', $code);
+            }
+            $plugin = Plugin::create(['code' => $code, 'is_enabled' => false, 'config' => '{"setting":"preserved"}']);
+            $before = $plugin->fresh()->getRawOriginal();
+            try {
+                $this->manager->enable($code);
+                $this->fail('Enabling a missing plugin should fail.');
+            } catch (\Exception $e) {
+                $this->assertSame("Plugin not found: $code", $e->getMessage());
+            }
+            $this->assertSame($before, $plugin->fresh()?->getRawOriginal());
+        }
     }
 
     public function test_uploaded_archive_cannot_replace_a_bundled_plugin(): void

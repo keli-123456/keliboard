@@ -100,12 +100,9 @@ class PluginManager
 
         $pluginFile = $this->getPluginPath($pluginCode) . '/Plugin.php';
         if (!class_exists($pluginClass, false)) {
-            if (!File::exists($pluginFile)) {
-                Log::warning("Plugin class file not found: {$pluginFile}");
-                if (!$this->isCorePlugin($pluginCode)) {
-                    Plugin::query()->where('code', $pluginCode)->delete();
-                    $this->flushEnabledPluginsCache();
-                }
+            if (!File::isFile($pluginFile) || !File::isReadable($pluginFile)) {
+                // Workers may share the registry without mounting the Web plugin files.
+                Log::warning("Plugin class file missing or unreadable: {$pluginFile}");
                 return null;
             }
             require_once $pluginFile;
@@ -374,7 +371,6 @@ class PluginManager
         $plugin = $this->loadPlugin($pluginCode);
 
         if (!$plugin) {
-            Plugin::where('code', $pluginCode)->delete();
             throw new \Exception('Plugin not found: ' . $pluginCode);
         }
 
