@@ -152,7 +152,10 @@ final class MachineControllerInstallCommandTest extends TestCase
         $this->assertStringContainsString('MACHINE_ID="' . $machine->id . '"', $command);
         $this->assertStringContainsString("MACHINE_TOKEN=\"tok'en\"", $command);
         $this->assertStringContainsString("MACHINE_NAME=\"edge 'hk\"", $command);
-        $this->assertStringContainsString('KELINODE_RS_INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/keli-123456/kelinode-rs/main/script/install.sh"', $command);
+        $this->assertStringContainsString('KELINODE_RS_INSTALL_SCRIPT_URL="https://panel.example.test/api/v2/server/machine/kelinode-rs/install.sh"', $command);
+        $this->assertStringContainsString('args+=(--panel-copy-install)', $command);
+        $this->assertStringContainsString('KELINODE_RS_INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/keli-123456/kelinode-rs/main/script/install.sh"',
+            (new \App\Services\ServerMachine\MachineInstallScript())->render('https://panel.example.test', $machine, 'kelinode-rs'));
         $this->assertStringContainsString('kernel:', $config);
         $this->assertStringContainsString('  type: keli-core-rs', $config);
         $this->assertSame($config, $nativeConfig);
@@ -223,7 +226,9 @@ final class MachineControllerInstallCommandTest extends TestCase
 
         $payload = (new MachineController())->installCommand($request)->getData(true);
 
-        $this->assertStringContainsString('KELINODE_RS_INSTALL_SCRIPT_URL="https://mirror.example.test/keli/kelinode-rs/install.sh"', $payload['data']['command']);
+        $this->assertStringContainsString('KELINODE_RS_INSTALL_SCRIPT_URL="https://panel.example.test/api/v2/server/machine/kelinode-rs/install.sh"', $payload['data']['command']);
+        $this->assertStringContainsString('KELINODE_RS_INSTALL_SCRIPT_URL="https://mirror.example.test/keli/kelinode-rs/install.sh"',
+            (new \App\Services\ServerMachine\MachineInstallScript())->render('https://panel.example.test', $machine, 'kelinode-rs'));
         $this->assertStringContainsString('KELINODE_RS_RELEASE_BASE_URL="https://mirror.example.test/keli/releases"', $payload['data']['command']);
         $this->assertSame('custom', $payload['data']['distribution_source']);
     }

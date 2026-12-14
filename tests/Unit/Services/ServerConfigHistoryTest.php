@@ -8,7 +8,10 @@ use App\Http\Controllers\V2\Admin\Server\ConfigHistoryController;
 use App\Http\Middleware\RequestLog;
 use App\Models\Server;
 use App\Models\ServerConfigRevision;
+use App\Models\ServerRoute;
 use App\Services\Node\ServerConfigHistoryService;
+use App\Services\Node\SmtpBlockRoute;
+use App\Services\ServerService;
 use App\Services\NodeRealtime\NodeRealtimePublisher;
 use App\Services\NodeRealtime\NodeRealtimeStatusService;
 use Illuminate\Database\Schema\Blueprint;
@@ -67,6 +70,79 @@ final class ServerConfigHistoryTest extends TestCase
                 'tls' => ['server_name' => 'test.example.com', 'allow_insecure' => false],
                 'obfs' => ['open' => true, 'type' => 'salamander', 'password' => 'private-password'],
                 'congestion_control' => 'bbr']])->fresh();
+    }
+
+    private function smtpFixture(): SmtpBlockRoute
+    {
+        DB::connection()->setTransactionManager(new \Illuminate\Database\DatabaseTransactionsManager());
+        DB::statement('CREATE TABLE v2_server_route(id integer primary key, remarks text, "match" text, action text, action_value text, created_at integer, updated_at integer)');
+        return app(SmtpBlockRoute::class);
+    }
+
+    public function test_smtp_binding_previews_all_nodes_and_commits_only_route_history_once(): void
+    {
+        $binder = $this->smtpFixture();
+        $bt = ServerRoute::create(['remarks'=>'禁止 BT', 'match'=>['bittorrent'], 'action'=>'protocol']);
+        $other = ServerRoute::create(['remarks'=>'other', 'match'=>['example.test'], 'action'=>'route']);
+        $node = $this->node();
+        $node->update(['route_ids'=>[(string)$bt->id,(string)$other->id]]);
+        $disabled = $this->node();
+        $disabled->update(['enabled'=>false, 'route_ids'=>null]);
+        $plan = $binder->bind();
+        self::assertSame(2,$plan['changed']);
+        self::assertSame(2,ServerRoute::count());
+        self::assertSame(0,ServerConfigRevision::count());
+        self::assertSame([], $this->published);
+        $result = $binder->bind($plan['plan']);
+        $id = $result['route'];
+        self::assertSame([(string)$bt->id,(string)$id,(string)$other->id],$node->fresh()->route_ids);
+        self::assertSame([$id],$disabled->fresh()->route_ids);
+        self::assertFalse((bool)$disabled->fresh()->enabled);
+        $routes = ServerService::getRoutes($node->fresh()->route_ids)->values();
+        self::assertSame(['protocol','block_port','route'],$routes->pluck('action')->all());
+        self::assertSame(['25','465','587','2525'],$routes[1]->match);
+        self::assertSame(0,$binder->bind($binder->bind()['plan'])['changed']);
+        self::assertCount(2,$this->published);
+        self::assertSame(3,ServerRoute::count());
+        foreach (ServerConfigRevision::where('action','save')->get() as $revision) {
+            self::assertSame(['route_ids'],array_column($revision->changes,'field'));
+        }
+    }
+
+    public function test_smtp_failure_rolls_back_route_bindings_history_and_notifications(): void
+    {
+        $binder = $this->smtpFixture();
+        $one = $this->node();
+        $two = $this->node();
+        DB::statement("CREATE TRIGGER reject_second BEFORE UPDATE ON v2_server WHEN NEW.id = " . (int)$two->id
+            . " BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+        try {
+            $binder->bind($binder->bind()['plan']);
+            self::fail('partial write accepted');
+        } catch (\Illuminate\Database\QueryException $e) { self::assertStringContainsString('fixture failure', $e->getMessage()); }
+        self::assertSame([], $one->fresh()->route_ids);
+        self::assertSame(0, ServerRoute::count());
+        self::assertSame(0, ServerConfigRevision::count());
+        self::assertSame([], $this->published);
+    }
+
+    public function test_smtp_binding_stops_on_drift_or_repurposed_route(): void
+    {
+        $binder = $this->smtpFixture();
+        $plan = $binder->bind();
+        $node = $this->node();
+        try {
+            $binder->bind($plan['plan']);
+            self::fail('stale preview accepted');
+        } catch (\RuntimeException $e) { self::assertStringContainsString('重新预览',$e->getMessage()); }
+        self::assertSame(0, ServerRoute::count());
+        ServerRoute::create(['remarks'=>'禁止 SMTP','action'=>'block_port','match'=>['443']]);
+        try {
+            $binder->bind();
+            self::fail('unrelated route inherited');
+        } catch (\RuntimeException $e) { self::assertStringContainsString('同名',$e->getMessage()); }
+        self::assertSame([], $node->fresh()->route_ids);
+        self::assertSame([], $this->published);
     }
 
     public function test_reported_address_is_transactional_pinned_and_never_uses_another_agents_address(): void

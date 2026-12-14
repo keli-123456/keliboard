@@ -312,7 +312,9 @@ class MachineProvisionTest extends TestCase
         $bootstrap = gzdecode(base64_decode($data['write_files'][1]['content'], true));
         $this->assertStringNotContainsString("\r", $install); $this->assertStringNotContainsString("\r", $bootstrap);
         $this->assertStringContainsString('AGENT_TYPE="kelinode-rs"', $install);
-        foreach (['INSTALL_DEPS', 'ENABLE_BBR', 'ENABLE_SYS_TUNING', 'ENABLE_EGRESS_GUARD'] as $flag) $this->assertStringContainsString($flag . '="1"', $install);
+        foreach (['INSTALL_DEPS', 'ENABLE_BBR', 'ENABLE_SYS_TUNING'] as $flag) $this->assertStringContainsString($flag . '="1"', $install);
+        $this->assertStringContainsString('keli_install_stage egress_guard', $install);
+        $this->assertStringContainsString(hash_file('sha256', resource_path('server-machine/kelinode-rs-install.sh')), $install);
         $this->assertStringContainsString('synthetic-machine-secret', $install);
         $this->assertStringContainsString('identity=\'' . $task->installation_id . '\'', $bootstrap);
         $this->assertStringContainsString('id_file=/etc/kelinode/report-instance-id', $bootstrap);

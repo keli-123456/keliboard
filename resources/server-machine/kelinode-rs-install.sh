@@ -14,6 +14,7 @@ SERVICE_NAME="kelinode"
 BINARY_NAME="kelinode"
 LEGACY_SERVICE_NAME="v2node"
 VERSION_ARG=""
+PANEL_FRESH_VERSION=""
 MACHINE_URL_ARG=""
 MACHINE_ID_ARG=""
 MACHINE_TOKEN_ARG=""
@@ -39,6 +40,13 @@ keli_install_exit() {
 native_installer_exit() {
     local code=$?
     trap - EXIT
+    if [[ "$code" != 0 && "$ROLLBACK_READY" == true ]]; then
+        if ! restore_previous_install; then
+            echo "Rollback failed; retained private backup at $WORK_DIR" >&2
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            exit "$code"
+        fi
+    fi
     if declare -F keli_provision_exit >/dev/null; then keli_provision_exit "$code" "" || true; fi
     rm -rf "$LOCK_DIR" "$WORK_DIR" 2>/dev/null || true
     exit "$code"
@@ -48,6 +56,7 @@ usage() {
     cat <<'EOF'
 Usage:
   install.sh [install] [--version v0.1.59] --machine-url URL --machine-id ID --machine-token TOKEN [--machine-name NAME]
+    install.sh upgrade --version VERSION [--skip-geo-rules]
   install.sh uninstall [--purge-config]
 
 Options:
@@ -57,7 +66,7 @@ Options:
   --machine-token TOKEN   server machine token.
   --machine-name NAME     local profile name.
   --release-base-url URL  release API base URL. Defaults to GitHub releases.
-  --skip-geo-rules        do not download default geoip/geosite text route rules.
+  --skip-geo-rules        verify existing Geo lists without downloading missing files.
   --purge-config          uninstall only: also remove /etc/kelinode.
 EOF
 }
@@ -67,6 +76,8 @@ parse_args() {
         case "$1" in
             install)
                 ACTION="install"; shift ;;
+            upgrade)
+                ACTION="upgrade"; shift ;;
             uninstall|remove)
                 ACTION="uninstall"; shift ;;
         esac
@@ -76,6 +87,8 @@ parse_args() {
         case "$1" in
             --version)
                 VERSION_ARG="${2:-}"; shift 2 ;;
+            --panel-fresh-version)
+                PANEL_FRESH_VERSION="${2:-}"; shift 2 ;;
             --machine-url)
                 MACHINE_URL_ARG="${2:-}"; shift 2 ;;
             --machine-id)
@@ -117,6 +130,16 @@ validate_args() {
         return
     fi
 
+    if [[ "$ACTION" == upgrade ]]; then
+        # Carry the exact installed configuration (including scoped terminal grants).
+        [[ -s "$CONFIG_FILE" && -x "$INSTALL_DIR/$BINARY_NAME" && -n "$VERSION_ARG" &&
+           -z "$MACHINE_URL_ARG$MACHINE_NAME_ARG" &&
+           ( -z "$RELEASE_BASE_URL_ARG" || ( -n "$MACHINE_ID_ARG" && -n "$MACHINE_TOKEN_ARG" ) ) ]] || {
+            echo "upgrade requires an installed node, its config, and an explicit version" >&2
+            keli_install_exit 1 "$LINENO"
+        }
+        return
+    fi
     if [[ -z "$MACHINE_URL_ARG" || -z "$MACHINE_ID_ARG" || -z "$MACHINE_TOKEN_ARG" ]]; then
         echo -e "${red}machine mode requires --machine-url, --machine-id, and --machine-token${plain}" >&2
         usage
@@ -638,7 +661,12 @@ prepare_panel_copy() {
         [[ "$MACHINE_URL_ARG" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ && "$MACHINE_ID_ARG" =~ ^[1-9][0-9]*$ &&
            ! "$MACHINE_TOKEN_ARG$MACHINE_NAME_ARG" =~ [[:cntrl:]] ]]; then
         PANEL_COPY_FRESH=true
-        VERSION_ARG=v0.1.391
+        VERSION_ARG="${VERSION_ARG:-${PANEL_FRESH_VERSION:-v0.1.391}}"
+        if ! [[ "$VERSION_ARG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            [[ "$VERSION_ARG" =~ ^v0\.0\. ]] ||
+            { [[ "$VERSION_ARG" =~ ^v0\.1\.([0-9]{1,3})$ ]] && (( 10#${BASH_REMATCH[1]} < 391 )); }; then
+            keli_install_exit 1 "$LINENO"
+        fi
         printf 'Fresh installation: enabling terminal capability for %s, machine %s; panel access is controlled separately.\n' "$MACHINE_URL_ARG" "$MACHINE_ID_ARG"
     elif [[ -z "$VERSION_ARG" && -f "$CONFIG_FILE" && -x "$INSTALL_DIR/$BINARY_NAME" ]] &&
         grep -Eq '^[[:space:]]+managed_terminal:[[:space:]]*$' "$CONFIG_FILE"; then
@@ -652,7 +680,7 @@ prepare_panel_copy() {
 
 write_scoped_first_config() (
     local staged
-    staged=$(mktemp "$CONFIG_DIR/.first-config.XXXXXXXX")
+    staged=$(mktemp "${CONFIG_FILE%/*}/.first-config.XXXXXXXX")
     trap 'rm -f -- "$staged"' EXIT
     write_machine_config_from_profiles <(printf '%s\t%s\t%s\t%s\t15\n' \
         "$(machine_profile_name)" "$MACHINE_URL_ARG" "$MACHINE_TOKEN_ARG" "$MACHINE_ID_ARG") > "$staged"
@@ -805,14 +833,128 @@ download_geo_route_rules() {
     done
 }
 
-stop_existing_service() {
-    if command -v systemctl >/dev/null 2>&1; then
-        stop_systemd_service "$SERVICE_NAME"
-        stop_legacy_native_systemd_service
-    elif command -v rc-service >/dev/null 2>&1; then
-        rc-service "$SERVICE_NAME" stop >/dev/null 2>&1 || true
-        stop_legacy_native_openrc_service
+# Prepare the exact merged configuration privately. Keep kernel.config_dir
+# pointing at its final location, including for multi-panel reinstalls.
+stage_machine_config() {
+    local original="$CONFIG_FILE"
+    local CONFIG_FILE="$WORK_DIR/candidate.yml"
+    if [[ -f "$original" ]]; then
+        cp -p -- "$original" "$WORK_DIR/original.yml"
+        cp -- "$original" "$CONFIG_FILE"
+        chmod 600 "$CONFIG_FILE"
     fi
+    if [[ "$ACTION" != upgrade ]]; then write_machine_config; fi
+    [[ -s "$CONFIG_FILE" ]] || keli_install_exit 1 "$LINENO"
+}
+
+prepare_candidate() {
+    local version="$1" actual
+    local -a opts=()
+    CANDIDATE="$INSTALL_DIR/$BINARY_NAME"
+    if [[ -f "$WORK_DIR/bin/$BINARY_NAME" ]]; then
+        CANDIDATE="$WORK_DIR/bin/$BINARY_NAME"
+    fi
+    [[ -x "$CANDIDATE" && ! -L "$CANDIDATE" && ! -L "$CONFIG_FILE" ]] || keli_install_exit 1 "$LINENO"
+    actual=$("$CANDIDATE" version | awk 'NR == 1 {print $2}')
+    [[ "$(normalize_version_label "$actual")" == "$(normalize_version_label "$version")" ]] || keli_install_exit 1 "$LINENO"
+    keli_install_stage configuration
+    stage_machine_config
+    keli_install_stage geo_rules
+    # Legacy packages through 0.1.392 can lack geo-prepare. Never fall
+    # back to the legacy downloader after a failed route preflight.
+    # Do not let an old release replace an installed binary without preflight.
+    local commands=geo-prepare
+    if [[ "$version" =~ ^v0\.1\.([0-9]{1,3})$ ]] && (( 10#${BASH_REMATCH[1]} <= 392 )); then
+        commands=$("$CANDIDATE" help)
+    fi
+    if [[ "$commands" != *geo-prepare* ]]; then
+        if [[ "$ACTION" == upgrade || ( -e "$INSTALL_DIR/$BINARY_NAME" && "$CANDIDATE" != "$INSTALL_DIR/$BINARY_NAME" ) ]]; then
+            echo "Target release cannot verify Geo rules; leaving installed version running." >&2
+            keli_install_exit 1 "$LINENO"
+        fi
+        LEGACY_GEO=true
+        return
+    fi
+    if [[ "$SKIP_GEO_RULES" == true ]]; then opts+=(--skip-download); fi
+    "$CANDIDATE" geo-prepare "${opts[@]}" --config "$WORK_DIR/candidate.yml" ||
+        keli_install_exit 1 "$LINENO"
+}
+
+# Atomic replacement on the target filesystem, including when /tmp is separate.
+install_file() (
+    local staged
+    staged=$(mktemp "${2%/*}/.kelinode-install.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$staged"' EXIT
+    cp -p -- "$1" "$staged" && cmp -s -- "$1" "$staged" || exit 1
+    if [[ "${3:-}" == new ]]; then
+        ln -T -- "$staged" "$2"
+    else
+        mv -fT -- "$staged" "$2"
+    fi
+)
+
+restore_previous_install() {
+    local marker
+    echo "Installation failed; restoring previous node." >&2
+    install_file "$WORK_DIR/previous" "$INSTALL_DIR/$BINARY_NAME" || return 1
+    if [[ -f "$WORK_DIR/original.yml" ]]; then
+        install_file "$WORK_DIR/original.yml" "$CONFIG_FILE" || return 1
+    fi
+    for marker in .installed_version .kelinode-rs_version; do
+        if [[ -f "$WORK_DIR/$marker" ]]; then
+            install_file "$WORK_DIR/$marker" "$INSTALL_DIR/$marker" || return 1
+        else
+            rm -f -- "$INSTALL_DIR/$marker" || return 1
+        fi
+    done
+    if [[ "$RESTART_ATTEMPTED" == true && "$WAS_RUNNING" == true ]]; then
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl restart "$SERVICE_NAME"
+        else
+            rc-service "$SERVICE_NAME" restart
+        fi
+    fi
+}
+
+activate_candidate() {
+    local marker
+    mkdir -p -- "$INSTALL_DIR" "$CONFIG_DIR"
+    if [[ -f "$WORK_DIR/original.yml" ]]; then
+        cmp -s "$WORK_DIR/original.yml" "$CONFIG_FILE" || keli_install_exit 1 "$LINENO"
+    else
+        [[ ! -e "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]] || keli_install_exit 1 "$LINENO"
+    fi
+    if [[ -n "$PANEL_FIRST_INSTALL" ]]; then
+        panel_first_identity_matches && [[ ! -e "$INSTALL_DIR/$BINARY_NAME" && ! -L "$INSTALL_DIR/$BINARY_NAME" ]] ||
+            keli_install_exit 1 "$LINENO"
+    fi
+    if [[ -f "$INSTALL_DIR/$BINARY_NAME" ]]; then
+        cp -p "$INSTALL_DIR/$BINARY_NAME" "$WORK_DIR/previous"
+        for marker in .installed_version .kelinode-rs_version; do
+            if [[ -f "$INSTALL_DIR/$marker" ]]; then cp -p "$INSTALL_DIR/$marker" "$WORK_DIR/$marker"; fi
+        done
+        if command -v systemctl >/dev/null 2>&1; then
+            if systemctl is-active --quiet "$SERVICE_NAME"; then WAS_RUNNING=true; fi
+        elif command -v rc-service >/dev/null 2>&1 && rc-service "$SERVICE_NAME" status >/dev/null; then
+            WAS_RUNNING=true
+        fi
+        ROLLBACK_READY=true
+    fi
+    keli_install_stage binary_install
+    if [[ "$CANDIDATE" != "$INSTALL_DIR/$BINARY_NAME" ]]; then
+        install_file "$CANDIDATE" "$INSTALL_DIR/$BINARY_NAME"
+        if [[ "$ACTION" != upgrade ]]; then
+            mkdir -p /usr/local/bin
+            ln -sf "$INSTALL_DIR/$BINARY_NAME" /usr/local/bin/kelinode
+        fi
+    fi
+    if [[ ! -f "$WORK_DIR/original.yml" ]]; then
+        install_file "$WORK_DIR/candidate.yml" "$CONFIG_FILE" new
+    elif ! cmp -s "$WORK_DIR/candidate.yml" "$CONFIG_FILE"; then
+        cp -p "$CONFIG_FILE" "$CONFIG_FILE.bak.$(date +%Y%m%d%H%M%S)"
+        install_file "$WORK_DIR/candidate.yml" "$CONFIG_FILE"
+    fi
+    if [[ "$LEGACY_GEO" == true ]]; then download_geo_route_rules; fi
 }
 
 stop_systemd_service() {
@@ -1049,9 +1191,7 @@ install_native_node() {
     if [[ -n "$PANEL_FIRST_INSTALL" && -n "${KELI_TASK_BINARY_SHA256:-}" ]]; then
         (cd "$WORK_DIR" && printf '%s  bin/%s\n' "$KELI_TASK_BINARY_SHA256" "$BINARY_NAME" | sha256sum -c -)
     fi
-    keli_install_stage binary_install
-    stop_existing_service
-    (cd "$WORK_DIR" && sh ./install.sh "$INSTALL_DIR")
+    [[ -f "$WORK_DIR/bin/$BINARY_NAME" && ! -L "$WORK_DIR/bin/$BINARY_NAME" ]] || keli_install_exit 1 "$LINENO"
 }
 
 verify_installed_binary() {
@@ -1066,6 +1206,162 @@ verify_installed_binary() {
 }
 
 WORK_DIR=""
+ROLLBACK_READY=false
+WAS_RUNNING=false
+RESTART_ATTEMPTED=false
+LEGACY_GEO=false
+
+install_egress_guard() {
+    sh -eu <<'KELI_EGRESS_SETUP'
+# BEGIN KELI_EGRESS_GUARD
+set -eu
+[ "$(uname -s)" = Linux ] || { echo "egress_guard: Linux required" >&2; exit 1; }
+umask 077
+guard=/usr/local/sbin/kelicloud-egress-guard.sh
+mkdir -p /usr/local/sbin
+tmp=$(mktemp "$guard.XXXXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp" <<'KELI_FIREWALL'
+#!/bin/sh
+set -eu
+chain=KELICLOUD_EGRESS_GUARD
+smtp=25,465,587,2525
+bt=6881:6999,6969,51413
+mining=3333,4444,5555,7777,9999,14433,14444,18081,18082
+
+# Keep existing protections in force while repairing missing entries.
+rule() {
+    position=$((position + 1))
+    "$tool" -w 5 -C "$chain" "$@" 2>/dev/null && return 0
+    [ "$mode" = apply ] || return 1
+    "$tool" -w 5 -I "$chain" "$position" "$@"
+}
+
+rules() {
+    position=0
+    rule -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN || return 1
+    for ports in "$smtp" "$bt" "$mining"; do
+        rule -p tcp -m multiport --dports "$ports" -j REJECT --reject-with tcp-reset || return 1
+        if [ "$ports" != "$smtp" ]; then
+            rule -p udp -m multiport --dports "$ports" -j REJECT || return 1
+        fi
+    done
+}
+
+first_output() {
+    output=$("$tool" -w 5 -S OUTPUT) || return 1
+    printf '%s\n' "$output" | awk '$1=="-A" {print; exit}'
+}
+
+family() {
+    tool=$1
+    "$tool" -w 5 -S "$chain" >/dev/null 2>&1 || "$tool" -w 5 -N "$chain" || return 1
+    mode=apply
+    rules || return 1
+    first=$(first_output) || return 1
+    if [ "$first" != "-A OUTPUT -j $chain" ]; then
+        "$tool" -w 5 -I OUTPUT 1 -j "$chain" || return 1
+    fi
+    mode=verify
+    rules || return 1
+    first=$(first_output) || return 1
+    [ "$first" = "-A OUTPUT -j $chain" ] || return 1
+    # -C alone does not detect an earlier ACCEPT or unconditional RETURN.
+    actual=$("$tool" -w 5 -S "$chain") || return 1
+    printf '%s\n' "$actual" | awk -v c="$chain" '
+      $1=="-A" && $2==c {
+        n++
+        if(n==1 && /-m conntrack / && /-j RETURN$/) next
+        if(n>=2 && n<=6 && /-j REJECT( |$)/) next
+        if(n==7 && $0=="-A " c " -j RETURN") next
+        bad=1
+      }
+      END {exit (bad || n<6 || n>7)}'
+}
+
+nft_guard() {
+    # Only replace our own output chain, in a single netlink transaction.
+    nft -f - <<'NFT' || return 1
+add table inet kelicloud_egress
+add chain inet kelicloud_egress output { type filter hook output priority 0; policy accept; }
+flush chain inet kelicloud_egress output
+add rule inet kelicloud_egress output ct state established,related accept
+add rule inet kelicloud_egress output tcp dport { 25, 465, 587, 2525 } reject with tcp reset
+add rule inet kelicloud_egress output tcp dport 6881-6999 reject with tcp reset
+add rule inet kelicloud_egress output udp dport 6881-6999 reject
+add rule inet kelicloud_egress output tcp dport 51413 reject with tcp reset
+add rule inet kelicloud_egress output udp dport 51413 reject
+add rule inet kelicloud_egress output tcp dport { 3333, 4444, 5555, 7777, 9999, 14433, 14444, 18081, 18082 } reject with tcp reset
+add rule inet kelicloud_egress output udp dport { 3333, 4444, 5555, 7777, 9999, 14433, 14444, 18081, 18082 } reject
+NFT
+    actual=$(nft -nn list chain inet kelicloud_egress output) || return 1
+    # An inet base chain with no family predicate covers both IPv4 and IPv6.
+    printf '%s\n' "$actual" | awk '
+      { gsub(/[[:space:]]/, "") }
+      /^(tableinetkelicloud_egress\{|chainoutput\{|\})$/ {next}
+      /^typefilterhookoutputpriority(0|filter);policyaccept;$/ {hook=1; next}
+      # nft -nn can render established,related as the two conntrack state bits.
+      /^ctstate(established,related|related,established|0x2,0x4|0x4,0x2)accept$/ {ct=1; next}
+      /^tcpdport\{25,465,587,2525\}rejectwithtcpreset$/ {smtp=1; next}
+      /^(tcp|udp)dport(6881-6999|51413|\{3333,4444,5555,7777,9999,14433,14444,18081,18082\})reject(withtcpreset|withicmpxtypeport-unreachable)?$/ {
+        sub(/reject.*/, ""); seen[$0]=1; next
+      }
+      NF {bad=1}
+      END {for(k in seen) n++; exit (bad || !hook || !ct || !smtp || n!=6)}'
+}
+
+if command -v iptables >/dev/null && command -v ip6tables >/dev/null &&
+   iptables -w 5 -S OUTPUT >/dev/null 2>&1 && ip6tables -w 5 -S OUTPUT >/dev/null 2>&1; then
+    for name in iptables ip6tables; do
+        family "$name" || { echo "egress_guard: $name apply/readback failed" >&2; exit 1; }
+    done
+elif command -v nft >/dev/null; then
+    nft_guard || { echo "egress_guard: nft inet apply/readback failed" >&2; exit 1; }
+else
+    echo "egress_guard: dual-stack firewall unavailable" >&2
+    exit 1
+fi
+KELI_FIREWALL
+chmod 0755 "$tmp"
+sh -eu "$tmp"
+if ! cmp -s "$tmp" "$guard"; then mv -f "$tmp" "$guard"; fi
+if command -v systemctl >/dev/null; then
+    unit=/etc/systemd/system/kelicloud-egress-guard.service
+    cat > "$tmp" <<'UNIT'
+[Unit]
+Description=Keli dual-stack egress guard
+After=network-online.target
+Wants=network-online.target
+Before=kelinode.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kelicloud-egress-guard.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+UNIT
+    if ! cmp -s "$tmp" "$unit"; then
+        install -m 0644 "$tmp" "$unit"
+        systemctl daemon-reload
+    fi
+    systemctl enable kelicloud-egress-guard.service
+    systemctl is-enabled --quiet kelicloud-egress-guard.service
+elif command -v rc-update >/dev/null; then
+    cat > "$tmp" <<'OPENRC'
+#!/sbin/openrc-run
+depend() { after firewall iptables ip6tables nftables; before kelinode; }
+start() { /usr/local/sbin/kelicloud-egress-guard.sh; }
+OPENRC
+    install -m 0755 "$tmp" /etc/init.d/kelicloud-egress-guard
+    rc-update add kelicloud-egress-guard default
+else
+    echo "egress_guard: no supported boot service manager" >&2
+    exit 1
+fi
+echo "egress_guard: IPv4 and IPv6 rules verified"
+# END KELI_EGRESS_GUARD
+KELI_EGRESS_SETUP
+}
 
 main() {
     keli_install_stage arguments
@@ -1103,19 +1399,41 @@ main() {
 
     keli_install_stage native_install
     install_native_node "$version" "$target"
+    prepare_candidate "$version"
+    keli_install_stage egress_guard
+    install_egress_guard || keli_install_exit 1 "$LINENO"
+    activate_candidate
     keli_install_stage binary_verify
     verify_installed_binary
     write_installed_version_markers "$version"
-    keli_install_stage legacy_cleanup
-    remove_legacy_native_command_alias
-    keli_install_stage configuration
-    write_machine_config
-    keli_install_stage geo_rules
-    download_geo_route_rules
-    keli_install_stage legacy_cleanup
-    disable_legacy_native_service
-    keli_install_stage service_install
-    install_service
+    if [[ "$ACTION" == upgrade ]]; then
+        keli_install_stage service_install
+        if [[ "$WAS_RUNNING" == true ]]; then
+            RESTART_ATTEMPTED=true
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl restart "$SERVICE_NAME"
+            else
+                rc-service "$SERVICE_NAME" restart
+            fi
+        fi
+    else
+        keli_install_stage legacy_cleanup
+        remove_legacy_native_command_alias
+        disable_legacy_native_service
+        keli_install_stage service_install
+        RESTART_ATTEMPTED=true
+        install_service
+    fi
+    # A successful restart request does not guarantee that the process survived startup.
+    if [[ "$WAS_RUNNING" == true && "$RESTART_ATTEMPTED" == true ]]; then
+        sleep 2
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl is-active --quiet "$SERVICE_NAME"
+        else
+            rc-service "$SERVICE_NAME" status >/dev/null
+        fi
+    fi
+    ROLLBACK_READY=false
 
     keli_install_stage complete
     echo "------------------------------------------"

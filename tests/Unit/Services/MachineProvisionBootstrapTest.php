@@ -82,7 +82,7 @@ class MachineProvisionBootstrapTest extends TestCase
         self::assertStringNotContainsString('--panel-first-install', (new MachineInstallScript())->render($origin, $machine, 'kelinode-rs'));
     }
 
-    public function test_first_install_checks_both_task_hashes_before_running_package_installer(): void
+    public function test_first_install_only_stages_the_binary_after_both_task_hashes_pass(): void
     {
         $script = str_replace("\r\n", "\n", file_get_contents(resource_path('server-machine/kelinode-rs-install.sh')));
         $entry = "\nmain \"\$@\"\n";
@@ -120,8 +120,9 @@ SH;
             $proc->run();
             $valid = $a === $archive && $b === $binary;
             self::assertSame($valid, $proc->isSuccessful(), $proc->getErrorOutput());
-            self::assertSame($valid, str_contains($proc->getOutput(), 'stopping'));
-            self::assertSame($valid, str_contains($proc->getOutput(), 'installed'));
+            // Archive extraction alone must never stop the service or run the bundled installer.
+            self::assertStringNotContainsString('stopping', $proc->getOutput());
+            self::assertStringNotContainsString('installed', $proc->getOutput());
         }
     }
 
@@ -171,6 +172,35 @@ SH;
         self::assertSame($multi, file_get_contents($config));
     }
 
+    public function test_native_guard_is_pinned_before_execution_and_legacy_copy_carries_its_own_guard(): void
+    {
+        $machine = (new ServerMachine())->forceFill(['id'=>21, 'name'=>'example', 'token'=>'fixture']);
+        $service = new MachineInstallScript();
+        $origin = 'https://panel.example.test';
+        $native = file_get_contents(resource_path('server-machine/kelinode-rs-install.sh'));
+        self::assertMatchesRegularExpression('/prepare_candidate "\$version"\s+keli_install_stage egress_guard\s+install_egress_guard \|\| keli_install_exit 1 "\$LINENO"\s+activate_candidate/', $native);
+        foreach ([$service->renderPanelCopy($origin, $machine, 'kelinode-rs'),
+                  $service->render($origin, $machine, 'kelinode-rs', $this->identity)] as $script) {
+            $script = str_replace("\r\n", "\n", $script);
+            self::assertStringNotContainsString('{{EGRESS_GUARD}}', $script);
+            self::assertMatchesRegularExpression('/download_file "\$INSTALL_SCRIPT_URL" "\$INSTALLER"\s+keli_install_stage egress_guard\s+apply_egress_guard/', $script);
+            file_put_contents($this->directory.'/wrapper.sh', substr($script, 0, strrpos($script, 'main "$@"')));
+            foreach ([true, false] as $valid) {
+                file_put_contents($this->directory.'/candidate', $valid ? $native : $native . '# modified');
+                $test = new Process([$this->bash, '-c', 'source ./wrapper.sh; INSTALLER=./candidate; apply_egress_guard'], $this->directory);
+                $test->run();
+                self::assertSame($valid, $test->isSuccessful(), $test->getErrorOutput());
+            }
+        }
+        $legacy = $service->renderPanelCopy($origin, $machine, 'kelinode');
+        foreach (['smtp=25,465,587,2525', 'for name in iptables ip6tables', 'mode=verify', 'nft -nn list chain inet'] as $marker) {
+            self::assertStringContainsString($marker, $legacy);
+        }
+        $syntax = new Process([$this->bash, '-n'], $this->directory, null, str_replace("\r\n", "\n", $legacy));
+        $syntax->run();
+        self::assertTrue($syntax->isSuccessful(), $syntax->getErrorOutput());
+    }
+
     public function test_only_https_native_panel_copy_requests_a_local_fresh_install_grant(): void
     {
         $machine = (new ServerMachine())->forceFill(['id' => 21, 'name' => 'example', 'token' => 'fixture']);
@@ -180,6 +210,10 @@ SH;
         self::assertStringContainsString('args+=(--panel-copy-install)', $copy);
         self::assertStringContainsString($origin . '/api/v2/server/machine/kelinode-rs/install.sh', $copy);
         self::assertStringNotContainsString('--panel-first-install', $copy);
+        self::assertStringNotContainsString('--panel-fresh-version', $copy);
+        config(['machine_provision.new_machine_version' => 'v0.1.400']);
+        self::assertStringContainsString('args+=(--panel-fresh-version "v0.1.400")',
+            $service->renderPanelCopy($origin, $machine, 'kelinode-rs'));
         foreach ([$service->render($origin, $machine, 'kelinode-rs'),
                   $service->render($origin, $machine, 'kelinode-rs', $this->identity),
                   $service->renderPanelCopy($origin, $machine, 'kelinode'),
@@ -200,6 +234,24 @@ SH;
             . $post . "\nwrite_machine_config";
         return tap(new Process([$this->bash, '-c', $shell, 'test', '--panel-copy-install', '--machine-url', $origin,
             '--machine-id', '21', '--machine-name', 'fixture', '--machine-token', 'fixture'], $this->directory), fn ($p) => $p->run());
+    }
+
+    public function test_missing_disney_rejects_staged_fresh_config_before_activation(): void
+    {
+        $test = <<<'SH'
+WORK_DIR=./private
+mkdir -p "$WORK_DIR/bin" "$CONFIG_DIR"
+printf '%s\n' '#!/bin/sh' 'case "$1" in' 'version) echo kelinode-rs 0.1.400 ;;' \
+    'geo-prepare) test "$2" = --config && grep -q managed_terminal "$3" || exit 98; echo geosite:disney >&2; exit 1 ;;' \
+    '*) exit 99 ;;' 'esac' > "$WORK_DIR/bin/kelinode"
+chmod +x "$WORK_DIR/bin/kelinode"
+prepare_candidate "$VERSION_ARG"
+SH;
+        $result = $this->runCopyInstaller('parse_args --panel-fresh-version v0.1.400', $test);
+        self::assertFalse($result->isSuccessful());
+        self::assertStringContainsString('geosite:disney', $result->getErrorOutput());
+        self::assertFileDoesNotExist($this->directory . '/node/config.yml');
+        self::assertFileDoesNotExist($this->directory . '/bin/kelinode');
     }
 
     public function test_copy_fresh_scopes_terminal_and_retry_preserves_config_without_claiming_an_identity(): void
@@ -460,7 +512,8 @@ SH;
         $this->assertSame(1, preg_match('/^trap .* TERM$/m', $panel, $panelTerm));
         $installer = $this->directory . '/private/install.sh';
         file_put_contents($installer, str_replace("set -Eeuo pipefail\n", "set -Eeuo pipefail\n" . $panelTerm[0] . "\n", file_get_contents($installer)));
-        $native = "#!/bin/bash\nset -Eeuo pipefail\nLOCK_DIR=./native-lock\nWORK_DIR=./native-work\n" . $match[0]
+        // The extracted EXIT trap runs before activation, with no backup to restore.
+        $native = "#!/bin/bash\nset -Eeuo pipefail\nLOCK_DIR=./native-lock\nWORK_DIR=./native-work\nROLLBACK_READY=false\n" . $match[0]
             . "\nmkdir \"\$LOCK_DIR\" \"\$WORK_DIR\"\ntrap native_installer_exit EXIT\n" . $term[0]
             . "\nkeli_provision_stage base_dependencies\nprintf '%s' \"\$BASHPID\" > ./native-ready.pid\nwhile :; do sleep 0.1; done\n";
         file_put_contents($this->directory . '/native/keli-native-node-install.sh', $native);

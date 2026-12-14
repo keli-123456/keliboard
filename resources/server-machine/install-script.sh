@@ -16,7 +16,6 @@ KELINODE_RS_RELEASE_BASE_URL={{KELINODE_RS_RELEASE_BASE_URL}}
 INSTALL_DEPS="1"
 ENABLE_BBR="1"
 ENABLE_SYS_TUNING="1"
-ENABLE_EGRESS_GUARD="1"
 # ==========================
 
 log() { printf '\033[1;32m[INFO]\033[0m %s\n' "$*"; }
@@ -220,119 +219,8 @@ EOF
 }
 
 apply_egress_guard() {
-  [ "$ENABLE_EGRESS_GUARD" = "1" ] || return 0
-
-  log "应用出站风控：阻断 SMTP / BT / 常见矿池端口"
-
-  if [ "$(uname -s)" != "Linux" ]; then
-    warn "当前不是 Linux，跳过出站风控"
-    return 0
-  fi
-
-  local guard="/usr/local/sbin/kelicloud-egress-guard.sh"
-  as_root mkdir -p /usr/local/sbin
-
-  as_root sh -c "cat > '$guard'" <<'EOF'
-#!/usr/bin/env sh
-set -eu
-
-CHAIN="KELICLOUD_EGRESS_GUARD"
-
-SMTP_PORTS="25,465,587,2525"
-BT_TCP_PORTS="6881:6999,6969,51413"
-BT_UDP_PORTS="6881:6999,6969,51413"
-MINING_TCP_PORTS="3333,4444,5555,7777,9999,14433,14444,18081,18082"
-MINING_UDP_PORTS="3333,4444,5555,7777,9999,14433,14444,18081,18082"
-
-apply_iptables() {
-  IPTABLES="$(command -v iptables || command -v iptables-nft || command -v iptables-legacy || true)"
-  IP6TABLES="$(command -v ip6tables || command -v ip6tables-nft || command -v ip6tables-legacy || true)"
-  [ -n "$IPTABLES" ] || return 1
-
-  "$IPTABLES" -N "$CHAIN" 2>/dev/null || true
-  "$IPTABLES" -F "$CHAIN" 2>/dev/null || true
-  "$IPTABLES" -C OUTPUT -j "$CHAIN" 2>/dev/null || "$IPTABLES" -I OUTPUT 1 -j "$CHAIN"
-
-  "$IPTABLES" -A "$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || true
-  "$IPTABLES" -A "$CHAIN" -p tcp -m multiport --dports "$SMTP_PORTS" -j REJECT --reject-with tcp-reset
-  "$IPTABLES" -A "$CHAIN" -p tcp -m multiport --dports "$BT_TCP_PORTS" -j REJECT --reject-with tcp-reset
-  "$IPTABLES" -A "$CHAIN" -p udp -m multiport --dports "$BT_UDP_PORTS" -j REJECT
-  "$IPTABLES" -A "$CHAIN" -p tcp -m multiport --dports "$MINING_TCP_PORTS" -j REJECT --reject-with tcp-reset
-  "$IPTABLES" -A "$CHAIN" -p udp -m multiport --dports "$MINING_UDP_PORTS" -j REJECT
-  "$IPTABLES" -A "$CHAIN" -j RETURN
-
-  if [ -n "$IP6TABLES" ]; then
-    "$IP6TABLES" -N "$CHAIN" 2>/dev/null || true
-    "$IP6TABLES" -F "$CHAIN" 2>/dev/null || true
-    "$IP6TABLES" -C OUTPUT -j "$CHAIN" 2>/dev/null || "$IP6TABLES" -I OUTPUT 1 -j "$CHAIN"
-    "$IP6TABLES" -A "$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || true
-    "$IP6TABLES" -A "$CHAIN" -p tcp -m multiport --dports "$SMTP_PORTS" -j REJECT --reject-with tcp-reset
-    "$IP6TABLES" -A "$CHAIN" -p tcp -m multiport --dports "$BT_TCP_PORTS" -j REJECT --reject-with tcp-reset
-    "$IP6TABLES" -A "$CHAIN" -p udp -m multiport --dports "$BT_UDP_PORTS" -j REJECT
-    "$IP6TABLES" -A "$CHAIN" -p tcp -m multiport --dports "$MINING_TCP_PORTS" -j REJECT --reject-with tcp-reset
-    "$IP6TABLES" -A "$CHAIN" -p udp -m multiport --dports "$MINING_UDP_PORTS" -j REJECT
-    "$IP6TABLES" -A "$CHAIN" -j RETURN
-  fi
-
-  return 0
-}
-
-apply_nftables() {
-  NFT="$(command -v nft || true)"
-  [ -n "$NFT" ] || return 1
-
-  "$NFT" add table inet kelicloud_egress 2>/dev/null || true
-  "$NFT" delete chain inet kelicloud_egress output 2>/dev/null || true
-  "$NFT" add chain inet kelicloud_egress output '{ type filter hook output priority 0; policy accept; }'
-
-  "$NFT" add rule inet kelicloud_egress output ct state established,related accept
-  "$NFT" add rule inet kelicloud_egress output tcp dport '{ 25, 465, 587, 2525 }' reject with tcp reset
-  "$NFT" add rule inet kelicloud_egress output tcp dport '{ 3333, 4444, 5555, 7777, 9999, 14433, 14444, 18081, 18082 }' reject with tcp reset
-  "$NFT" add rule inet kelicloud_egress output udp dport '{ 3333, 4444, 5555, 7777, 9999, 14433, 14444, 18081, 18082 }' reject
-  "$NFT" add rule inet kelicloud_egress output tcp dport 6881-6999 reject with tcp reset
-  "$NFT" add rule inet kelicloud_egress output udp dport 6881-6999 reject
-  "$NFT" add rule inet kelicloud_egress output tcp dport '{ 6969, 51413 }' reject with tcp reset
-  "$NFT" add rule inet kelicloud_egress output udp dport '{ 6969, 51413 }' reject
-
-  return 0
-}
-
-if apply_iptables; then
-  echo "kelicloud egress guard applied with iptables"
-elif apply_nftables; then
-  echo "kelicloud egress guard applied with nftables"
-else
-  echo "kelicloud egress guard failed: iptables/nftables not found" >&2
-  exit 1
-fi
-EOF
-
-  as_root chmod 0755 "$guard"
-  as_root "$guard" || warn "出站风控规则应用失败"
-
-  if have systemctl; then
-    as_root sh -c "cat > /etc/systemd/system/kelicloud-egress-guard.service" <<EOF
-[Unit]
-Description=kelicloud egress guard
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=$guard
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    as_root systemctl daemon-reload
-    as_root systemctl enable kelicloud-egress-guard.service >/dev/null 2>&1 || true
-    as_root systemctl restart kelicloud-egress-guard.service >/dev/null 2>&1 || true
-    log "出站风控已设置为开机自动应用"
-  else
-    warn "当前系统没有 systemd，出站风控已临时应用"
-  fi
+  log "核验 IPv4 / IPv6 出站风控：SMTP、BT、常见矿池端口"
+{{EGRESS_GUARD}}
 }
 
 select_agent() {
@@ -395,12 +283,11 @@ main() {
   enable_bbr
   keli_install_stage system_tuning
   tune_system_for_traffic
-  keli_install_stage egress_guard
-  apply_egress_guard
-
   log "下载安装脚本: $INSTALL_SCRIPT_URL"
   keli_install_stage installer_download
   download_file "$INSTALL_SCRIPT_URL" "$INSTALLER"
+  keli_install_stage egress_guard
+  apply_egress_guard
   keli_install_stage installer_permissions
   chmod +x "$INSTALLER"
 

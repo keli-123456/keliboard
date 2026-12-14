@@ -10,7 +10,7 @@ class ProvisionBootstrap
 {
     // Bound local parsing/compression independently of each provider's wire limit.
     private const MAX_CONFIG_BYTES = 65535;
-    public const TEMPLATES = ['install-script.sh', 'apt-dependencies.sh', 'provision-diagnostics.sh'];
+    public const TEMPLATES = ['install-script.sh', 'kelinode-rs-install.sh', 'apt-dependencies.sh', 'provision-diagnostics.sh'];
 
     public static function requireTemplates(?string $directory = null): void
     {
