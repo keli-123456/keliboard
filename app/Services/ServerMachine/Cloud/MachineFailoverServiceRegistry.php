@@ -96,7 +96,7 @@ class MachineFailoverServiceRegistry
             $view = $this->present($service, $timing && $service->id === $monitorService, $diagnose);
             foreach ($view['members'] as $i => $member) {
                 if (isset($member['auto_task_id']) || isset($member['credential_wait_task_id'])) $view['members'][$i]['rebind_blocker'] = 'task_active';
-                elseif (($member['binding_state'] ?? null) !== 'unbound' && ($managed->has($service->id) || $slots->has($member['id'])))
+                elseif (!in_array($member['binding_state'] ?? null,['unbound','first_pending'],true) && ($managed->has($service->id) || $slots->has($member['id'])))
                     $view['members'][$i]['rebind_blocker'] = 'rebind_dns_bound';
             }
             return $view
@@ -151,7 +151,10 @@ class MachineFailoverServiceRegistry
         // A first build for a rebound member is a task, not a second row in the roster.
         $building = [];
         foreach ($view['pending_members'] ?? [] as $item) {
-            if (isset($item['rebind'])) $building[$item['rebind']['member']] = $item['first_status'] ?? 'pending';
+            if (isset($item['rebind'])) $building[$item['rebind']['member']] = [
+                'binding_state'=>'first_pending','first_status'=>$item['first_status'] ?? 'pending',
+                'first_template_editable'=>!isset($item['first_task_id']) && !isset($item['retry_after_task']),
+            ];
         }
         if ($building) $view['pending_members'] = array_values(array_filter($view['pending_members'], fn($e) => !isset($e['rebind']))) ?: null;
         return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
@@ -177,7 +180,7 @@ class MachineFailoverServiceRegistry
                         }
                     }
                 }
-                $state = isset($building[$member->id]) ? ['binding_state'=>'first_pending','first_status'=>$building[$member->id]] : [];
+                $state = $building[$member->id] ?? [];
                 if (isset($binding?->verification['binding_dns']['rebind'])) $state = ['binding_state'=>'first_dns'];
                 return $member->toArray() + $state + ($binding ? ['binding_state' => $binding->status,
                     'binding_dns' => $binding->verification['binding_dns']['preview'] ?? null] : [])
@@ -306,7 +309,7 @@ class MachineFailoverServiceRegistry
         $this->actor($admin);
         if (!$this->available()) throw new CloudException('migration_required');
         $mode = $input['mode'] ?? 'admit';
-        if ($monitor && $mode === 'rebind_template') {
+        if ($monitor && in_array($mode, ['rebind_template','edit_rebind_template'],true)) {
             if (!$this->monitoringAvailable() || !app(MachineFailoverServiceAuto::class)->available()
                 || !Schema::hasColumn('v2_machine_failover_service','pending_members')) throw new CloudException('migration_required');
             return app(MachineFailoverSourceAdmission::class)->bindTemplate($input,$admin);

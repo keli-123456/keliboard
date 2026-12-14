@@ -585,6 +585,25 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 self::assertSame($machine->id,$stale->fresh()->machine_id);
                 $stale->forceFill(['cleanup_state'=>'missing'])->save();
             }
+            $catalog=$this->createStub(\App\Services\ServerMachine\Cloud\MachineCloudCatalog::class);
+            $catalog->method('validate')->willReturnCallback(function ($values) {
+                if ($values['catalog_fingerprint'] !== str_repeat('f',64)) throw new CloudException('catalog_expired');
+                return ['checked_at'=>time()];
+            });
+            app()->instance(\App\Services\ServerMachine\Cloud\MachineCloudCatalog::class,$catalog);
+            $choice=['provider'=>'linode','credential_group_id'=>$pool->id,'image'=>'linode/debian12',
+                'region'=>'jp-osa','size'=>'g6-standard-6','catalog_fingerprint'=>str_repeat('f',64)];
+            if (!$offset) {
+                if (!\Illuminate\Support\Facades\Schema::hasColumn('v2_machine_failover_policy','create_ipv6'))
+                    (require base_path('database/migrations/2026_12_04_180000_add_failover_member_ipv6.php'))->up();
+                // This fixture migrates an already running application; Eloquent cached the old columns.
+                (new \ReflectionProperty(\Illuminate\Database\Eloquent\Model::class, 'guardableColumns'))->setValue(null, []);
+                $other=app(\App\Services\ServerMachine\Cloud\MachineCloudGroupService::class)->save(['name'=>'DO pool']);
+                $this->account->newQuery()->create(['name'=>'DO fixture','provider'=>'digitalocean','revision'=>1,
+                    'group_id'=>$other->id,'group_revision'=>1,'credentials'=>['api_token'=>'fixture']]);
+                $bind['template']=['provider'=>'digitalocean','credential_group_id'=>$other->id,'image'=>'debian-12-x64',
+                    'region'=>'sgp1','size'=>'s-1vcpu-1gb','create_ipv6'=>false,'catalog_fingerprint'=>str_repeat('f',64)];
+            }
             $result=$apply(['machine_id'=>$machine->id]+$bind);
             if ($offset) {
                 self::assertSame('archived',$stale->refresh()->cleanup_state);
@@ -594,9 +613,49 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             $new=$result['members'][$offset/2];
             self::assertSame($action['member_id'],$new['id']);
             self::assertSame('first_pending',$new['binding_state']);
+            self::assertTrue($new['first_template_editable']);
             self::assertSame($machine->id,$new['machine_id']);
             self::assertCount(2,$result['members']);
             self::assertEmpty($result['pending_members']);
+            $staged=\App\Models\MachineFailoverService::findOrFail($sid)->pending_members[0];
+            self::assertSame($offset ? $policy->size : $bind['template']['size'],$staged['policy']['size']);
+            if (!$offset) {
+                self::assertSame('digitalocean',$staged['policy']['provider']);
+                self::assertSame($other->id,$staged['policy']['credential_group_id']);
+                self::assertFalse($staged['policy']['create_ipv6']);
+            }
+            $edit=['mode'=>'edit_rebind_template','machine_id'=>$machine->id,'expected_revision'=>$rev+1,
+                'policy_id'=>$new['policy_id'],'policy_revision'=>$new['policy_revision'],'template'=>$choice]+$bind;
+            foreach ([
+                ['catalog_expired', ['catalog_fingerprint'=>str_repeat('a',64)]],
+                ['invalid_policy', ['machine_id'=>17]],
+                ['invalid_policy', ['failure_threshold'=>5]],
+            ] as [$error, $invalid]) {
+                try { $apply(['template'=>$invalid+$choice]+$edit); self::fail('Invalid template patch'); }
+                catch (CloudException $e) { self::assertSame($error,$e->getMessage()); }
+            }
+            self::assertSame($staged,\App\Models\MachineFailoverService::findOrFail($sid)->pending_members[0]);
+            $waiting=\App\Models\MachineFailoverService::findOrFail($sid);
+            $waiting->pending_members=[['retry_after_task'=>$source->id]+$staged];
+            $waiting->save();
+            self::assertFalse($registry->present($waiting)['members'][$offset/2]['first_template_editable']);
+            try { $apply($edit); self::fail('Cannot change a retry template'); }
+            catch (CloudException $e) { self::assertSame('task_active',$e->getMessage()); }
+            $waiting->pending_members=[$staged];
+            $waiting->save();
+            $result=$apply($edit);
+            $rev++;
+            self::assertSame($rev+1,$result['revision']);
+            $updated=$result['members'][$offset/2];
+            self::assertSame($new['policy_id'],$updated['policy_id']);
+            self::assertSame($new['policy_revision']+1,$updated['policy_revision']);
+            self::assertSame($new['machine_id'],$updated['machine_id']);
+            $revised=\App\Models\MachineFailoverService::findOrFail($sid)->pending_members[0];
+            self::assertSame($staged['id'],$revised['id']);
+            self::assertSame($staged['dns'],$revised['dns']);
+            self::assertNotSame($staged['rebind']['seal'],$revised['rebind']['seal']);
+            try { $apply($edit); self::fail('Stale template edit'); }
+            catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
             self::assertSame($count,$source->newQuery()->count());
             self::assertSame($before,$rows);
             self::assertSame([],$writes);
@@ -612,8 +671,15 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
             [$member,$next]=MachineTemplateRebind::resolve($service,$entry,$automation);
             self::assertSame($new['id'],$member->id);
-            self::assertSame($policy->size,$next->size);
+            self::assertSame($choice['size'],$next->size);
+            self::assertSame($choice['region'],$next->region);
+            self::assertSame('linode',$next->provider);
+            self::assertSame($pool->id,$next->credential_group_id);
+            self::assertNull($next->create_ipv6);
+            self::assertSame($choice['catalog_fingerprint'],$next->catalog_fingerprint);
             self::assertSame($policy->failure_threshold,$next->failure_threshold);
+            try { $apply(['generation'=>$automation->generation,'expected_revision'=>$rev+1,'policy_revision'=>$next->revision]+$edit); self::fail('Enabled service'); }
+            catch (CloudException $e) { self::assertSame('rebind_auto_enabled',$e->getMessage()); }
             $task=$this->acceptTemplateSource($source,$entry,$automation,$next,$machine);
             self::assertSame([],$writes);
             self::assertEmpty($service->refresh()->pending_members);

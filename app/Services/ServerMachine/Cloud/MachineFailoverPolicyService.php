@@ -275,6 +275,13 @@ class MachineFailoverPolicyService
 
     public function pendingTemplate(array $input): array
     {
+        $values = $this->validatedTemplate($input);
+        unset($values['catalog_fingerprint'], $values['catalog_checked_at'], $values['account_id']);
+        return $values;
+    }
+
+    public function validatedTemplate(array $input): array
+    {
         if (array_intersect(['id', 'expected_revision'], array_keys($input)) || !isset($input['credential_group_id']))
             throw new CloudException('invalid_policy');
         $values = $this->normalize($input);
@@ -283,8 +290,7 @@ class MachineFailoverPolicyService
         if (!MachineProvisionProviders::validTemplateIds($values['provider'], $values['region'], $values['size'], $values['image']))
             throw new CloudException('template_unsupported');
         app(MachineFailoverCredentials::class)->pool($values['credential_group_id'], $values['provider']);
-        app(MachineCloudCatalog::class)->validate($values);
-        unset($values['catalog_fingerprint'], $values['account_id']);
+        $values['catalog_checked_at'] = app(MachineCloudCatalog::class)->validate($values)['checked_at'];
         return $values;
     }
 

@@ -85,16 +85,26 @@ final class MachineTemplateRebind
 
     public static function resolve(Service $service, array $entry,object $auto): array
     {
+        [$member,$policy] = self::review($service,$entry,(int)$auto->admin_id,$auto->binding_id,(string)$auto->context_hash);
+        if ($auto->binding_id && app()->runningInConsole()) {
+            app(MachineFailoverManagedDns::class)->assertAutomaticRebind($service->id,$entry['rebind'],$auto);
+        }
+        return [$member,$policy];
+    }
+
+    /** Verify the frozen scope without requiring (or granting) a running worker. */
+    public static function review(Service $service, array $entry, int $admin, ?string $bindingId, ?string $autoHash = null): array
+    {
         $proof = $entry['rebind'];
         $registry = app(MachineFailoverServiceRegistry::class);
         $hash = $registry->fingerprint($registry->snapshot($service->id,$service->revision));
-        self::verify($proof,(int)$auto->admin_id,$hash,$auto->binding_id);
+        self::verify($proof,$admin,$hash,$bindingId);
         $member = Member::where('service_id',$service->id)->where('enabled',true)->findOrFail($proof['member']);
         $policy = Policy::findOrFail($proof['policy']);
         $machine = ServerMachine::findOrFail($policy->machine_id);
         $prior = Instance::findOrFail($proof['previous']);
         $receipt = $prior->verification['rebind'] ?? [];
-        if ($auto->context_hash !== $hash || $entry['id'] !== $proof['id'] || $policy->slot !== MachineFailoverPendingSource::slot($entry)
+        if (($autoHash !== null && $autoHash !== $hash) || $entry['id'] !== $proof['id'] || $policy->slot !== MachineFailoverPendingSource::slot($entry)
             || $member->machine_id !== $policy->machine_id || $member->policy_id !== $policy->id
             || $member->policy_revision !== $entry['revision'] || $policy->revision !== $entry['revision']
             || $prior->status !== 'detached' || $prior->active_policy_id || ($receipt['to_policy_id'] ?? null) !== $policy->id
@@ -108,9 +118,8 @@ final class MachineTemplateRebind
             $binding = $managed->find($service->id);
             if (!$binding || $binding->id !== $proof['binding'] || $binding->admin_id !== $proof['admin']
                 || MachineFailoverManagedDns::bindingDigest($binding) !== $proof['digest']) throw new CloudException('managed_dns_scope_changed');
-            if (app()->runningInConsole()) $managed->assertAutomaticRebind($service->id,$proof,$auto);
         }
-        return [$member,$policy];
+        return [$member,$policy,$prior];
     }
 
     public static function ready(Member $member,Instance $owner,Task $task,array $proof): bool
