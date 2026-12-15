@@ -13,11 +13,41 @@ use App\Models\MachineFailoverService as Service;
 use App\Models\MachineOwnedInstance as Instance;
 use App\Models\MachineProvisionTask as Task;
 use App\Models\ServerMachine;
+use App\Services\ServerMachine\MachineFailoverSourceReports;
 use Illuminate\Support\Facades\DB;
 
 /** Reuse the normal first-instance queue, but promote into the existing member and its own DNS slots. */
 final class MachineTemplateRebind
 {
+    // Older deployments can reserve one installation for a private reporting channel.
+    public static function dedicatedChannel(int $machine): ?object
+    {
+        if (!class_exists(MachineFailoverSourceReports::class) && !app()->bound(MachineFailoverSourceReports::class)) return null;
+        $reports = app(MachineFailoverSourceReports::class);
+        return $reports->targetsMachine($machine) ? $reports : null;
+    }
+
+    public static function legacySource(Policy $policy): bool
+    {
+        return $policy->account_id && !$policy->credential_group_id
+            && !$policy->dns_scope && !$policy->dns_credential_id && !$policy->dns_hostname;
+    }
+
+    // A standalone first build has no DNS writer. Bind the exception to the
+    // signed, detached source; never interpret an absent binding as permission.
+    private static function reviewStandalone(Service $service, array $entry, Policy $next, Instance $prior): void
+    {
+        if (count($service->pending_members ?? []) !== 1 || !isset($entry['rebind']['plan_hash'])
+            || $entry['dns'] !== null || Member::where('service_id',$service->id)->count() !== 1
+            || \App\Models\MachineFailoverDnsSet::where('service_id',$service->id)->exists()
+            || \App\Models\MachineFailoverHandoverGrant::where('service_id',$service->id)->whereNotNull('writer_slot')->exists())
+            throw new CloudException('handover_not_authorized');
+        $old = Policy::findOrFail($prior->policy_id);
+        if (!self::legacySource($old) || $old->machine_id === $next->machine_id
+            || !$next->credential_group_id || $next->account_id || $next->dns_scope || $next->dns_credential_id || $next->dns_hostname)
+            throw new CloudException('initial_source_scope_changed');
+    }
+
     public static function entry(Service $service): ?array
     {
         // The anchor must be verified before a peer can check the primary A record.
@@ -97,6 +127,8 @@ final class MachineTemplateRebind
         $proof = ['member'=>$member->id,'policy'=>$policy->id,'previous'=>$prior->id,
             'admin'=>$admin,'context'=>$context,'id'=>$id,'binding'=>$dns['binding'] ?? null,'digest'=>$dns['digest'] ?? null,
             'plan_hash'=>MachineFailoverHandoverEvidence::hash([$dns,self::template($policy)])];
+        if ($dns === null && self::legacySource(Policy::findOrFail($prior->policy_id)))
+            $proof['standalone_first'] = true;
         $proof['seal'] = self::seal($proof);
         return ['id'=>$id,'revision'=>$policy->revision,'policy'=>self::template($policy),'rebind'=>$proof,'dns'=>$dns];
     }
@@ -150,6 +182,12 @@ final class MachineTemplateRebind
             || !$machine->is_active || !$machine->token || !hash_equals($policy->machine_authority,hash('sha256',$machine->token))
             || !MachineIntentJson::same(self::template($policy),$entry['policy']) || Instance::where('policy_id',$policy->id)->exists()
             || ($entry['dns']['digest'] ?? null) !== $proof['digest']) throw new CloudException('initial_source_scope_changed');
+        if ($proof['standalone_first'] ?? false) {
+            self::reviewStandalone($service,$entry,$policy,$prior);
+            if (self::dedicatedChannel($machine->id)) throw new CloudException('machine_in_use');
+            if (!isset($entry['first_task_id']) && $machine->last_seen_at >= time()-300)
+                throw new CloudException('target_not_empty');
+        }
         if ($proof['binding']) {
             $managed = app(MachineFailoverManagedDns::class);
             // HTTP callbacks can verify an existing receipt; only the worker can initiate a write.

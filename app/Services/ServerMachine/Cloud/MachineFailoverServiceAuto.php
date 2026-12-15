@@ -104,6 +104,8 @@ final class MachineFailoverServiceAuto
                         throw new CloudException('managed_dns_scope_changed');
                 } elseif ($binding) app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin,
                     $binding->payload['pin']['member_id'], initiating: true);
+                elseif ($first['rebind']['standalone_first'] ?? false)
+                    MachineTemplateRebind::review($current,$first,$admin,null,$hash);
                 else app(MachineFailoverOperator::class)->grant($service, $revision, $admin, $hash);
             }
             DB::table(self::TABLE)->updateOrInsert(['service_id' => $service], ['enabled' => $enabled, 'admin_id' => $admin,

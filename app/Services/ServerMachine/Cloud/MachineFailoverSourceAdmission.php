@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace App\Services\ServerMachine\Cloud;
 
+use App\Models\MachineCloudAccount;
+use App\Models\MachineCloudResource;
+use App\Models\MachineCloudTask;
 use App\Models\MachineFailoverExecution;
 use App\Models\MachineFailoverHandoverGrant;
 use App\Models\MachineFailoverMember;
@@ -14,7 +17,6 @@ use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask;
 use App\Models\ServerMachine;
 use App\Models\ServerMachineRelease;
-use App\Services\ServerMachine\MachineFailoverSourceReports;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -111,10 +113,18 @@ final class MachineFailoverSourceAdmission
             $this->registry->actor($admin);
             [$member,$old] = $this->rebindTarget($input,true);
             $service = MachineFailoverService::findOrFail($member->service_id);
-            if (!$old->credential_group_id || $old->dns_scope || $old->dns_credential_id || $old->dns_hostname)
+            $legacy = MachineTemplateRebind::legacySource($old);
+            if ($legacy && (!$template || $input['mode'] !== 'switch_template' || $service->pending_members
+                || MachineFailoverMember::where('service_id',$service->id)->count() !== 1
+                || !Schema::hasTable('v2_machine_failover_dns_set')
+                || \App\Models\MachineFailoverDnsSet::where('service_id',$service->id)->exists()
+                || MachineFailoverMember::where('machine_id',$input['machine_id'])->exists()))
+                throw new CloudException('initial_source_scope_changed');
+            if ((!$legacy && !$old->credential_group_id) || $old->dns_scope || $old->dns_credential_id || $old->dns_hostname)
                 throw new CloudException('initial_source_scope_changed');
             $managed = app(MachineFailoverManagedDns::class);
             $binding = $managed->find($service->id);
+            if ($legacy && $binding) throw new CloudException('rebind_dns_bound');
             $batch = MachineTemplateRebind::idleBatch($service,$admin,$binding?->id);
             if ($batch && $binding) $managed->submissionProof($service->id,$binding->id,$admin);
             if ($edit) {
@@ -125,7 +135,7 @@ final class MachineFailoverSourceAdmission
                 $next = $old;
             } else {
                 $direct = $input['mode'] === 'switch_template';
-                if ($direct && !$batch) throw new CloudException('config_changed');
+                if ($direct && !$batch && !$legacy) throw new CloudException('config_changed');
                 $prior = MachineOwnedInstance::where('policy_id',$old->id)->where('status',$direct ? 'active' : 'unbound')->lockForUpdate()->first();
                 if (!$prior || isset($batch[$member->id])) throw new CloudException('binding_incomplete');
                 $entryId = (string) Str::uuid();
@@ -237,10 +247,12 @@ final class MachineFailoverSourceAdmission
         if (!$member?->enabled || !$old || $member->policy_id !== $old->id || $member->policy_revision !== $old->revision
             || $old->revision !== $input['policy_revision'] || $member->machine_id !== $old->machine_id
             || ($member->machine_id === $input['machine_id']) === $changing) throw new CloudException('member_policy_changed');
-        // A deployment may dedicate a source to a separate, installation-pinned report channel.
-        if (class_exists(MachineFailoverSourceReports::class)) {
-            $reports = app(MachineFailoverSourceReports::class);
-            if ($reports->targetsMachine($old->machine_id) || $reports->targetsMachine($input['machine_id']))
+        if (MachineTemplateRebind::dedicatedChannel($input['machine_id'])) throw new CloudException('machine_in_use');
+        if ($reports = MachineTemplateRebind::dedicatedChannel($old->machine_id)) {
+            // Detach only a verified source. Never transfer its reporting identity.
+            if (!$lock || $input['mode'] !== 'switch_template' || !MachineTemplateRebind::legacySource($old)
+                || !defined($reports::class.'::SERVICE') || $reports::SERVICE !== $id
+                || !is_callable([$reports,'installation']) || !is_callable([$reports,'eligible']))
                 throw new CloudException('machine_in_use');
         }
         $first = array_column($service->pending_members ?? [], 'first_task_id');
@@ -278,6 +290,50 @@ final class MachineFailoverSourceAdmission
         return [$member, $old];
     }
 
+    // A retired dedicated machine can have a signed registration but no panel row.
+    // This verifies the old receipt for detachment only, never for a cloud write.
+    private function assertPreviousOwner(MachineFailoverPolicy $policy, MachineOwnedInstance $owner, bool $direct): void
+    {
+        $id = $policy->machine_id;
+        $channel = MachineTemplateRebind::dedicatedChannel($id);
+        $machine = ServerMachine::lockForUpdate()->find($id);
+        if ($machine || !$channel || !$direct) {
+            if ($channel && (!$machine || !$channel->eligible($machine)
+                || !$owner->installation_id || $owner->installation_id !== $channel->installation($machine)
+                || !hash_equals($policy->machine_authority,hash('sha256',(string)$machine->token))))
+                throw new CloudException('source_ownership_unverified');
+            app(MachineInstanceOwnership::class)->assertExclusive($policy);
+            return;
+        }
+        $task = MachineProvisionTask::lockForUpdate()->find($owner->task_id);
+        $resource = MachineCloudResource::lockForUpdate()->find($owner->resource_id);
+        $account = MachineCloudAccount::lockForUpdate()->find($policy->account_id);
+        $meta = $resource?->cleanup_meta ?? [];
+        if (!MachineTemplateRebind::legacySource($policy) || !self::managed($policy) || !$task || !$resource || !$account
+            || !$policy->machine_authority || $policy->machine_authority !== config('machine_failover_source.token_sha256')
+            || !$owner->installation_id || $owner->installation_id !== config('machine_failover_source.installation_id')
+            || $owner->release_id !== 0 || !self::sourceReleaseMatches($owner,$task,null)
+            || $task->status !== 'accepted' || $task->machine_id !== $id || $task->slot !== $policy->slot
+            || $task->installation_id !== $owner->installation_id || $task->machine_authority !== $policy->machine_authority
+            || $task->account_id !== $account->id || $task->account_revision !== $account->revision
+            || !app(MachineFailoverCredentials::class)->owns($policy,$task)
+            || $resource->machine_id !== $id || $resource->installation_id !== $owner->installation_id
+            || $resource->machine_authority !== $policy->machine_authority || $resource->account_id !== $account->id
+            || $resource->provider !== $account->provider || !$task->external_id || $resource->external_id !== $task->external_id
+            || !$task->provider_created_at || $resource->provider_created_at !== $task->provider_created_at
+            || $resource->cleanup_state !== 'missing' || ($meta['missing_revision'] ?? null) !== $account->revision
+            || empty($meta['missing_at']) || $meta['missing_at'] > time()-3600 || isset($meta['sent_at']) || !empty($meta['keep'])
+            || $resource->active_task_id || $resource->armed || $resource->auto_boot || $resource->dns_hold || !$resource->manual_hold)
+            throw new CloudException('source_ownership_unverified');
+        if (MachineFailoverMember::where('machine_id',$id)->count() !== 1 || MachineFailoverPolicy::where('machine_id',$id)->count() !== 1
+            || MachineCloudResource::where('machine_id',$id)->count() !== 1 || MachineProvisionTask::where('machine_id',$id)->count() !== 1
+            || MachineOwnedInstance::where('resource_id',$resource->id)->count() !== 1
+            || MachineCloudTask::where('resource_id',$resource->id)->whereNotIn('status',MachineCloudTask::TERMINAL)->exists()
+            || MachineCloudCleanup::addressReferenced($resource)) throw new CloudException('machine_in_use');
+        foreach (['v2_server','v2_server_machine_binding','v2_machine_dns_binding'] as $table)
+            if (DB::table($table)->where('machine_id',$id)->exists()) throw new CloudException('machine_in_use');
+    }
+
     private function stageRebind(array $input, int $admin, ?string $firstId = null): ?array
     {
         [$member, $old] = $this->rebindTarget($input, true);
@@ -299,7 +355,7 @@ final class MachineFailoverSourceAdmission
             if (!$active || $active->active_policy_id !== $old->id || $active->policy_revision !== $old->revision
                 || !$active->resource_id || $instances->where('status', '!=', 'absent')->count() !== 1)
                 throw new CloudException('source_ownership_unverified');
-            app(MachineInstanceOwnership::class)->assertExclusive($old);
+            $this->assertPreviousOwner($old,$active,$firstId !== null && $input['mode'] === 'switch_template');
             // A new policy keeps old task IDs, observations and ownership receipts scoped to the original installation.
             $next = $old->replicate();
         }

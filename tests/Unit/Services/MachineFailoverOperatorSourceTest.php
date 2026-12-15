@@ -45,6 +45,8 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             '17 policy newer than saved member' => [17, false, 'edit-stale'],
             '17 member revision must not be downgraded' => [17, false, 'edit-future'],
             '41 new member' => [41, false, 'add'],
+            'legacy standalone template' => [41, false, 'legacy'],
+            'legacy standalone template missing pinned machine' => [41, true, 'legacy'],
             'two independent installations on the same panel machine' => [41, false, 'add', true],
             'rebind after stop with a reporting sibling' => [17, false, 'rebind', true],
             'managed child rebind' => [17, false, 'managed-child', true],
@@ -59,6 +61,8 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
     #[DataProvider('sourceKinds')]
     public function test_operator_adopts_and_observes_only_a_verified_existing_source_without_enabling_writes(int $machineId, bool $private, string $flow = 'cli', bool $shared = false, bool $pending = false): void
     {
+        $legacy = $flow === 'legacy';
+        if ($legacy) $flow = $private ? 'cli' : 'add';
         $managed = str_starts_with($flow,'managed-') ? $flow : null;
         $rebind = $flow === 'rebind' || $managed;
         if ($rebind) $flow = 'add';
@@ -226,6 +230,10 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         self::assertSame(['policies_checked' => 1, 'errors' => 0, 'executed' => false], $observer->collectOperator());
         self::assertSame('healthy', $observer->summary($policy->fresh(), $this->clock)['probe']['state']);
         self::assertSame(1, MachineFailoverObservation::query()->count());
+        if ($legacy) {
+            $this->exerciseLegacySwitch($service['id'],$instance,$task,$resource);
+            return;
+        }
         if ($shared) {
             $migration = require base_path('database/migrations/2026_12_03_230000_scope_failover_members_to_independent_policies.php');
             $migration->up();
@@ -508,6 +516,163 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         Http::assertSentCount($flow === 'enable' ? 1 : 2);
         foreach (Http::recorded() as [$request]) self::assertSame('GET', $request->method());
         Bus::assertNothingDispatched();
+    }
+
+    private function exerciseLegacySwitch(int $sid,MachineOwnedInstance $prior,MachineProvisionTask $source,MachineCloudResource $resource): void
+    {
+        foreach (['2026_12_03_230000_scope_failover_members_to_independent_policies',
+            '2026_12_03_230001_add_failover_pending_member_templates','2026_11_09_180000_create_machine_failover_dns_sets',
+            '2026_12_03_000001_create_machine_failover_service_auto','2026_12_01_000000_create_machine_failover_managed_records',
+            '2026_12_03_000004_create_global_cloud_instance_cleanup','2026_12_04_000001_add_failover_member_auto_enrollment',
+            '2026_12_10_120000_add_failover_member_credential_wait','2026_12_04_180000_add_failover_member_ipv6'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        (new \ReflectionProperty(\Illuminate\Database\Eloquent\Model::class,'guardableColumns'))->setValue(null,[]);
+        $admin=$this->admin->id;
+        $registry=app(MachineFailoverServiceRegistry::class);
+        $service=\App\Models\MachineFailoverService::findOrFail($sid);
+        $service->update(['name'=>'linsg11']);
+        $old=\App\Models\MachineFailoverPolicy::findOrFail($prior->policy_id);
+        \Illuminate\Support\Facades\Schema::table('v2_server_machine',fn($t)=>$t->integer('last_seen_at')->nullable());
+        $target=new ServerMachine(['name'=>'linsg1','token'=>'empty-test','is_active'=>true]);
+        $target->id=22;
+        $target->save();
+        $reports=new class {
+            public const SERVICE=2;
+            public int $pin=41;
+            public string $identity='';
+            public function targetsMachine(int $id): bool { return $id===$this->pin; }
+            public function installation(ServerMachine $m): string { return $this->identity; }
+            public function eligible(ServerMachine $m): bool {
+                return DB::table('v2_machine_failover_member')->where('service_id',self::SERVICE)->where('machine_id',$m->id)->exists();
+            }
+        };
+        app()->instance(\App\Services\ServerMachine\MachineFailoverSourceReports::class,$reports);
+        $pool=app(\App\Services\ServerMachine\Cloud\MachineCloudGroupService::class)->save(['name'=>'New pool']);
+        $this->account->update(['group_id'=>$pool->id]);
+        $catalog=$this->createStub(\App\Services\ServerMachine\Cloud\MachineCloudCatalog::class);
+        $catalog->method('read')->willReturn(['fingerprint'=>str_repeat('f',64)]);
+        $catalog->method('validate')->willReturnCallback(function ($values) {
+            if ($values['catalog_fingerprint']!==str_repeat('f',64)) throw new CloudException('catalog_expired');
+            return ['checked_at'=>time()];
+        });
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineCloudCatalog::class,$catalog);
+        $template=['credential_group_id'=>$pool->id,'provider'=>'linode','size'=>'g6-standard-6',
+            'region'=>'jp-osa','image'=>'linode/debian12','catalog_fingerprint'=>str_repeat('f',64)];
+        $member=$registry->present($service)['members'][0];
+        self::assertTrue($member['switch_template_available']);
+        self::assertTrue($member['legacy_template_required']);
+        $input=['mode'=>'switch_template','service_id'=>$sid,'expected_revision'=>$service->revision,'generation'=>0,
+            'policy_id'=>$old->id,'policy_revision'=>$old->revision,'member_id'=>$member['id'],'machine_id'=>22,'confirmed'=>true];
+        $save=fn(array $patch=[])=>$registry->addSourceMember($patch+$input+['template'=>$template],$admin,true);
+        $reject=function (string $why,array $patch=[]) use ($save,$prior) {
+            try { $save($patch); self::fail('Unsafe switch'); }
+            catch (CloudException $e) { self::assertSame($why,$e->getMessage()); }
+            self::assertSame('active',$prior->fresh()->status);
+        };
+        $reports->pin=22;
+        $reject('machine_in_use');
+        $reports->pin=41;
+        $reject('source_ownership_unverified');
+        $reports->identity=$prior->installation_id;
+        if (!$prior->release_id) {
+            (require base_path('database/migrations/2026_11_04_000001_create_server_machine_bindings.php'))->up();
+            DB::table('v2_server_machine')->where('id',41)->delete();
+            config(['machine_failover_source.token_sha256'=>$old->machine_authority,
+                'machine_failover_source.installation_id'=>$prior->installation_id]);
+            $resource->refresh()->forceFill(['manual_hold'=>true,'dns_hold'=>false,'cleanup_state'=>'checking',
+                'cleanup_meta'=>['missing_at'=>time()-7200,'missing_revision'=>$this->account->revision]])->save();
+            $reject('source_ownership_unverified');
+            $resource->forceFill(['cleanup_state'=>'missing'])->save();
+            config(['machine_failover_source.installation_id'=>str_repeat('f',32)]);
+            $reject('source_ownership_unverified');
+            config(['machine_failover_source.installation_id'=>$prior->installation_id]);
+        }
+        try { $registry->addSourceMember($input,$admin,true); self::fail('Legacy source requires a fresh template'); }
+        catch (CloudException $e) { self::assertSame('initial_source_scope_changed',$e->getMessage()); }
+        $reject('config_changed',['generation'=>1]);
+        $target->forceFill(['last_seen_at'=>time()])->save();
+        $reject('target_not_empty');
+        $target->forceFill(['last_seen_at'=>null])->save();
+        foreach ([1,2] as $i) {
+            $stale=$resource->replicate()->forceFill(['external_id'=>'858'.$i,'installation_id'=>str_repeat((string)$i,32),
+                'machine_id'=>22,'machine_authority'=>hash('sha256',$target->token),'manual_hold'=>true,'dns_hold'=>false,
+                'public_ips'=>['8.26.56.3'.$i],'cleanup_state'=>$i===1?'missing':'checking',
+                'cleanup_meta'=>['missing_at'=>time()-3700,'missing_revision'=>$this->account->revision]]);
+            $stale->save();
+        }
+        $reject('target_resource_unconfirmed');
+        $stale->forceFill(['cleanup_state'=>'missing'])->save();
+        $reject('catalog_expired',['template'=>['catalog_fingerprint'=>str_repeat('a',64)]+$template]);
+        self::assertSame(2,MachineCloudResource::where('machine_id',22)->count());
+        $tasks=MachineProvisionTask::count();
+        $saved=$save();
+        self::assertSame($member['id'],$saved['members'][0]['id']);
+        self::assertSame('first_pending',$saved['members'][0]['binding_state']);
+        self::assertSame(22,$saved['members'][0]['machine_id']);
+        self::assertSame('detached',$prior->fresh()->status);
+        self::assertSame(41,$resource->fresh()->machine_id);
+        if ($prior->release_id) self::assertFalse($reports->eligible(ServerMachine::findOrFail(41)));
+        else self::assertNull(ServerMachine::find(41));
+        self::assertTrue($reports->targetsMachine(41));
+        self::assertSame(2,MachineCloudResource::where('cleanup_state','archived')->count());
+        self::assertSame($tasks,MachineProvisionTask::count());
+        self::assertSame(0,DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->count());
+        Bus::assertNothingDispatched();
+        try { $save(); self::fail('Stale save'); }
+        catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
+
+        config(['machine_failover.operator_enabled'=>true,'queue.connections.redis_failover_operator'=>['driver'=>'redis','retry_after'=>9999]]);
+        \Illuminate\Support\Facades\Cache::put(\App\Services\ServerMachine\Cloud\MachineFailoverQueue::OPERATOR_HEARTBEAT,str_repeat('b',32),60);
+        $auto=app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto::class);
+        $entry=$service->refresh()->pending_members[0];
+        self::assertTrue($entry['rebind']['standalone_first']);
+        ServerMachineRelease::where('version','v0.1.388')->sole()->update(['is_default'=>true]);
+        $provision=$this->createMock(\App\Services\ServerMachine\Cloud\MachineProvisionService::class);
+        $provision->expects(self::once())->method('queuePendingSource')->willReturnCallback(
+            function ($plan,$pin) use ($pool,$entry,$template) {
+                self::assertSame($entry['id'],$pin['id']);
+                self::assertSame(22,$plan['machine_id']);
+                self::assertSame($pool->id,$plan['credential_pool']['group_id']);
+                foreach (['provider','size','image','region'] as $field) self::assertSame($template[$field],$plan[$field]);
+                throw new CloudException('test_queue_reached');
+            });
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineProvisionService::class,$provision);
+        $scan=new \ReflectionMethod($auto,'scan');
+        $disabled=(object)['service_id'=>$sid,'generation'=>0,'admin_id'=>$admin,'service_revision'=>$service->revision,
+            'context_hash'=>$entry['rebind']['context'],'enabled'=>false,'binding_id'=>null];
+        self::assertSame('config_changed',$scan->invoke($auto,$disabled));
+        $bad=$entry;
+        $bad['policy']['size']='g6-standard-8';
+        $service->update(['pending_members'=>[$bad]]);
+        try { $auto->configure($sid,$service->revision,0,true,$admin); self::fail('Tampered initial plan'); }
+        catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
+        $service->update(['pending_members'=>[$entry]]);
+        $auto->configure($sid,$service->revision,0,true,$admin);
+        $automation=DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->sole();
+        $reports->pin=22;
+        self::assertSame('machine_in_use',$scan->invoke($auto,$automation));
+        $reports->pin=41;
+        $target->forceFill(['last_seen_at'=>time()])->save();
+        self::assertSame('target_not_empty',$scan->invoke($auto,$automation));
+        $target->forceFill(['last_seen_at'=>null])->save();
+        self::assertSame('test_queue_reached',$scan->invoke($auto,$automation));
+        app()->forgetInstance(\App\Services\ServerMachine\Cloud\MachineProvisionService::class);
+        [, $next]=MachineTemplateRebind::resolve($service,$entry,$automation);
+        self::assertSame($pool->id,$next->credential_group_id);
+        self::assertNull($next->account_id);
+        self::assertSame($old->failure_threshold,$next->failure_threshold);
+        self::assertSame($template['size'],$next->size);
+        self::assertNull($automation->binding_id);
+        $payload=$source->payload;
+        $payload['plan']['credential_pool']=['group_id'=>$pool->id,'provider'=>'linode','account_revision'=>$this->account->revision,
+            'fingerprint'=>app(\App\Services\ServerMachine\Cloud\MachineFailoverCredentials::class)->pool($pool->id,'linode')['fingerprint']];
+        $source->payload=$payload;
+        $task=$this->acceptTemplateSource($source,$entry,$automation,$next,$target);
+        self::assertSame($tasks+1,MachineProvisionTask::count());
+        self::assertSame($task->id,MachineOwnedInstance::where('active_policy_id',$next->id)->sole()->task_id);
+        self::assertEmpty($service->refresh()->pending_members);
+        self::assertSame(0,MachineFailoverHandoverGrant::count());
+        self::assertSame(0,DB::table('v2_machine_dns_log')->count());
     }
 
     private function exerciseManagedBinding(string $scenario,MachineFailoverServiceRegistry $registry,array $action,array $change,

@@ -96,7 +96,7 @@ class MachineFailoverServiceRegistry
             $view = $this->present($service, $timing && $service->id === $monitorService, $diagnose);
             foreach ($view['members'] as $i => $member) {
                 if ($automatic['enabled'] || $scan?->scan_ticket || ($view['latest_run']['status'] ?? '') === 'running')
-                    unset($view['members'][$i]['switch_template_available']);
+                    unset($view['members'][$i]['switch_template_available'], $view['members'][$i]['legacy_template_required']);
                 if (isset($member['auto_task_id']) || isset($member['credential_wait_task_id'])) $view['members'][$i]['rebind_blocker'] = 'task_active';
                 elseif (!in_array($member['binding_state'] ?? null,['unbound','first_pending'],true) && ($managed->has($service->id) || $slots->has($member['id'])))
                     $view['members'][$i]['rebind_blocker'] = 'rebind_dns_bound';
@@ -131,7 +131,12 @@ class MachineFailoverServiceRegistry
         $paused = Schema::hasTable('v2_machine_owned_instance') ? MachineOwnedInstance::query()->whereIn('policy_id', $policies->keys())
             ->whereIn('status', ['unbound','dns_pending'])->get()->keyBy('policy_id') : collect();
         $managed = $policies->filter(fn ($policy) => MachineFailoverSourceAdmission::managed($policy));
-        $lookup = $monitor ? $policies : $managed;
+        $dnsCount = Schema::hasTable('v2_machine_failover_dns_set')
+            ? \App\Models\MachineFailoverDnsSet::where('service_id',$service->id)->count() : null;
+        $legacy = $dnsCount === 0 && $members->count() === 1 && !$service->pending_members && $paused->isEmpty()
+            && $policies->isNotEmpty() && MachineTemplateRebind::legacySource($policies->first())
+            && app(MachineFailoverCredentials::class)->available();
+        $lookup = $monitor || $legacy ? $policies : $managed;
         $registered = $lookup->isNotEmpty() && Schema::hasTable('v2_machine_owned_instance')
             ? MachineOwnedInstance::query()->whereIn('active_policy_id', $lookup->keys())->where('status', 'active')
                 ->get(['active_policy_id', 'policy_revision', 'installation_id', 'created_at'])->groupBy('active_policy_id') : collect();
@@ -162,8 +167,8 @@ class MachineFailoverServiceRegistry
         $idleBatch = $building && !$view['pending_members'] && $paused->isEmpty()
             && !in_array(false,array_column($building,'first_template_editable'),true);
         return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
-            'dns_sets_count' => Schema::hasTable('v2_machine_failover_dns_set') ? \App\Models\MachineFailoverDnsSet::query()->where('service_id', $service->id)->count() : 0,
-            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval, $diagnoseCredentials, $paused, $building, $idleBatch) {
+            'dns_sets_count' => $dnsCount ?? 0,
+            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval, $diagnoseCredentials, $paused, $building, $idleBatch, $legacy) {
                 $policy = $policies->get($member->policy_id);
                 $current = $policy?->revision === $member->policy_revision;
                 $sources = $registered->get($member->policy_id, collect());
@@ -186,6 +191,11 @@ class MachineFailoverServiceRegistry
                 }
                 $state = $building[$member->id] ?? [];
                 if ($state) $state['first_template_editable'] = $idleBatch;
+                if ($legacy && $current && $member->enabled && !$member->auto_task_id && !$member->credential_wait_task_id
+                    && $sources->count() === 1 && $sources->first()->policy_revision === $member->policy_revision) {
+                    $state['switch_template_available'] = true;
+                    $state['legacy_template_required'] = true;
+                }
                 if ($idleBatch && !$state && $monitoring === 'registered' && $policy?->credential_group_id
                     && !$policy->dns_scope && !$policy->dns_credential_id && !$policy->dns_hostname
                     && $member->enabled && !$member->auto_task_id && !$member->credential_wait_task_id)
