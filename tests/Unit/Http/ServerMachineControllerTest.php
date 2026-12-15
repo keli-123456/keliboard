@@ -2439,7 +2439,7 @@ final class ServerMachineControllerTest extends TestCase
         $headers = fn ($id) => ['HTTP_X_KELI_INSTANCE_ID' => $id];
         $status = fn ($id, $cpu) => $controller->status(Request::create('/', 'POST', [
             'machine_id' => $machine->id, 'token' => $machine->token, 'status' => ['cpu' => $cpu,
-                'net' => ['rx_rate' => $cpu * 100, 'tx_rate' => 0, 'not_a_rate' => 'discard'],
+                'net' => ['rx_rate' => $cpu * 100, 'tx_rate' => 0, 'rx_bytes' => $cpu * 10000, 'tx_bytes' => 0, 'not_a_rate' => 'discard'],
                 'version' => 'v0.1.384', 'ip' => ['public_ipv4' => $id === $a ? '1.1.1.1' : '8.8.8.8']],
         ], [], [], $headers($id)))->getData(true);
         $this->assertTrue($status($a, 12)['data']);
@@ -2452,11 +2452,15 @@ final class ServerMachineControllerTest extends TestCase
         $list = collect($admin->fetch(Request::create('/'))->getData(true)['data'])->firstWhere('id', $machine->id);
         $this->assertEquals(1200, $list['address_rates'][$a]['rx']);
         $this->assertEquals(3000, $list['address_rates'][$b]['rx']);
+        $this->assertSame(120000, $list['address_rates'][$a]['rx_bytes']);
+        $this->assertSame(300000, $list['address_rates'][$b]['rx_bytes']);
+        $this->assertSame(0, $list['address_rates'][$b]['tx_bytes']);
         $this->assertArrayNotHasKey('not_a_rate', $list['address_rates'][$b]);
         $input = $this->telemetryInput($machine);
         foreach ([$a => ['reachable', 0], $b => ['unreachable', 2]] as $id => [$state, $failures]) {
             $input['entry_probe'] = $this->probeReport($at, [$state], $failures);
             $input['status']['net']['rx_rate'] = $id === $a ? 1234 : 5678;
+            $input['status']['net']['rx_bytes'] = $id === $a ? 140000 : 310000;
             $response = $controller->telemetry(Request::create('/', 'POST', $input, [], [], $headers($id)));
             $this->assertTrue($response->getData(true)['identity_conflict']);
         }
@@ -2466,6 +2470,7 @@ final class ServerMachineControllerTest extends TestCase
         $this->assertSame(200, $controller->telemetry(Request::create('/', 'POST', $input, [], [], $headers($b)))->getStatusCode());
         $input['sequence'] = 1;
         $input['status']['net']['rx_rate'] = 9999;
+        $input['status']['net']['rx_bytes'] = 999999;
         $this->assertSame(200, $controller->telemetry(Request::create('/', 'POST', $input, [], [], $headers($b)))->getStatusCode());
         $this->assertSame($before, $machine->fresh()->load_status);
         $inventory = app(\App\Services\ServerMachine\MachineAddressInventory::class);
@@ -2479,6 +2484,9 @@ final class ServerMachineControllerTest extends TestCase
         $this->assertSame('unknown', $inventory->probes($records, $at + 41)[$a]['status']);
         $this->assertEquals(1234, $updates['address_rates'][$a]['rx']);
         $this->assertEquals(5678, $updates['address_rates'][$b]['rx']);
+        $this->assertSame(140000, $updates['address_rates'][$a]['rx_bytes']);
+        $this->assertSame(310000, $updates['address_rates'][$b]['rx_bytes']);
+        $this->assertSame(500, $updates['address_rates'][$b]['tx_bytes']);
         $this->assertEquals(0, $updates['address_rates'][$b]['tx']);
         $this->assertArrayNotHasKey('session', $updates['address_rates'][$b]);
         $last = $updates['address_rates'][$b];
@@ -2491,6 +2499,7 @@ final class ServerMachineControllerTest extends TestCase
         $records = $inventory->snapshots([$machine])[$machine->id];
         $recovered = $inventory->rates($records, $last['valid_until'] + 2);
         $this->assertEquals(888, $recovered[$b]['rx']);
+        $this->assertArrayNotHasKey('rx_bytes', $recovered[$b]);
         $this->assertGreaterThan($last['valid_until'] + 2, $recovered[$b]['fresh_until']);
         $this->assertArrayNotHasKey($a, $recovered);
     }

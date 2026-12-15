@@ -116,8 +116,9 @@ class MachineAddressInventory
             $full = $row['network'] ?? [];
             $fast = $row['fast_network'] ?? [];
             $sample = ($fast['at'] ?? 0) >= ($full['at'] ?? 0) ? $fast : $full;
-            if (($sample['valid_until'] ?? 0) >= $now && (isset($sample['rx']) || isset($sample['tx']))) {
-                $rates[$id] = array_intersect_key($sample, ['rx' => true, 'tx' => true, 'fresh_until' => true, 'valid_until' => true]);
+            if (($sample['valid_until'] ?? 0) >= $now && (isset($sample['rx']) || isset($sample['tx']) || isset($sample['rx_bytes'], $sample['tx_bytes']))) {
+                $rates[$id] = array_intersect_key($sample, ['rx' => true, 'tx' => true, 'rx_bytes' => true,
+                    'tx_bytes' => true, 'fresh_until' => true, 'valid_until' => true]);
             }
         }
         return $rates;
@@ -125,13 +126,20 @@ class MachineAddressInventory
 
     private function network(mixed $net, int $now, bool $fast): ?array
     {
+        if (!is_array($net)) return null;
         $sample = [];
         foreach (['rx', 'tx'] as $direction) {
-            $value = is_array($net) ? ($net[$direction . '_rate'] ?? null) : null;
+            $value = $net[$direction . '_rate'] ?? null;
             if (is_numeric($value) && is_finite((float) $value) && $value >= 0 && $value <= 1e15) {
                 $sample[$direction] = (float) $value;
             }
+            $bytes = $net[$direction . '_bytes'] ?? null;
+            if ((is_int($bytes) || is_string($bytes)) && filter_var($bytes, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) !== false) {
+                $sample[$direction . '_bytes'] = (int) $bytes;
+            }
         }
+        // Never combine one direction with a counter from an earlier boot or a different Agent.
+        if (!isset($sample['rx_bytes'], $sample['tx_bytes'])) unset($sample['rx_bytes'], $sample['tx_bytes']);
         return $sample ? $sample + ['at' => $now, 'fresh_until' => $now + ($fast ? 15 : 90), 'valid_until' => $now + ($fast ? 60 : 300)] : null;
     }
 
