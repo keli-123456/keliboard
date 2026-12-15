@@ -125,6 +125,14 @@ final class MachineFailoverSourceAdmission
             $managed = app(MachineFailoverManagedDns::class);
             $binding = $managed->find($service->id);
             if ($legacy && $binding) throw new CloudException('rebind_dns_bound');
+            // An unowned A may have been saved since the machine was selected.
+            // Validate it in memory before editing; activation still needs a new review.
+            $first = MachineTemplateRebind::entry($service);
+            if ($edit && !$binding && !empty($first['rebind']['standalone_first'])) {
+                $snapshot = $this->registry->snapshot($service->id,$service->revision);
+                if (isset($snapshot['dns_sets']) && $this->registry->fingerprint($snapshot) !== $first['rebind']['context'])
+                    $service->pending_members = MachineTemplateRebind::prepareFirstInventory($service,$snapshot,$admin);
+            }
             $batch = MachineTemplateRebind::idleBatch($service,$admin,$binding?->id);
             if ($batch && $binding) $managed->submissionProof($service->id,$binding->id,$admin);
             if ($edit) {

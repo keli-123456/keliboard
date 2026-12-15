@@ -137,8 +137,10 @@ final class MachineTemplateRebind
         foreach ($batch as $item) {
             [$id,$member,$policy,$prior,$dns] = $item;
             $entry = self::stage($id,$member,$policy,$prior,$dns,$context,$admin);
-            if (isset($item[5]) && !empty($entry['rebind']['standalone_first']))
-                $entry = self::withInventory($entry,$context,$item[5]);
+            if (isset($item[5]) && !empty($entry['rebind']['standalone_first'])) {
+                $snapshot = app(MachineFailoverServiceRegistry::class)->snapshot($service->id,$service->revision);
+                $entry = self::withInventory($entry,$snapshot,$item[5]);
+            }
             $entries[] = $entry;
         }
         // Never re-sign a peer template as a rebind or lose it when advancing the anchor's DNS receipt.
@@ -208,34 +210,51 @@ final class MachineTemplateRebind
             || $context !== $proof['context'] || $proof['binding'] !== $binding) throw new CloudException('config_changed');
     }
 
-    private static function withInventory(array $entry, string $context, string $inventory): array
+    private static function withInventory(array $entry, array $snapshot, string $inventory): array
     {
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $set = app(MachineFailoverManagedDns::class)->oneA($snapshot,$entry['rebind']['member']);
+        if (!hash_equals($inventory,MachineFailoverHandoverEvidence::hash($set))) throw new CloudException('config_changed');
         unset($entry['rebind']['seal']);
-        $entry['rebind']['context'] = $context;
+        $entry['rebind']['context'] = $registry->fingerprint($snapshot);
+        unset($snapshot['dns_sets']);
+        $entry['rebind']['inventory_origin'] = ['set'=>$set['id'],'revision'=>$set['revision'],
+            'service_revision'=>$snapshot['service']['revision'],'context'=>$registry->fingerprint($snapshot)];
         $entry['rebind']['inventory_only'] = $inventory;
         $entry['rebind']['seal'] = self::seal($entry['rebind']);
         return $entry;
     }
 
-    // Only the addition of one unowned default A may be reviewed here. The original
-    // signed service must match exactly when that edit is removed. No DNS grant is issued.
-    public static function confirmFirstInventory(Service $service, array $snapshot, int $generation, int $admin, ?string $confirmation): ?array
+    // Saving a set increments both revisions together. Reconstruct the signed service
+    // before those edits, never accept an unrelated edit or infer DNS write access.
+    public static function prepareFirstInventory(Service $service, array $snapshot, int $admin): array
     {
         $entry = self::entry($service);
         $proof = $entry['rebind'] ?? [];
-        if (DB::transactionLevel() < 1 || empty($proof['standalone_first']) || isset($proof['inventory_only'])
+        if (DB::transactionLevel() < 1 || empty($proof['standalone_first'])
             || isset($snapshot['member_dns_scope']) || $service->revision < 2)
             throw new CloudException('config_changed');
         $set = app(MachineFailoverManagedDns::class)->oneA($snapshot,$proof['member']);
-        if ($set['revision'] !== 1) throw new CloudException('config_changed');
+        if (!is_int($set['revision']) || $set['revision'] < 1 || $set['revision'] >= $service->revision)
+            throw new CloudException('config_changed');
         $registry = app(MachineFailoverServiceRegistry::class);
         $before = $snapshot;
         unset($before['dns_sets']);
-        $before['service']['revision']--;
-        self::verify($proof,$admin,$registry->fingerprint($before),null);
+        if (isset($proof['inventory_only'])) {
+            self::verify($proof,$admin,$proof['context'],null);
+            $origin = $proof['inventory_origin'] ?? null;
+            if (!$origin || $origin['set'] !== $set['id'] || $origin['revision'] >= $set['revision']
+                || $service->revision - $origin['service_revision'] !== $set['revision'] - $origin['revision'])
+                throw new CloudException('config_changed');
+            $before['service']['revision'] = $origin['service_revision'];
+            if (!hash_equals($origin['context'],$registry->fingerprint($before))) throw new CloudException('config_changed');
+        } else {
+            $before['service']['revision'] -= $set['revision'];
+            self::verify($proof,$admin,$registry->fingerprint($before),null);
+        }
         self::assertPeerEditAllowed($service,$admin);
         $hash = $registry->fingerprint($snapshot);
-        $checked = self::withInventory($entry,$hash,MachineFailoverHandoverEvidence::hash($set));
+        $checked = self::withInventory($entry,$snapshot,MachineFailoverHandoverEvidence::hash($set));
         [$member,$policy] = self::review($service,$checked,$admin,null,$hash);
         app(MachineMemberBindingDns::class)->assertIdle($member);
         app(MachineInstanceOwnership::class)->assertExclusive($policy);
@@ -244,19 +263,33 @@ final class MachineTemplateRebind
             || DB::table('v2_machine_failover_execution')->where('service_id',$service->id)->where('status','running')->exists()
             || Task::where('machine_id',$policy->machine_id)->whereNotIn('status',['accepted','failed','cancelled'])->exists())
             throw new CloudException('task_active');
+        return [$checked,...self::pendingPeers($service)];
+    }
+
+    // One explicit decision for all as-yet unissued builds. Recovery of an existing
+    // task must keep its original identity, never synthesize another create.
+    public static function confirmBuilds(Service $service, array $snapshot, int $generation, int $admin,
+        ?string $binding, ?string $confirmation): ?array
+    {
+        $rows = array_values(array_filter($service->pending_members ?? [],
+            static fn ($row) => !isset($row['first_task_id']) && !isset($row['retry_after_task'])));
+        if (!$rows) {
+            if ($confirmation !== null) throw new CloudException('config_changed');
+            return null;
+        }
         $expires = $confirmation === null ? now()->timestamp + 120 : (int) explode('.', $confirmation, 2)[0];
-        $token = $expires.'.'.self::seal(['purpose'=>'first_inventory','admin'=>$admin,'generation'=>$generation,
-            'expires'=>$expires,'context'=>$hash,'pending'=>$service->pending_members]);
-        $peers = self::pendingPeers($service);
+        $token = $expires.'.'.self::seal(['purpose'=>'pending_builds','service'=>$service->id,'admin'=>$admin,
+            'generation'=>$generation,'binding'=>$binding,'expires'=>$expires,'pending'=>$service->pending_members,
+            'context'=>app(MachineFailoverServiceRegistry::class)->fingerprint($snapshot)]);
         if ($confirmation === null) {
-            return ['confirmation'=>$token,'hostname'=>$set['hostname'],'ttl'=>$set['ttl'],'machine_id'=>$member->machine_id,
+            $set = $snapshot['member_dns_scope']['saved_set'] ?? $snapshot['dns_sets'][0] ?? null;
+            return ['confirmation'=>$token,'hostname'=>$set['hostname'] ?? null,'ttl'=>$set['ttl'] ?? null,
+                'dns_mode'=>$binding ? 'managed' : ($set ? 'inventory' : 'none'),
+                'machine_id'=>$rows[0]['policy']['machine_id'],
                 'templates'=>array_map(static fn ($row) => array_intersect_key($row['policy'],
-                    array_flip(['name','provider','region','size','image','credential_group_id'])),[$entry,...$peers])];
+                    array_flip(['name','machine_id','provider','region','size','image','credential_group_id'])), $rows)];
         }
         if ($expires <= now()->timestamp || !hash_equals($token,$confirmation)) throw new CloudException('first_review_expired');
-        $service->pending_members = [$checked,...$peers];
-        $service->updated_by = $admin;
-        $service->save();
         return null;
     }
 

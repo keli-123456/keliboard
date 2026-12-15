@@ -25,8 +25,13 @@ final class MachineFailoverPendingSource
         $service = Service::query()->useWritePdo()->findOrFail($auto->service_id);
         $reason = null;
         $first = MachineTemplateRebind::entry($service);
-        foreach ($service->pending_members ?? [] as $row) {
-            if ($first && $row['id'] !== $first['id']) continue;
+        // The signed anchor owns the shared DNS transition. Ordinary templates,
+        // however, should never queue ahead of a readback or starve an untried peer.
+        $rows = $first ? [$first] : ($service->pending_members ?? []);
+        $rank = static fn ($row) => isset($row['first_task_id']) ? 0 : (isset($row['retry_after_task']) ? 2 : 1);
+        usort($rows, static fn ($a,$b) => $rank($a) <=> $rank($b));
+        foreach ($rows as $row) {
+            if ($reason === 'candidate_cleanup_unconfirmed' && !isset($row['first_task_id'])) break;
             $pin = ['service' => $service->id, 'service_revision' => $service->revision, 'generation' => (int) $auto->generation,
                 'admin' => (int) $auto->admin_id, 'id' => $row['id'], 'revision' => $row['revision'],
                 'template' => hash('sha256', MachineIntentJson::encode($row['policy']))];
@@ -49,7 +54,6 @@ final class MachineFailoverPendingSource
                     }
                     if ($task && in_array($task->status, Task::TERMINAL, true) && $task->status !== 'awaiting_acceptance')
                         throw new CloudException($task->reason ?: 'candidate_not_ready');
-                    $provision = app(MachineProvisionService::class);
                     if (!$task) {
                         $this->entry($pin);
                         $this->assertRetry($pin, $row);
@@ -61,16 +65,15 @@ final class MachineFailoverPendingSource
                         $catalog = app(MachineCloudCatalog::class);
                         $fresh = $catalog->read($policy->credential_group_id, $policy->provider);
                         $catalog->validate($row['policy'] + ['catalog_fingerprint' => $fresh['fingerprint']]);
-                        $plan = $choice
-                            + $policy->only(['machine_id', 'slot', 'region', 'size', 'image', 'monthly_limit_usd'])
-                            + ['panel_origin' => app(ProvisionBootstrap::class)->configuredOrigin(), 'authorized_keys' => []];
-                        $id = $provision->queuePendingSource($plan, $pin)['id'];
-                        $task = Task::query()->findOrFail($id);
+                        $task = $this->reserveCandidate($policy, $pin, $choice);
                     }
                     $this->progress($task, $pin);
                 });
+            } catch (\Illuminate\Contracts\Cache\LockTimeoutException) {
+                $reason ??= 'task_active';
             } catch (CloudException $error) {
                 $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
+                if ($error->getMessage() === 'candidate_cleanup_unconfirmed') $reason = 'candidate_cleanup_unconfirmed';
             }
         }
         return $reason;
@@ -148,6 +151,21 @@ final class MachineFailoverPendingSource
         MachineFailoverOperatorPermit::pending($pin, fn () => $this->progress($task, $pin));
     }
 
+    // Authorization, failure evidence and credential selection belong to the caller.
+    // Never mint a fresh request key for an ambiguous provider response.
+    public function reserveCandidate(Policy $policy, array $pin, array $choice, ?Task $prior = null): Task
+    {
+        if (MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true)
+            throw new CloudException('initial_source_not_authorized');
+        if ($prior && (!MachineFailoverChildReplacement::is($pin) || !MachineManualCredentialRetry::proven($prior)
+            || !MachineIntentJson::same($prior->payload['pending_source'] ?? [], $pin)))
+            throw new CloudException('original_intent_only');
+        $plan = $choice + $policy->only(['machine_id','slot','region','size','image','monthly_limit_usd'])
+            + ['panel_origin'=>app(ProvisionBootstrap::class)->configuredOrigin(),'authorized_keys'=>[]];
+        $id = app(MachineProvisionService::class)->queuePendingSource($plan,$pin,$prior?->id)['id'];
+        return Task::query()->useWritePdo()->findOrFail($id);
+    }
+
     public function progress(Task $task, array $pin): void
     {
         if (MachineFailoverOperatorPermit::current()?->allowsPending($pin) !== true) throw new CloudException('initial_source_not_authorized');
@@ -170,15 +188,21 @@ final class MachineFailoverPendingSource
     /** Enroll one already accepted first instance. No scan, cloud, queue or DNS side effects. */
     public function enrollUntouched(object $auto): void
     {
+        $incomplete = false;
         $rows = MachineFailoverMember::query()->where('service_id',$auto->service_id)->where('enabled',false)
             ->whereNull('auto_joined_at')->whereColumn('updated_at','created_at')->where('policy_revision',1)
             ->whereIn('policy_id',Policy::query()->select('id')->where('slot','like',self::SLOT_PREFIX.'%'))->get();
         foreach ($rows as $member) {
             $instance = MachineOwnedInstance::query()->where('active_policy_id',$member->policy_id)->where('status','active')->first();
             $task = $instance ? Task::query()->find($instance->task_id) : null;
-            if ($task && $task->external_id && ($task->payload['pending_source']['service_revision'] ?? null) === (int)$auto->service_revision)
+            if (!$task || !$task->external_id || ($task->payload['pending_source']['service_revision'] ?? null) !== (int)$auto->service_revision) continue;
+            try {
                 $this->joinAccepted($member->service_id,$member->id,$task->id,$task->external_id,(int)$auto->generation,true);
+            } catch (CloudException|\Illuminate\Contracts\Cache\LockTimeoutException) {
+                $incomplete = true;
+            }
         }
+        if ($incomplete) throw new CloudException('member_enrollment_unverified');
     }
 
     public function joinAccepted(int $service, int $memberId, string $taskId, string $external, int $generation, bool $naturalScan = false): void
@@ -264,6 +288,23 @@ final class MachineFailoverPendingSource
         return count($ids) - $free;
     }
 
+    // Reserve and dispatch both run under the service row lock. Read current rows
+    // even under REPEATABLE READ and exclude only this already-bound candidate.
+    public static function assertCapacity(Service $svc, Task $task, array $pin): void
+    {
+        app(MachineCandidateRetry::class)->assertCleanupClear($svc->id);
+        $member = MachineFailoverChildReplacement::is($pin) ? $pin['member'] : null;
+        $run = MachineManualChildReplacement::is($pin) ? $pin['execution'] : null;
+        $pending = self::occupied($svc,$member === null ? $task->id : null);
+        $rotations = Schema::hasColumn('v2_machine_failover_member','auto_task_id')
+            ? MachineFailoverMember::query()->where('service_id',$svc->id)->whereNotNull('auto_task_id')
+                ->when($member,fn ($q) => $q->where('id','!=',$member))->lockForUpdate()->get(['id'])->count() : 0;
+        if ($pending + $rotations >= $svc->max_parallel || (Schema::hasTable('v2_machine_failover_execution')
+            && MachineFailoverExecution::query()->where('service_id',$svc->id)->where('status','running')
+                ->when($run,fn ($q) => $q->where('id','!=',$run))->lockForUpdate()->first(['id'])))
+            throw new CloudException('task_active');
+    }
+
     public function assertTask(Task $task, array $pin, bool $bind = false, bool $lock = false): void
     {
         if (MachineFailoverChildReplacement::is($pin)) {
@@ -291,13 +332,7 @@ final class MachineFailoverPendingSource
                 app(MachineInstanceOwnership::class)->assertExclusive($policy);
             }
             $this->assertRetry($pin,$row);
-            app(MachineCandidateRetry::class)->assertCleanupClear($svc->id);
-            $others = self::occupied($svc,$task->id);
-            $rotations = Schema::hasColumn('v2_machine_failover_member','auto_task_id')
-                ? MachineFailoverMember::query()->where('service_id',$svc->id)->whereNotNull('auto_task_id')->count() : 0;
-            if ($rotations + $others >= $svc->max_parallel
-                || (Schema::hasTable('v2_machine_failover_execution') && MachineFailoverExecution::query()
-                    ->where('service_id', $svc->id)->where('status', 'running')->exists())) throw new CloudException('task_active');
+            self::assertCapacity($svc,$task,$pin);
         }
         if ($bind) {
             $rows = $svc->pending_members;

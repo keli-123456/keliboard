@@ -183,7 +183,7 @@ final class MachineFailoverOperatorFailureJournalTest extends TestCase
 
         $journal = new Journal($this->path);
         $command = new WorkMachineFailoverOperator(); $command->setLaravel($app);
-        try { self::assertSame(0, (new ReflectionMethod($command, 'runWorker'))->invoke($command, $journal)); }
+        try { self::assertSame(0, (new ReflectionMethod($command, 'runWorker'))->invoke($command, $journal, null, null)); }
         finally { $journal->close(); }
         self::assertSame(0, $legacy);
         self::assertSame($original, $app['events']);

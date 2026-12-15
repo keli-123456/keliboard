@@ -368,9 +368,12 @@ class MachineProviderGroupsTest extends TestCase
     }
 
     public static function firstScans(): array { return [['lost_receipt'], ['disabled_during_preflight'], ['lost_lock'], ['ready'], ['receipt_review'], ['member_a_set'],
+        'waiting sibling and unavailable source do not suppress a new child'=>['blocked_peer'],
+        'locked source observation does not suppress a new child'=>['locked_source'],
         'first member resumes after a preflight 422'=>['first_preflight_422'],
         'first member never rotates after a create 422'=>['first_create_422'],
         'first failure confirmed while disabled then retry'=>['first_cleanup'],
+        'fresh first build gets the released slot before a retry'=>['first_cleanup_peer'],
         'pool_planned_inherited_cleanup'=>['member_a_set',false,false,true,true,'aliyun',false,true],
         'admin stops child during cleanup'=>['member_a_set',false,false,true,true,'aliyun',false,true,true],
         'automatic child cleanup before yielding to sibling'=>['member_a_set',true,false,false,false,'aliyun',false,true],
@@ -441,12 +444,21 @@ class MachineProviderGroupsTest extends TestCase
         $request = ['service_id' => $sid, 'expected_revision' => $a['revision'], 'mode' => 'template',
             'policy' => array_replace($this->input($this->catalog('digitalocean')), ['isolation_confirmed' => false, 'name' => '1231'])];
         if ($scenario === 'member_a_set') $request['policy']['create_ipv6'] = $manual;
-        if ($scenario === 'first_cleanup') {
+        if (str_starts_with($scenario, 'first_cleanup')) {
             $request['policy']['daily_limit'] = 3;
             config(['app.key'=>str_repeat('z',32)]);
         }
         if ($cleanup || $retryCredential || $scenario === 'first_preflight_422') $request['policy']['daily_limit'] = 1;
         $child = $registry->addSourceMember($request, $this->admin->id, true)['pending_members'][0];
+        if ($scenario === 'blocked_peer') {
+            $waiting = $child;
+            $waiting['id'] = (string)\Illuminate\Support\Str::uuid();
+            $waiting['policy']['name'] = 'waiting';
+            $waiting['policy']['credential_group_id'] = 99999;
+            $svc = \App\Models\MachineFailoverService::findOrFail($sid);
+            $svc->pending_members = [$waiting,$child];
+            $svc->save();
+        }
         foreach (['2026_11_06_050000_create_machine_acceptance_tables', '2026_06_12_000002_create_v2_server_machine_release_table',
             '2026_07_14_000001_add_binary_sha256_to_server_machine_release'] as $name)
             (require base_path("database/migrations/$name.php"))->up();
@@ -464,8 +476,10 @@ class MachineProviderGroupsTest extends TestCase
         $auto->update(['enabled' => true, 'generation' => 1, 'service_revision' => $a['revision'], 'context_hash' => $registry->fingerprint($scope)]);
         $observer = $this->createMock(MachineFailoverObserver::class);
         $checked = []; $failedChild = null;
-        $observer->method('latestRegistered')->willReturnCallback(function ($id) use (&$checked, &$failedChild) {
+        $observer->method('latestRegistered')->willReturnCallback(function ($id) use (&$checked, &$failedChild, $scenario) {
             $checked[] = $id;
+            if ($scenario === 'blocked_peer') throw new CloudException('source_identity_unverified');
+            if ($scenario === 'locked_source') throw new \Illuminate\Contracts\Cache\LockTimeoutException();
             return ['state' => $id === $failedChild ? 'failed' : 'healthy', 'threshold_reached' => $id === $failedChild];
         });
         app()->instance(MachineFailoverObserver::class, $observer);
@@ -504,6 +518,20 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame($release->id, Task::query()->sole()->payload['agent_release']['id']);
         $task = Task::query()->sole();
         self::assertSame($child['id'], $task->payload['pending_source']['id']);
+        if ($scenario === 'locked_source') {
+            self::assertSame('task_active', (clone $auto)->value('blocker'));
+            $tick(); $tick();
+            self::assertSame(1,$seen);
+            self::assertSame($task->id,Task::query()->sole()->id);
+            return;
+        }
+        if ($scenario === 'blocked_peer') {
+            self::assertSame('source_identity_unverified',(clone $auto)->value('blocker'));
+            [$left,$right] = $svc->refresh()->pending_members;
+            self::assertSame($waiting,$left);
+            self::assertSame($task->id,$right['first_task_id']);
+            self::assertSame(1,$seen);
+        }
         if (in_array($scenario,['first_preflight_422','first_create_422'],true)) {
             $posted = $scenario === 'first_create_422';
             self::assertSame($posted, $task->dispatched_at !== null);
@@ -571,8 +599,8 @@ class MachineProviderGroupsTest extends TestCase
             'report_streak' => ['at' => [$now-10,$now-5,$now], 'uptime'=>100, 'ipv4' => $ip]];
         $inventory = $this->createMock(MachineAddressInventory::class);
         app()->instance(MachineAddressInventory::class, $inventory);
-        if ($scenario === 'first_cleanup') {
-            $this->firstFailure($task,$report,$remote,$inventory,$tick,$auto,$sid);
+        if (str_starts_with($scenario, 'first_cleanup')) {
+            $this->firstFailure($task,$report,$remote,$inventory,$tick,$auto,$sid,$scenario === 'first_cleanup_peer');
             self::assertSame(2,$seen);
             self::assertSame($oldOwned,$owned->fresh()->getRawOriginal());
             self::assertSame($original,$resource->fresh()->getRawOriginal());
@@ -727,7 +755,7 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame(0, DB::table('v2_machine_owned_dns')->count()); Bus::assertNotDispatched(\App\Jobs\MachineProvisionJob::class);
     }
 
-    private function firstFailure(Task $task,array $report,array $remote,$inventory,callable $tick,$auto,int $sid): void
+    private function firstFailure(Task $task,array $report,array $remote,$inventory,callable $tick,$auto,int $sid,bool $freshPeer): void
     {
         $this->bindTestSettings(['app_url'=>'https://panel.example.test','server_entry_probe_enable'=>true,
             'server_entry_probe_interval'=>5,'server_entry_probe_targets'=>['1.1.1.1','9.9.9.9']]);
@@ -805,6 +833,21 @@ class MachineProviderGroupsTest extends TestCase
             self::assertSame('candidate_cleanup_unconfirmed', DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid)->first()->blocker);
             self::assertArrayNotHasKey('first_task_id', $pending());
         } finally { DB::rollBack(); }
+        if ($freshPeer) {
+            $service = \App\Models\MachineFailoverService::findOrFail($sid);
+            $retry = $pending();
+            $peer = ['id'=>(string)\Illuminate\Support\Str::uuid(), 'revision'=>1,
+                'policy'=>['name'=>'fresh-sibling'] + $retry['policy']];
+            $service->update(['pending_members'=>[$retry,$peer]]);
+            self::assertSame(1,$service->max_parallel);
+            $tick(3); $tick(3);
+            [$waiting,$issued] = $service->refresh()->pending_members;
+            self::assertSame($retry,$waiting);
+            self::assertNotEmpty($issued['first_task_id'] ?? null,(string)$auto->value('blocker'));
+            self::assertSame($peer['id'], Task::findOrFail($issued['first_task_id'])->payload['pending_source']['id']);
+            self::assertSame(1,Task::where('slot',$task->slot)->count());
+            return;
+        }
         $tick(3); $tick(3);
         self::assertNotEmpty($pending()['first_task_id'] ?? null,(string)$auto->value('blocker'));
         self::assertNotSame($task->id,$pending()['first_task_id']);
@@ -1559,7 +1602,16 @@ class MachineProviderGroupsTest extends TestCase
                 $op->continuePlanned($auto->first(),[['id'=>$member->id]]);
                 self::assertSame(1,\App\Models\MachineFailoverExecution::count());
                 $clock->at++;
-                $op->continuePlanned($auto->first(),[['id'=>$member->id]]);
+                // A failed peer with no usable credential cannot monopolize the scan.
+                // Resume the selected member through the real service tick, not a direct retry.
+                $siblingWaiting = true;
+                $shadow = $this->createMock(\App\Services\ServerMachine\Cloud\MachineFailoverShadow::class);
+                $shadow->expects(self::once())->method('report')->willReturn(['members'=>[[
+                    'policy_id'=>$sibling->policy_id,'decision'=>'blocked','blockers'=>['waiting_for_credential'],
+                ]]]);
+                app()->instance(\App\Services\ServerMachine\Cloud\MachineFailoverShadow::class,$shadow);
+                $execute((int)$auto->value('generation'));
+                self::assertSame('waiting_for_credential',$auto->value('blocker'));
                 self::assertSame(2,\App\Models\MachineFailoverExecution::count());
                 self::assertSame(1,$creates);
                 $next = Bus::dispatched(\App\Jobs\MachineFailoverOperatorRunJob::class)->last();

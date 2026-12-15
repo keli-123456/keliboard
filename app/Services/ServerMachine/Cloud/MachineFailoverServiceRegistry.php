@@ -93,7 +93,7 @@ class MachineFailoverServiceRegistry
             $automatic = MachineFailoverServiceAuto::present($scan, $timing);
             $diagnose = $automatic['enabled'] && $scan->service_revision === $service->revision
                 && in_array($automatic['blocker'], ['credential_group_exhausted', 'waiting_for_credential'], true);
-            $view = $this->present($service, $timing && $service->id === $monitorService, $diagnose);
+            $view = $this->present($service, $timing && $service->id === $monitorService, $diagnose, $managed->has($service->id));
             foreach ($view['members'] as $i => $member) {
                 if ($automatic['enabled'] || $scan?->scan_ticket || ($view['latest_run']['status'] ?? '') === 'running')
                     unset($view['members'][$i]['switch_template_available'], $view['members'][$i]['legacy_template_required']);
@@ -124,7 +124,7 @@ class MachineFailoverServiceRegistry
             ->join('v2_machine_failover_observation as last_sample', 'last_sample.id', '=', 'samples.latest_id')
             ->where('last_sample.valid_until', '<', now()->timestamp)->pluck('samples.service_id')->flip()->all();
     }
-    public function present(Service $service, bool $monitor = false, bool $diagnoseCredentials = false): array
+    public function present(Service $service, bool $monitor = false, bool $diagnoseCredentials = false, bool $managedDns = false): array
     {
         $members = Member::query()->where('service_id', $service->id)->orderBy('priority')->orderBy('id')->get();
         $policies = Policy::query()->whereIn('id', $members->pluck('policy_id'))->get()->keyBy('id');
@@ -164,7 +164,8 @@ class MachineFailoverServiceRegistry
             ];
         }
         if ($building) $view['pending_members'] = array_values(array_filter($view['pending_members'], fn($e) => !isset($e['rebind']))) ?: null;
-        $idleBatch = $building && !$firstIds && !array_column($service->pending_members, 'retry_after_task') && $paused->isEmpty()
+        $idleBatch = ($building || ($managedDns && $dnsCount === 1)) && !$firstIds
+            && !array_column($service->pending_members ?? [], 'retry_after_task') && $paused->isEmpty()
             && !in_array(false,array_column($building,'first_template_editable'),true);
         return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => $dnsCount ?? 0,

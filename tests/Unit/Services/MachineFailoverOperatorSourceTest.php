@@ -699,6 +699,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             $disabledState = (array) $switch()->sole();
             $enable = fn (?string $token=null) => $auto->configure($sid,$service->revision,0,true,$admin,$token);
             $review = $enable()['first_review'];
+            self::assertSame('inventory',$review['dns_mode']);
             self::assertSame(['sg.example.test',1,22],[$review['hostname'],$review['ttl'],$review['machine_id']]);
             self::assertSame([$entry['policy']['name'],'sg2'],array_column($review['templates'],'name'));
             self::assertSame([$entry,$peer],$service->refresh()->pending_members);
@@ -708,6 +709,18 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 catch (CloudException $e) { self::assertSame($reason,$e->getMessage()); }
             };
             $token = $review['confirmation'];
+            // A second save of this DNS set should refresh the preview, not inherit
+            // the old token or require another machine rebind.
+            $set->update(['ttl'=>60,'revision'=>2]);
+            $service->increment('revision');
+            $second = $enable()['first_review'];
+            self::assertSame(60,$second['ttl']);
+            $rejectChange('first_review_expired',$token);
+            $service->increment('revision');
+            $rejectChange('config_changed',$second['confirmation']);
+            $service->decrement('revision',2);
+            $set->update(['ttl'=>1,'revision'=>1]);
+            $rejectChange('first_review_expired',$second['confirmation']);
             $rejectChange('first_review_expired','1000000000.'.str_repeat('a',64));
             $credentials = DB::table('v2_machine_dns_credential')->where('id',99);
             $credentials->update(['revision'=>2]);
@@ -729,6 +742,20 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             $service->update(['attempt_limit'=>$service->attempt_limit-1]);
             self::assertSame($disabledState,(array)$switch()->sole());
             self::assertSame([$entry,$peer],$service->refresh()->pending_members);
+            // Editing a staged machine after a DNS save is still a draft, not
+            // permission for the old preview or for a DNS publication.
+            $save(['mode'=>'edit_rebind_template','policy_id'=>$entry['rebind']['policy'],
+                'policy_revision'=>$entry['revision'],'expected_revision'=>$service->revision]);
+            $service->refresh();
+            $rejectChange('first_review_expired',$token);
+            $fresh = $enable()['first_review'];
+            $set->update(['ttl'=>60,'revision'=>2]);
+            $service->increment('revision');
+            $rejectChange('first_review_expired',$fresh['confirmation']);
+            $preview = $enable()['first_review'];
+            self::assertSame(60,$preview['ttl']);
+            self::assertSame($disabledState,(array)$switch()->sole());
+            $token = $preview['confirmation'];
             self::assertTrue($enable($token)['enabled']);
             $rejectChange('config_changed',$token);
             [$entry,$after] = $service->refresh()->pending_members;
@@ -739,7 +766,13 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             self::assertSame($tasks,MachineProvisionTask::count());
             Bus::assertNothingDispatched();
         }
-        if (!$peer) $auto->configure($sid,$service->revision,0,true,$admin);
+        if (!$peer) {
+            $review = $auto->configure($sid,$service->revision,0,true,$admin)['first_review'];
+            self::assertSame('none',$review['dns_mode']);
+            self::assertSame([22],array_column($review['templates'],'machine_id'));
+            self::assertSame($tasks,MachineProvisionTask::count());
+            self::assertTrue($auto->configure($sid,$service->revision,0,true,$admin,$review['confirmation'])['enabled']);
+        }
         $automation=DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->sole();
         $reports->pin=22;
         self::assertSame('machine_in_use',$scan->invoke($auto,$automation));
@@ -873,6 +906,10 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             $change=$fields+$change; $action=$fields+$action;
         }
         $apply = fn($input)=>$registry->addSourceMember($input,$admin,true);
+        if ($template) {
+            $present=$registry->present(\App\Models\MachineFailoverService::findOrFail($sid),managedDns:true);
+            self::assertTrue($present['members'][$offset/2]['switch_template_available']);
+        }
         $apply(['mode'=>'unbind']+$action);
         $auto = app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto::class);
         try { $auto->configure($sid,$rev,2,true,$admin); self::fail('Unbound source cannot resume'); }
@@ -1015,7 +1052,12 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             self::assertSame([],$writes);
             Bus::assertNothingDispatched();
             \Illuminate\Support\Facades\Cache::put(\App\Services\ServerMachine\Cloud\MachineFailoverQueue::OPERATOR_HEARTBEAT,str_repeat('b',32),60);
-            $auto->configure($sid,$rev+1,2,true,$admin);
+            $review = $auto->configure($sid,$rev+1,2,true,$admin)['first_review'];
+            self::assertSame('managed',$review['dns_mode']);
+            self::assertCount($pair ? 3 : 1,$review['templates']);
+            self::assertSame([],$writes);
+            self::assertFalse((bool)DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->value('enabled'));
+            self::assertTrue($auto->configure($sid,$rev+1,2,true,$admin,$review['confirmation'])['enabled']);
             $automation=DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->first();
             $service=\App\Models\MachineFailoverService::findOrFail($sid);
             $entry=$service->pending_members[0];
@@ -1064,13 +1106,25 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             }
             try { MachineTemplateRebind::publish($owner,$automation); self::fail('Disabled service'); }
             catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
-            $auto->configure($sid,$rev+1,$automation->generation+1,true,$admin);
+            $resumed=$auto->configure($sid,$rev+1,$automation->generation+1,true,$admin);
+            if ($pair) $resumed=$auto->configure($sid,$rev+1,$automation->generation+1,true,$admin,$resumed['first_review']['confirmation']);
+            self::assertTrue($resumed['enabled']);
             try { MachineTemplateRebind::publish($owner,$automation); self::fail('Expired switch generation'); }
             catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
             $automation=$state->first();
             $rows[$offset+1]['marker']='foreign';
             try { MachineTemplateRebind::publish($owner,$automation); self::fail('Foreign AAAA'); }
             catch (CloudException $e) { self::assertSame('ipv6_ownership_unconfirmed',$e->getMessage()); }
+            if (!$pair) {
+                $observer = $this->createMock(MachineFailoverObserver::class);
+                $other = $offset ? $anchor : $peer;
+                $observer->expects(self::once())->method('latestRegistered')->with($other->policy_id)->willReturn([]);
+                app()->instance(MachineFailoverObserver::class,$observer);
+                $scan = new \ReflectionMethod($auto,'scan');
+                self::assertSame('ipv6_ownership_unconfirmed',$scan->invoke($auto,$automation));
+                self::assertSame($count+1,MachineProvisionTask::count());
+                app()->forgetInstance(MachineFailoverObserver::class);
+            }
             self::assertSame([],$writes);
             $rows=$before;
             try { MachineTemplateRebind::publish($owner,$automation); self::fail('Lost reply'); }

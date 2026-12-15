@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Services\ServerMachine\Cloud;
 
-use App\Models\MachineFailoverExecution;
 use App\Models\MachineFailoverMember as Member;
 use App\Models\MachineFailoverObservation as Observation;
 use App\Models\MachineFailoverPolicy as Policy;
@@ -96,11 +95,7 @@ final class MachineFailoverChildReplacement
                     }
                     throw $error;
                 }
-                $plan = $choice
-                    + $policy->only(['machine_id','slot','region','size','image','monthly_limit_usd'])
-                    + ['panel_origin' => app(ProvisionBootstrap::class)->configuredOrigin(), 'authorized_keys' => []];
-                $id = app(MachineProvisionService::class)->queuePendingSource($plan, $pin, $task?->id)['id'];
-                $task = Task::query()->findOrFail($id);
+                $task = app(MachineFailoverPendingSource::class)->reserveCandidate($policy,$pin,$choice,$task);
             }
             app(MachineFailoverPendingSource::class)->progress($task, $pin);
         });
@@ -344,7 +339,7 @@ final class MachineFailoverChildReplacement
             || !MachineIntentJson::same(array_intersect_key($plan, $policy->only(['provider','region','size','image'])), $policy->only(['provider','region','size','image'])))
             throw new CloudException('initial_source_scope_changed');
         if ($bind || ($lock && !$task->dispatched_at)) {
-            app(MachineCandidateRetry::class)->assertCleanupClear($svc->id);
+            MachineFailoverPendingSource::assertCapacity($svc,$task,$pin);
             $manual = MachineManualChildReplacement::is($pin);
             if ($bind && !$manual && !isset($task->payload['auto_child_previous'])
                 && ($member->credential_wait_task_id || isset($pin['credential_resume_after']))) {
@@ -361,13 +356,6 @@ final class MachineFailoverChildReplacement
             $ownership = app(MachineInstanceOwnership::class);
             $ownership->assertExclusive($policy);
             if (!$manual && app(MachineProvisionLimits::class)->memberDailyLimitBlocksReplacement($policy,$task->id)) throw new CloudException('daily_budget_reached');
-            // Current reads after taking the service lock, even under MySQL REPEATABLE READ.
-            $others = Member::query()->where('service_id',$svc->id)->where('id','!=',$member->id)
-                ->whereNotNull('auto_task_id')->lockForUpdate()->get(['id'])->count();
-            $pending = MachineFailoverPendingSource::occupied($svc);
-            if ($others + $pending >= $svc->max_parallel || (Schema::hasTable('v2_machine_failover_execution')
-                && MachineFailoverExecution::query()->where('service_id',$svc->id)->where('status','running')
-                    ->when($manual, fn ($q) => $q->where('id','!=',$pin['execution']))->lockForUpdate()->first(['id']))) throw new CloudException('task_active');
         }
         if ($bind) {
             if (MachineManualChildReplacement::is($pin)) app(MachineManualChildReplacement::class)->bindTask($pin,$task);

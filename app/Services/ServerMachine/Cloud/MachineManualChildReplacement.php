@@ -215,10 +215,8 @@ final class MachineManualChildReplacement
                 fn () => MachineFailoverOperatorPermit::pending($pin,function () use ($pin,$task,$step,$run) {
                 if (!$task || MachineManualCredentialRetry::proven($task)) {
                     [$p] = app(MachineFailoverChildReplacement::class)->scope($pin);
-                    $plan = ($task ? $this->retryChoice($pin,$task) : app(MachineFailoverCredentials::class)->selection($p,manualPreview:true))
-                        + $p->only(['machine_id','slot','region','size','image','monthly_limit_usd'])
-                        + ['panel_origin'=>app(ProvisionBootstrap::class)->configuredOrigin(),'authorized_keys'=>[]];
-                    $task = Task::query()->findOrFail(app(MachineProvisionService::class)->queuePendingSource($plan,$pin,$task?->id)['id']);
+                    $choice = $task ? $this->retryChoice($pin,$task) : app(MachineFailoverCredentials::class)->selection($p,manualPreview:true);
+                    $task = app(MachineFailoverPendingSource::class)->reserveCandidate($p,$pin,$choice,$task);
                 }
                 if (in_array($task->status,['failed','cancelled','needs_review'],true)) throw new CloudException('candidate_not_ready');
                 app(MachineFailoverPendingSource::class)->progress($task,$pin);
