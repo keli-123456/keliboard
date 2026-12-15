@@ -12,7 +12,6 @@ use App\Models\MachineFailoverPolicy as Policy;
 use App\Models\MachineOwnedInstance as Instance;
 use App\Services\ServerMachine\Dns\DnsProviderClient;
 use App\Services\ServerMachine\MachineEntryProbe;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -164,8 +163,8 @@ final class MachineMemberIpv6Sync
 
     public function locked(DnsSet $set, callable $work): mixed
     {
-        return $this->services->locked(fn () => Cache::lock('machine-dns:hostname:'.hash('sha256',$set->hostname),120)->block(2,
-            fn () => Cache::lock('machine-dns:credential:'.$set->credential_id,120)->block(2, function () use ($set,$work) {
+        return $this->services->locked(fn () => MachineFailoverDnsRegistry::hostnameLock($set->hostname)->block(2,
+            fn () => MachineFailoverDnsRegistry::credentialLock($set->credential_id)->block(2, function () use ($set,$work) {
                 $fresh = DnsSet::query()->useWritePdo()->findOrFail($set->id);
                 if (self::scope($set) !== self::scope($fresh)) throw new CloudException('config_changed');
                 return $work($fresh);
@@ -185,6 +184,7 @@ final class MachineMemberIpv6Sync
         $this->services->actor($admin);
         $set = DnsSet::query()->where('service_id',$service)->findOrFail($id);
         return $this->locked($set,function ($set) use ($admin,$service,$revision,$setRevision,$generation,$enable,$confirmation) {
+            if (MachineDnsEnrollmentSync::pending($service)) throw new CloudException('dns_enrollment_pending');
             MachineManagedDnsTtl::assertSettled($set->id);
             $this->services->actor($admin);
             app(MachineFailoverDnsRegistry::class)->service($service,$revision);
@@ -237,6 +237,7 @@ final class MachineMemberIpv6Sync
         $set = DnsSet::query()->useWritePdo()->find($id);
         if (!$set) return;
         $this->locked($set,function ($set) use ($id,$generation) {
+            if (MachineDnsEnrollmentSync::pending($set->service_id)) return;
             $s = self::settings($id)->first();
             if (!$s || (int)$s->generation !== $generation) return;
             $state = self::settings($id)->where('generation',$generation);

@@ -52,14 +52,18 @@ class MachineFailoverDnsRegistry
             'members' => [], 'credentials' => [], 'sets' => [], 'scenarios' => MachineFailoverDnsSimulation::SCENARIOS];
         $row = $this->service($service, $revision);
         $managed = app(MachineFailoverManagedDns::class)->find($service);
+        $pending = MachineDnsEnrollmentSync::pending($service);
         return self::CLOSED + ['available' => true, 'service_id' => $row->id, 'service_revision' => $row->revision,
             'members' => Member::query()->where('service_id', $service)->orderBy('priority')->orderBy('id')->get()->toArray(),
             'credentials' => MachineDnsCredential::query()->whereIn('provider', ['cloudflare', 'aliyun'])->orderBy('id')
                 ->limit(100)->get(['id', 'name', 'provider', 'revision'])->toArray(),
-            'sets' => DnsSet::query()->where('service_id', $service)->orderBy('id')->get()->map(function ($set) use ($managed) {
+            'sets' => DnsSet::query()->where('service_id', $service)->orderBy('id')->get()->map(function ($set) use ($managed,$pending) {
                 $view = $this->present($set);
                 $extra = array_diff(MachineMemberAInspection::memberIds($set), array_column($view['slots'], 'member_id'));
                 return $view + ['managed' => ($managed?->payload['pin']['set_id'] ?? null) === $set->id,
+                    'enrollment_pending'=>($pending?->payload['pin']['set_id'] ?? null)===$set->id,
+                    'enrollment_unconfirmed'=>($pending?->payload['pin']['set_id'] ?? null)===$set->id
+                        && isset($pending->payload['enrollment']['sending']),
                     'publication_member_ids' => array_values($extra), 'ipv6_sync' => MachineMemberIpv6Sync::view($set)];
             })->all(),
             'inspection_available' => true, 'ttl_policy_available' => true, 'propagation_available' => true, 'scenarios' => MachineFailoverDnsSimulation::SCENARIOS];
@@ -225,6 +229,7 @@ class MachineFailoverDnsRegistry
     }
     private function idle(int $service): void
     {
+        MachineDnsEnrollmentSync::invalidateUnsent($service);
         foreach (['run', 'execution', 'dns_run'] as $table) if (Schema::hasTable('v2_machine_failover_' . $table)
             && DB::table('v2_machine_failover_' . $table)->where('service_id', $service)->where('status', 'running')->exists()) throw new CloudException('run_active');
     }

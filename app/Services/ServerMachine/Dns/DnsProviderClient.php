@@ -97,7 +97,7 @@ class DnsProviderClient
     }
 
     public function entryDomainWrite(MachineDnsCredential $credential,array $set,array $action,
-        \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $publisher): string
+        \App\Services\ServerMachine\Cloud\MachineEntryDomainChange|\App\Services\ServerMachine\Cloud\MachineDnsEnrollmentSync $publisher): string
     {
         $publisher->consume($credential,$set,$action);
         return $this->writeRecordSet($credential,$set,$action,$action['before']['id'] ?? null,verifiedWithdrawal:true,adopt:$action['kind']==='update');

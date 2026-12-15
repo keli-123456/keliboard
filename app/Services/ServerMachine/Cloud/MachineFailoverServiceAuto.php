@@ -132,7 +132,11 @@ final class MachineFailoverServiceAuto
                         throw new CloudException('managed_dns_scope_changed');
                 } elseif (!$binding && ($first['rebind']['standalone_first'] ?? false))
                     MachineTemplateRebind::review($current,$first,$admin,null,$hash);
-                else $this->replacementAuthority($snapshot, $admin, $binding?->id, initiating: true);
+                elseif ($enrollment=MachineDnsEnrollmentSync::pending($service)) {
+                    if ($binding || $enrollment->admin_id!==$admin || $enrollment->service_revision!==$revision
+                        || $enrollment->payload['enrollment']['previous_hash']!==$hash)
+                        throw new CloudException('managed_dns_scope_changed');
+                } else $this->replacementAuthority($snapshot, $admin, $binding?->id, initiating: true);
                 $review = MachineTemplateRebind::confirmBuilds($current,$snapshot,$generation,$admin,$binding?->id,$firstConfirmation);
                 if ($review !== null) return ['first_review'=>$review];
                 if ($inventory !== null) {
@@ -224,6 +228,11 @@ final class MachineFailoverServiceAuto
             MachineFailoverOperatorPermit::requireEnabled();
             $this->registry->actor((int) $row->admin_id);
             if ($this->running($service)) return 'run_active';
+            if ($enrollment=MachineDnsEnrollmentSync::pending($service)) {
+                try { return app(MachineDnsEnrollmentSync::class)->check($enrollment,$row); }
+                catch (\App\Services\ServerMachine\Dns\DnsException $error) { return self::reason($error); }
+                catch (\Illuminate\Contracts\Cache\LockTimeoutException) { return 'dns_writer_busy'; }
+            }
             // Dedicated workers receive service ticks even after a stop has cancelled the run ticket.
             // Spend this tick on readback only, including the tick that releases the slot.
             if (Schema::hasTable(MachineFailoverHandoverGrant::TABLE) && Schema::hasTable('v2_machine_failover_runtime')) {

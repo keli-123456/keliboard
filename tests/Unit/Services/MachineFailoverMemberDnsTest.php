@@ -55,6 +55,26 @@ class MachineFailoverMemberDnsTest extends TestCase
             MachineFailoverHandoverEvidence::hash(Publisher::scope($this->pin)),$this->credential,$this->set,$this->pin,'1.1.1.1',$requiredRecordId,$inherited);
     }
 
+    public function test_record_set_enrollment_preserves_protected_records_and_rejects_ambiguous_assignments(): void
+    {
+        $target=['9:A'=>['member'=>9,'type'=>'A','ip'=>'8.8.8.8']];
+        $host=$this->set['hostname'];
+        $base=['hostname'=>$host,'type'=>'A','content'=>'9.9.9.9','marker'=>'','line'=>'default','locked'=>false,'proxied'=>false];
+        $assign=fn($rows)=>\App\Services\ServerMachine\Cloud\MachineDnsEnrollmentSync::assign($target,$rows,$host);
+        $manual=[['marker'=>'manual'],['locked'=>true],['proxied'=>true],['line'=>'telecom'],['type'=>'AAAA','content'=>'2606:4700::1111']];
+        $rows=array_map(fn($i)=>$manual[$i]+['id'=>(string)($i+10)]+$base,array_keys($manual));
+        self::assertSame($target,$assign($rows));
+        $one=['id'=>'1']+$base;
+        $two=['id'=>'2','content'=>'8.8.4.4']+$base;
+        self::assertSame($one,$assign([...$rows,$one])['9:A']['selected']);
+        $this->denied('enrollment_ambiguous',fn()=>$assign([...$rows,$one,$two]));
+        $this->denied('dns_foreign_record',fn()=>$assign([$one,['id'=>'1']+$two]));
+        $this->denied('dns_foreign_record',fn()=>$assign([['content'=>'8.8.8.8','marker'=>'manual']+$one]));
+        $this->denied('dns_foreign_record',fn()=>$assign([['type'=>'CNAME']+$one]));
+        $this->denied('entry_write_not_authorized',fn()=>app(\App\Services\ServerMachine\Cloud\MachineDnsEnrollmentSync::class)
+            ->consume($this->credential,$this->set,['kind'=>'delete']));
+    }
+
     private function denied(string $code, callable $work): void
     {
         try { $work(); self::fail('Expected '.$code); }

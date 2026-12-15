@@ -232,26 +232,9 @@ final class MachineFailoverMemberDns
                     } elseif ($layout !== null) throw new CloudException('migration_required');
                     if ($layout !== null && !$inherited) throw new CloudException('member_dns_scope_changed');
                 }
-                $policy = Policy::query()->findOrFail($child->policy_id);
-                $instance = Instance::query()->where('active_policy_id',$policy->id)->where('status','active')->first();
-                if (!$instance || $child->id === $pin['member_id'] || $policy->machine_id !== $child->machine_id
-                    || $policy->revision !== $child->policy_revision || $policy->revision !== $instance->policy_revision
-                    || $policy->dns_hostname || $policy->dns_credential_id
-                    || !MachineMemberDnsExecutionScope::allowsChild($snapshot,$child))
-                    throw new CloudException('member_dns_scope_changed');
-                $source = app(MachineNativeDnsAdmission::class)->sourcePin($policy,$instance);
-                $task = Task::query()->findOrFail($instance->task_id);
-                $identity = $task->payload['pending_source'] ?? [];
-                $rebound = MachineFailoverSourceAdmission::rebound($child,$instance,$task);
-                if ($rebound) $identity = ['service'=>$child->service_id,'member'=>$child->id,'id'=>$task->id];
-                $ip = $source['addresses']['A'] ?? null;
-                if (($identity['service'] ?? null) !== $child->service_id || !isset($identity['id'])
-                    || (isset($identity['member']) && $identity['member'] !== $child->id)
-                    || $policy->slot !== MachineFailoverPendingSource::slot($identity)
-                    || (!$rebound && ($task->bootstrap_state !== 'succeeded' || ($task->evidence['first_resource_id'] ?? null) !== $instance->resource_id
-                    || !self::accepted($task->evidence ?? [], (int)$task->dispatched_at,(int)$task->finished_at)))
-                    || !is_string($ip) || $ip !== $instance->ip || !filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4)
-                    || \App\Services\ServerMachine\MachineEntryProbe::publicIp($ip) !== $ip) throw new CloudException('member_dns_acceptance_unverified');
+                [$task,$source] = self::acceptedSource($child,$pin['member_id']);
+                $ip = $source['addresses']['A'];
+                if (!MachineMemberDnsExecutionScope::allowsChild($snapshot,$child)) throw new CloudException('member_dns_scope_changed');
                 $credential = MachineDnsCredential::query()->findOrFail($set['credential_id']);
                 if ($manual) {
                     $ledger = DB::table(self::TABLE)->where('service_id',$child->service_id)->where('member_id',$child->id)->first();
@@ -263,6 +246,30 @@ final class MachineFailoverMemberDns
                     $managed->find($child->service_id)?->payload['publication_ttl'] ?? $pin['ttl'],$manual !== null);
                 MachineChildRetirement::published($task, $child, $pin['set_id'], false);
             })));
+    }
+
+    public static function acceptedSource(Member $child,int $anchor): array
+    {
+        $policy = Policy::query()->findOrFail($child->policy_id);
+        $instance = Instance::query()->where('active_policy_id',$policy->id)->where('status','active')->first();
+        if (!$instance || $child->id === $anchor || $policy->machine_id !== $child->machine_id
+            || $policy->revision !== $child->policy_revision || $policy->revision !== $instance->policy_revision
+            || $policy->dns_hostname || $policy->dns_credential_id)
+            throw new CloudException('member_dns_scope_changed');
+        $source = app(MachineNativeDnsAdmission::class)->sourcePin($policy,$instance);
+        $task = Task::query()->findOrFail($instance->task_id);
+        $identity = $task->payload['pending_source'] ?? [];
+        $rebound = MachineFailoverSourceAdmission::rebound($child,$instance,$task);
+        if ($rebound) $identity = ['service'=>$child->service_id,'member'=>$child->id,'id'=>$task->id];
+        $ip = $source['addresses']['A'] ?? null;
+        if (($identity['service'] ?? null) !== $child->service_id || !isset($identity['id'])
+            || (isset($identity['member']) && $identity['member'] !== $child->id)
+            || $policy->slot !== MachineFailoverPendingSource::slot($identity)
+            || (!$rebound && ($task->bootstrap_state !== 'succeeded' || ($task->evidence['first_resource_id'] ?? null) !== $instance->resource_id
+            || !self::accepted($task->evidence ?? [], (int)$task->dispatched_at,(int)$task->finished_at)))
+            || !is_string($ip) || $ip !== $instance->ip || !filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4)
+            || \App\Services\ServerMachine\MachineEntryProbe::publicIp($ip) !== $ip) throw new CloudException('member_dns_acceptance_unverified');
+        return [$task,$source];
     }
 
     public static function accepted(array $e, int $start, int $finish): bool

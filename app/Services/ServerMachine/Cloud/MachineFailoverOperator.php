@@ -220,7 +220,9 @@ final class MachineFailoverOperator
             'review'=>MachineFailoverHandoverEvidence::hash($review)];
         return ['set_id'=>$set,'hostname'=>$pin['hostname'],'address'=>$review['address'],'member_id'=>$pin['member_id'],
             'record_id'=>$pin['id'],'ttl'=>$pin['ttl'],'line'=>'default','automatic'=>$review['automation'][0],
-            'confirmation'=>Crypt::encryptString(json_encode($token,JSON_THROW_ON_ERROR))];
+            'confirmation'=>Crypt::encryptString(json_encode($token,JSON_THROW_ON_ERROR))]
+            + (isset($review['enrollment']) ? ['changes'=>MachineDnsEnrollmentSync::preview($review['enrollment'],$pin),
+                'preserved'=>$review['enrollment']['preserved']] : []);
     }
 
     public function enroll(int $service, string $confirmation, int $admin): array
@@ -234,7 +236,7 @@ final class MachineFailoverOperator
             || ($token['service'] ?? null) !== $service) throw new CloudException('operator_confirmation_invalid');
         app(MachineFailoverManagedDns::class)->enrollManual($service, $token['revision'], $token['member'], $admin,
             $token['review'], hash('sha256', $confirmation), $token['expires_at'], $token['set'] ?? null);
-        return ['managed' => true];
+        return MachineDnsEnrollmentSync::pending($service) ? ['managed'=>false,'pending'=>true] : ['managed'=>true];
     }
 
     private function inspect(int $service, int $revision, int $admin, ?int $plannedMember = null, bool $worker = false): array
