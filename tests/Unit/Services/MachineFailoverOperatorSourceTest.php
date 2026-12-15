@@ -685,15 +685,61 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             try { $auto->configure($sid,$service->revision,0,true,$admin); self::fail('New DNS scope cannot inherit old approval'); }
             catch (CloudException $e) { self::assertContains($e->getMessage(),['config_changed','handover_not_authorized','binding_incomplete']); }
             self::assertSame($entry,$service->refresh()->pending_members[0]);
-            self::assertSame(1,DB::table('v2_machine_failover_dns_slot')->where('set_id',$set->id)->delete());
-            $set->delete();
             $peer = $add()['pending_members'][0];
             self::assertSame([$entry,$peer],$service->refresh()->pending_members);
             self::assertSame($tasks,MachineProvisionTask::count());
             self::assertSame(0,DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->count());
+            // Saving the first DNS set advances the service revision, not the machine template.
+            DB::table('v2_machine_dns_credential')->insert(['id'=>99,'name'=>'synthetic','provider'=>'aliyun','credentials'=>'unused',
+                'revision'=>1,'created_at'=>time(),'updated_at'=>time()]);
+            $service->increment('revision');
+            $switch = fn () => DB::table('v2_machine_failover_service_auto')->where('service_id',$sid);
+            $switch()->insert(['service_id'=>$sid,'enabled'=>false,'generation'=>0,'admin_id'=>$admin,
+                'service_revision'=>$service->revision,'changed_at'=>time()]);
+            $disabledState = (array) $switch()->sole();
+            $enable = fn (?string $token=null) => $auto->configure($sid,$service->revision,0,true,$admin,$token);
+            $review = $enable()['first_review'];
+            self::assertSame(['sg.example.test',1,22],[$review['hostname'],$review['ttl'],$review['machine_id']]);
+            self::assertSame([$entry['policy']['name'],'sg2'],array_column($review['templates'],'name'));
+            self::assertSame([$entry,$peer],$service->refresh()->pending_members);
+            self::assertSame($disabledState,(array)$switch()->sole());
+            $rejectChange = function (string $reason, string $token) use ($enable) {
+                try { $enable($token); self::fail('Changed first-build review accepted'); }
+                catch (CloudException $e) { self::assertSame($reason,$e->getMessage()); }
+            };
+            $token = $review['confirmation'];
+            $rejectChange('first_review_expired','1000000000.'.str_repeat('a',64));
+            $credentials = DB::table('v2_machine_dns_credential')->where('id',99);
+            $credentials->update(['revision'=>2]);
+            $rejectChange('dns_credential_changed',$token);
+            $credentials->update(['revision'=>1]);
+            $switch()->update(['scan_ticket'=>str_repeat('b',32)]);
+            $rejectChange('task_active',$token);
+            $switch()->update(['scan_ticket'=>null]);
+            $changed = $peer;
+            $changed['policy']['size'] = 'g6-standard-2';
+            $service->update(['pending_members'=>[$entry,$changed]]);
+            $rejectChange('first_review_expired',$token);
+            $service->update(['pending_members'=>[$entry,$peer]]);
+            $set->update(['ttl'=>60]);
+            $rejectChange('first_review_expired',$token);
+            $set->update(['ttl'=>1]);
+            $service->update(['attempt_limit'=>$service->attempt_limit+1]);
+            $rejectChange('config_changed',$token);
+            $service->update(['attempt_limit'=>$service->attempt_limit-1]);
+            self::assertSame($disabledState,(array)$switch()->sole());
+            self::assertSame([$entry,$peer],$service->refresh()->pending_members);
+            self::assertTrue($enable($token)['enabled']);
+            $rejectChange('config_changed',$token);
+            [$entry,$after] = $service->refresh()->pending_members;
+            self::assertSame($peer,$after);
+            self::assertNull($entry['dns']);
+            self::assertNull($entry['rebind']['binding']);
+            self::assertSame(0,DB::table('v2_machine_failover_handover_grant')->where('service_id',$sid)->count());
+            self::assertSame($tasks,MachineProvisionTask::count());
             Bus::assertNothingDispatched();
         }
-        $auto->configure($sid,$service->revision,0,true,$admin);
+        if (!$peer) $auto->configure($sid,$service->revision,0,true,$admin);
         $automation=DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->sole();
         $reports->pin=22;
         self::assertSame('machine_in_use',$scan->invoke($auto,$automation));

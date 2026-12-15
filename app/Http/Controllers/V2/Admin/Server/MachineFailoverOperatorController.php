@@ -29,9 +29,10 @@ final class MachineFailoverOperatorController extends Controller
     public function automatic(Request $request, \App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto $auto)
     {
         return $this->run($request, ['service_id' => 'required|integer|min:1', 'service_revision' => 'required|integer|min:1',
-            'generation' => 'required|integer|min:0', 'enabled' => 'required|boolean'],
+            'generation' => 'required|integer|min:0', 'enabled' => 'required|boolean',
+            'first_confirmation' => ['sometimes','required','string','regex:/^\d{10}\.[a-f0-9]{64}$/D']],
             fn ($input, $admin) => $auto->configure((int) $input['service_id'], (int) $input['service_revision'],
-                (int) $input['generation'], (bool) $input['enabled'], $admin));
+                (int) $input['generation'], (bool) $input['enabled'], $admin, $input['first_confirmation'] ?? null));
     }
 
     public function interval(Request $request, \App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto $auto)

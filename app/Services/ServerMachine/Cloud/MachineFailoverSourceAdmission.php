@@ -157,7 +157,7 @@ final class MachineFailoverSourceAdmission
             }
             $service->fill(['revision'=>$service->revision+1,'updated_by'=>$admin])->save();
             $snapshot = $this->registry->snapshot($service->id,$service->revision);
-            $batch[$member->id] = [$entryId,$member,$next,$prior,$dns];
+            $batch[$member->id] = [$entryId,$member,$next,$prior,$dns,$batch[$member->id][5] ?? null];
             MachineTemplateRebind::restage($service,$batch,$this->registry->fingerprint($snapshot),$admin);
             return $this->registry->present($service);
         });

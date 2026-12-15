@@ -35,14 +35,23 @@ final class MachineTemplateRebind
 
     // A standalone first build has no DNS writer. Bind the exception to the
     // signed, detached source; never interpret an absent binding as permission.
-    private static function reviewStandalone(Service $service, array $entry, Policy $next, Instance $prior): void
+    private static function reviewStandalone(Service $service, array $entry, Policy $next, Instance $prior, array $snapshot): void
     {
         $peers = self::pendingPeers($service);
         if (count($service->pending_members ?? []) !== 1 + count($peers) || !isset($entry['rebind']['plan_hash'])
             || $entry['dns'] !== null || Member::where('service_id',$service->id)->count() !== 1
-            || \App\Models\MachineFailoverDnsSet::where('service_id',$service->id)->exists()
             || \App\Models\MachineFailoverHandoverGrant::where('service_id',$service->id)->whereNotNull('writer_slot')->exists())
             throw new CloudException('handover_not_authorized');
+        $inventory = $entry['rebind']['inventory_only'] ?? null;
+        if ($inventory !== null || isset($snapshot['dns_sets'])) {
+            $managed = app(MachineFailoverManagedDns::class);
+            $set = $managed->oneA($snapshot, $entry['rebind']['member']);
+            if ($inventory !== MachineFailoverHandoverEvidence::hash($set) || $managed->find($service->id)
+                || MachineFailoverManagedDns::memberAllowance($service->id) !== null)
+                throw new CloudException('handover_not_authorized');
+            if (!\App\Models\MachineDnsCredential::whereKey($set['credential_id'])->where('revision',$set['credential_revision'])
+                ->where('provider',$set['provider'])->exists()) throw new CloudException('dns_credential_changed');
+        }
         foreach ($peers as $peer) {
             if (!self::templateOnly($peer) || ($peer['policy']['machine_id'] ?? null) !== $next->machine_id)
                 throw new CloudException('initial_source_scope_changed');
@@ -116,7 +125,7 @@ final class MachineTemplateRebind
             [$member,$policy,$prior] = self::review($service,$entry,$admin,$binding);
             if (isset($batch[$member->id])) throw new CloudException('config_changed');
             if (Task::where('slot',$policy->slot)->exists()) throw new CloudException('task_active');
-            $batch[$member->id] = [$entry['id'],$member,$policy,$prior,$entry['dns']];
+            $batch[$member->id] = [$entry['id'],$member,$policy,$prior,$entry['dns'],$entry['rebind']['inventory_only'] ?? null];
         }
         return $batch;
     }
@@ -125,8 +134,12 @@ final class MachineTemplateRebind
     {
         if (DB::transactionLevel() < 1 || !$batch) throw new CloudException('config_changed');
         $entries = [];
-        foreach ($batch as [$id,$member,$policy,$prior,$dns]) {
-            $entries[] = self::stage($id,$member,$policy,$prior,$dns,$context,$admin);
+        foreach ($batch as $item) {
+            [$id,$member,$policy,$prior,$dns] = $item;
+            $entry = self::stage($id,$member,$policy,$prior,$dns,$context,$admin);
+            if (isset($item[5]) && !empty($entry['rebind']['standalone_first']))
+                $entry = self::withInventory($entry,$context,$item[5]);
+            $entries[] = $entry;
         }
         // Never re-sign a peer template as a rebind or lose it when advancing the anchor's DNS receipt.
         $service->pending_members = [...$entries, ...self::pendingPeers($service)];
@@ -195,6 +208,58 @@ final class MachineTemplateRebind
             || $context !== $proof['context'] || $proof['binding'] !== $binding) throw new CloudException('config_changed');
     }
 
+    private static function withInventory(array $entry, string $context, string $inventory): array
+    {
+        unset($entry['rebind']['seal']);
+        $entry['rebind']['context'] = $context;
+        $entry['rebind']['inventory_only'] = $inventory;
+        $entry['rebind']['seal'] = self::seal($entry['rebind']);
+        return $entry;
+    }
+
+    // Only the addition of one unowned default A may be reviewed here. The original
+    // signed service must match exactly when that edit is removed. No DNS grant is issued.
+    public static function confirmFirstInventory(Service $service, array $snapshot, int $generation, int $admin, ?string $confirmation): ?array
+    {
+        $entry = self::entry($service);
+        $proof = $entry['rebind'] ?? [];
+        if (DB::transactionLevel() < 1 || empty($proof['standalone_first']) || isset($proof['inventory_only'])
+            || isset($snapshot['member_dns_scope']) || $service->revision < 2)
+            throw new CloudException('config_changed');
+        $set = app(MachineFailoverManagedDns::class)->oneA($snapshot,$proof['member']);
+        if ($set['revision'] !== 1) throw new CloudException('config_changed');
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $before = $snapshot;
+        unset($before['dns_sets']);
+        $before['service']['revision']--;
+        self::verify($proof,$admin,$registry->fingerprint($before),null);
+        self::assertPeerEditAllowed($service,$admin);
+        $hash = $registry->fingerprint($snapshot);
+        $checked = self::withInventory($entry,$hash,MachineFailoverHandoverEvidence::hash($set));
+        [$member,$policy] = self::review($service,$checked,$admin,null,$hash);
+        app(MachineMemberBindingDns::class)->assertIdle($member);
+        app(MachineInstanceOwnership::class)->assertExclusive($policy);
+        if ($member->auto_task_id || $member->credential_wait_task_id || MachineFailoverOperatorRequests::pendingForService($service->id,true)
+            || DB::table('v2_machine_failover_dns_run')->where('service_id',$service->id)->where('status','running')->exists()
+            || DB::table('v2_machine_failover_execution')->where('service_id',$service->id)->where('status','running')->exists()
+            || Task::where('machine_id',$policy->machine_id)->whereNotIn('status',['accepted','failed','cancelled'])->exists())
+            throw new CloudException('task_active');
+        $expires = $confirmation === null ? now()->timestamp + 120 : (int) explode('.', $confirmation, 2)[0];
+        $token = $expires.'.'.self::seal(['purpose'=>'first_inventory','admin'=>$admin,'generation'=>$generation,
+            'expires'=>$expires,'context'=>$hash,'pending'=>$service->pending_members]);
+        $peers = self::pendingPeers($service);
+        if ($confirmation === null) {
+            return ['confirmation'=>$token,'hostname'=>$set['hostname'],'ttl'=>$set['ttl'],'machine_id'=>$member->machine_id,
+                'templates'=>array_map(static fn ($row) => array_intersect_key($row['policy'],
+                    array_flip(['name','provider','region','size','image','credential_group_id'])),[$entry,...$peers])];
+        }
+        if ($expires <= now()->timestamp || !hash_equals($token,$confirmation)) throw new CloudException('first_review_expired');
+        $service->pending_members = [$checked,...$peers];
+        $service->updated_by = $admin;
+        $service->save();
+        return null;
+    }
+
     public static function resolve(Service $service, array $entry,object $auto): array
     {
         if ((self::entry($service)['id'] ?? null) !== $entry['id'] || self::pendingDns($service->id))
@@ -211,7 +276,8 @@ final class MachineTemplateRebind
     {
         $proof = $entry['rebind'];
         $registry = app(MachineFailoverServiceRegistry::class);
-        $hash = $registry->fingerprint($registry->snapshot($service->id,$service->revision));
+        $snapshot = $registry->snapshot($service->id,$service->revision);
+        $hash = $registry->fingerprint($snapshot);
         self::verify($proof,$admin,$hash,$bindingId);
         // Single reservations saved before batch support have the original signed scope only.
         if (isset($proof['plan_hash']) && !hash_equals($proof['plan_hash'],
@@ -230,7 +296,7 @@ final class MachineTemplateRebind
             || !MachineIntentJson::same(self::template($policy),$entry['policy']) || Instance::where('policy_id',$policy->id)->exists()
             || ($entry['dns']['digest'] ?? null) !== $proof['digest']) throw new CloudException('initial_source_scope_changed');
         if ($proof['standalone_first'] ?? false) {
-            self::reviewStandalone($service,$entry,$policy,$prior);
+            self::reviewStandalone($service,$entry,$policy,$prior,$snapshot);
             if (self::dedicatedChannel($machine->id)) throw new CloudException('machine_in_use');
             if (!isset($entry['first_task_id']) && $machine->last_seen_at >= time()-300)
                 throw new CloudException('target_not_empty');

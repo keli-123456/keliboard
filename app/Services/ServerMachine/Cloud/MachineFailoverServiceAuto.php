@@ -71,11 +71,11 @@ final class MachineFailoverServiceAuto
         }));
     }
 
-    public function configure(int $service, int $revision, int $generation, bool $enabled, int $admin): array
+    public function configure(int $service, int $revision, int $generation, bool $enabled, int $admin, ?string $firstConfirmation = null): array
     {
         $this->registry->actor($admin);
         if (!$this->available()) throw new CloudException('migration_required');
-        return $this->registry->locked(fn () => DB::transaction(function () use ($service, $revision, $generation, $enabled, $admin) {
+        return $this->registry->locked(fn () => DB::transaction(function () use ($service, $revision, $generation, $enabled, $admin, $firstConfirmation) {
             $this->registry->actor($admin);
             $current = MachineFailoverService::query()->lockForUpdate()->findOrFail($service);
             $query = DB::table(self::TABLE)->where('service_id', $service);
@@ -83,6 +83,7 @@ final class MachineFailoverServiceAuto
             if ($current->revision !== $revision || (int) ($row->generation ?? 0) !== $generation)
                 throw new CloudException('config_changed');
             $timing = $this->timingAvailable();
+            if ($firstConfirmation !== null && (!$enabled || !empty($row->enabled))) throw new CloudException('config_changed');
             if ((bool) ($row->enabled ?? false) === $enabled) return self::present($row, $timing);
             $hash = $binding = null;
             if ($enabled) {
@@ -97,6 +98,13 @@ final class MachineFailoverServiceAuto
                 $snapshot = $this->registry->snapshot($service, $revision);
                 $hash = $this->registry->fingerprint($snapshot);
                 $binding = app(MachineFailoverManagedDns::class)->find($service);
+                if (!$pending && !$binding && !empty($first['rebind']['standalone_first'])
+                    && isset($snapshot['dns_sets']) && $proof['context'] !== $hash) {
+                    $review = MachineTemplateRebind::confirmFirstInventory($current,$snapshot,$generation,$admin,$firstConfirmation);
+                    if ($review !== null) return ['first_review'=>$review];
+                    $first = MachineTemplateRebind::entry($current);
+                    $proof = $first['rebind'];
+                } elseif ($firstConfirmation !== null) throw new CloudException('config_changed');
                 if ($pending && $first) MachineTemplateRebind::idleBatch($current,$admin,$binding?->id);
                 if ($proof) MachineTemplateRebind::verify($proof,$admin,$hash,$binding?->id);
                 if ($binding && $proof) {

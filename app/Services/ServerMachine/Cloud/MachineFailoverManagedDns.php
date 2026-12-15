@@ -504,7 +504,7 @@ final class MachineFailoverManagedDns
             throw new CloudException('managed_dns_identity_changed');
     }
 
-    private function oneA(array $snapshot, int $member): array
+    public function oneA(array $snapshot, int $member): array
     {
         $sets = $snapshot['dns_sets'] ?? [];
         $set = $sets[0] ?? [];
