@@ -51,6 +51,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             'managed anchor rebind' => [17, false, 'managed-anchor', true],
             'template_rebind_anchor' => [17, false, 'managed-template-anchor', true],
             'template_rebind_child' => [17, false, 'managed-template-child', true],
+            'template_rebind_upgrade_before_dns' => [17, false, 'managed-template-upgrade-child', true],
             'template_rebind_pair' => [17, false, 'managed-template-pair-anchor', true],
             'pending template admits only its own installation' => [17, false, 'add', true, true]];
     }
@@ -465,6 +466,28 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 Bus::assertNothingDispatched();
                 return;
             }
+            // Same panel machine, distinct installations: only 123 upgrades. 1231 keeps reporting the previous build.
+            $upgrade = $release->replicate();
+            $upgrade->fill(['version'=>'v0.1.396','binary_sha256'=>str_repeat('f',64),'sha256'=>str_repeat('e',64)])->save();
+            $changed = $upgrade->only(['version','binary_sha256']) + ['observation_session'=>str_repeat('9',32)];
+            $this->tick();
+            \App\Services\ServerMachine\Cloud\MachineFailoverAgentRelease::observeUpgrade(
+                $machine, $resource->installation_id, ['public_ipv4'=>$ip], $changed);
+            $sample(true, $changed);
+            $sample(true, [], $second);
+            $observer->collectOperator();
+            foreach ([[$policy->fresh(), $resource], [$b->fresh(), $second]] as [$current, $expected]) {
+                $summary = $observer->summary($current, $this->clock);
+                self::assertSame('healthy', $summary['probe']['state'], $summary['probe']['reason']);
+                self::assertSame($expected->installation_id, $summary['probe']['installation_id']);
+                self::assertFalse($summary['threshold_reached']);
+                $latest = MachineFailoverObservation::where('policy_id',$current->id)->latest('id')->firstOrFail();
+                self::assertSame($expected->installation_id, $latest->installation_id);
+                self::assertSame('healthy', $latest->state);
+                self::assertSame(0, $latest->consecutive_failures);
+            }
+            self::assertSame($upgrade->id, $instance->fresh()->release_id);
+            self::assertSame($release->id, MachineOwnedInstance::where('active_policy_id',$b->id)->sole()->release_id);
             MachineOwnedInstance::query()->where('active_policy_id', $b->id)->update(['active_policy_id' => null]);
             self::assertSame('source_unverified', $observer->summary($b, $this->clock)['probe']['reason']);
             try { $migration->down(); self::fail('Rollback must retain both members.'); }
@@ -746,6 +769,21 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             self::assertSame('first_dns',$registry->present($service)['members'][$offset/2]['binding_state']);
             $state=DB::table('v2_machine_failover_service_auto')->where('service_id',$sid);
             $auto->configure($sid,$rev+1,$automation->generation,false,$admin);
+            if ($scenario === 'managed-template-upgrade-child') {
+                $held = $owner->verification['binding_dns'];
+                $freshRelease = ServerMachineRelease::findOrFail($owner->release_id)->replicate();
+                $freshRelease->fill(['version'=>'v0.1.396','binary_sha256'=>str_repeat('f',64),'sha256'=>str_repeat('e',64)])->save();
+                $ips = ['public_ipv4'=>$task->public_ips[0], 'public_ipv6'=>$task->public_ips[1]];
+                $runtime = $freshRelease->only(['version','binary_sha256']) + ['observation_session'=>str_repeat('7',32)];
+                \App\Services\ServerMachine\Cloud\MachineFailoverAgentRelease::observeUpgrade($machine,$task->installation_id,$ips,$runtime);
+                app(MachineAddressInventory::class)->record($machine,$task->installation_id,$ips,time(),$runtime);
+                self::assertSame($freshRelease->id,$owner->refresh()->release_id);
+                self::assertSame($held,$owner->verification['binding_dns']);
+                self::assertNull($owner->active_policy_id);
+                self::assertSame('dns_pending',$owner->status);
+                self::assertFalse((bool)$state->value('enabled'));
+                self::assertSame([],$writes);
+            }
             try { MachineTemplateRebind::publish($owner,$automation); self::fail('Disabled service'); }
             catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
             $auto->configure($sid,$rev+1,$automation->generation+1,true,$admin);
@@ -771,6 +809,11 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             self::assertSame($before,$rows);
             self::assertNull(MachineTemplateRebind::pendingDns($sid));
             self::assertSame('active',$owner->fresh()->status);
+            if ($scenario === 'managed-template-upgrade-child') {
+                self::assertSame('v0.1.396',$owner->refresh()->version);
+                self::assertSame('v0.1.388',$owner->verification['admitted_release']['version']);
+                self::assertSame('v0.1.388',$anchor->fresh()->version);
+            }
             self::assertSame($pair ? 'detached' : 'active',($offset ? $anchor : $peer)->fresh()->status);
             self::assertSame('detached',$origin->fresh()->status);
             $managed=app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class)->find($sid);

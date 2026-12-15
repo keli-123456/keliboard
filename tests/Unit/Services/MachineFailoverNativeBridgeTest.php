@@ -109,10 +109,10 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $this->bindTestSettings(['app_url' => 'https://panel.example.test', 'server_entry_probe_enable' => true,
             'server_entry_probe_interval' => 5, 'server_entry_probe_targets' => ['1.1.1.1', '9.9.9.9']]);
         $this->admin = User::query()->create(['is_admin' => true]);
-        config(['machine_provision.new_machine_version' => 'v0.1.999']);
+        config(['machine_provision.new_machine_version' => 'v0.1.392']);
         $this->release = ServerMachineRelease::query()->create(['component' => 'kelinode-rs', 'version' => 'v0.1.999', 'platform' => 'linux-x86_64',
             'manifest_path' => 'synthetic/manifest.json', 'archive_path' => 'synthetic/node.tar.gz', 'sha256' => str_repeat('a', 64),
-            'binary_sha256' => str_repeat('b', 64), 'status' => 'active']);
+            'binary_sha256' => str_repeat('b', 64), 'status' => 'active', 'is_default' => true]);
         $this->fake(); $this->fixtures[] = $this->fixture(1);
     }
 
@@ -387,6 +387,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
         if ($mode === 'revoked') $this->duringPreflight = fn () => config(['machine_failover.initial_sources' => []]);
         if ($mode === 'unknown') $this->mode = 'unknown_with_instance';
         $created = $seed->advance($service['id']);
+        self::assertSame($this->release->id, Task::findOrFail($created['task_id'])->payload['agent_release']['id']);
         if ($mode === 'revoked') {
             $task = Task::query()->findOrFail($created['task_id']);
             $this->assertSame('failed', $task->status);

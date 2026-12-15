@@ -69,7 +69,11 @@ class MachineReplacementTest extends TestCase
             '2026_11_05_200000_create_machine_operation_notices.php', '2026_11_05_220000_create_machine_provision_tasks.php',
             '2026_11_06_010000_add_machine_cloud_providers.php', '2026_11_06_030000_create_machine_failover_policies.php',
             '2026_11_06_040000_create_machine_failover_observations.php', '2026_11_06_050000_create_machine_acceptance_tables.php', '2026_11_09_140000_add_machine_dns_readback_state.php',
+            '2026_06_12_000002_create_v2_server_machine_release_table.php', '2026_07_14_000001_add_binary_sha256_to_server_machine_release.php',
             '2026_11_07_090000_create_machine_replacement_tasks.php'] as $file) (require base_path('database/migrations/' . $file))->up();
+        \App\Models\ServerMachineRelease::create(['component'=>'kelinode-rs','platform'=>'linux-x86_64','version'=>'v0.1.396',
+            'is_default'=>true,'status'=>'active','manifest_path'=>'fixture.json','archive_path'=>'fixture.tar.gz',
+            'sha256'=>str_repeat('a',64),'binary_sha256'=>str_repeat('b',64)]);
         Schema::create('v2_user', function (Blueprint $table) { $table->id(); $table->boolean('is_admin'); $table->boolean('banned')->default(false); $table->timestamps(); });
         Schema::create('v2_server_machine', function (Blueprint $table) { $table->id(); $table->string('name'); $table->string('token'); $table->boolean('is_active'); $table->timestamps(); });
         Schema::create('v2_server', function (Blueprint $table) { $table->id(); $table->integer('machine_id'); $table->boolean('enabled'); });
@@ -200,7 +204,11 @@ class MachineReplacementTest extends TestCase
 
     public function test_episode_deduplication_is_idempotent_without_a_money_reservation(): void
     {
-        $task = $this->queue(); $again = $this->queue();
+        $task = $this->queue();
+        self::assertSame('v0.1.396', $task->payload['agent_release']['version']);
+        \App\Models\ServerMachineRelease::query()->sole()->update(['is_default'=>false]);
+        $again = $this->queue();
+        self::assertSame($task->payload['agent_release'], $again->payload['agent_release']);
         $this->assertSame($task->id, $again->id); $this->assertSame(1, Replacement::count());
         $row = Replacement::query()->firstOrFail();
         $this->assertSame($task->replacement_id, $row->id); $this->assertSame(0.0, $row->reserved_monthly_usd);

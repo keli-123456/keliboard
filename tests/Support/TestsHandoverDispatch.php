@@ -35,6 +35,7 @@ use App\Services\ServerMachine\Cloud\MachineFailoverQueue;
 use App\Services\ServerMachine\Cloud\MachineFailoverWorkerHeartbeat;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportConflict;
 use App\Services\ServerMachine\Cloud\MachineFailoverAcceptedReports;
+use App\Services\ServerMachine\Cloud\MachineFailoverAgentRelease;
 use App\Services\ServerMachine\Cloud\MachineFailoverReportPair;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
 use App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto;
@@ -1705,6 +1706,23 @@ trait TestsHandoverDispatch
         self::assertSame(0, $this->dnsWrites);
     }
 
+    public function test_default_agent_must_be_unique_active_and_have_both_hashes(): void
+    {
+        $current = fn () => MachineFailoverAgentRelease::current();
+        $other = $this->release->replicate();
+        $other->fill(['version'=>'v0.1.1000', 'platform'=>'linux-arm64'])->save();
+        self::assertSame($this->release->id, $current()['id']);
+        $other->fill(['platform'=>'linux-x86_64'])->save();
+        $this->code('release_unavailable', $current);
+        $this->release->update(['is_default'=>false]);
+        $other->update(['status'=>'disabled']);
+        $this->code('release_unavailable', $current);
+        $other->update(['status'=>'active', 'sha256'=>'invalid']);
+        $this->code('release_unavailable', $current);
+        $other->update(['sha256'=>str_repeat('c',64),'binary_sha256'=>null]);
+        $this->code('release_unavailable', $current);
+    }
+
     public function test_planned_shared_release_is_selected_at_start_and_not_from_dns_or_later_panel_changes(): void
     {
         [$service, $source, $operator, $member] = $this->plannedOperator();
@@ -1718,18 +1736,19 @@ trait TestsHandoverDispatch
         $binding->fill(['payload' => $legacy])->save();
         $admin = $this->admin->id;
         $preview = fn () => $operator->preview($service['id'], $service['revision'], $admin, $member);
-        config(['machine_provision.new_machine_version' => 'v0.1.1000']);
+        $this->release->fill(['is_default' => false])->save();
         self::assertContains('release_unavailable', $preview()['blockers']);
         self::assertCount(0, $this->posts);
         $new = $this->release->replicate();
-        $new->fill(['version' => 'v0.1.1000', 'sha256' => str_repeat('c', 64), 'binary_sha256' => str_repeat('d', 64)])->save();
+        $new->fill(['version' => 'v0.1.1000', 'sha256' => str_repeat('c', 64), 'binary_sha256' => str_repeat('d', 64), 'is_default' => true])->save();
         $id = $operator->start($service['id'], $preview()['confirmation'], $admin)['execution_id'];
         $run = Execution::findOrFail($id);
         $pin = $run->payload['release'];
         self::assertSame($new->id, $pin['id']);
         self::assertEquals($pin, Grant::query()->sole()->release);
         self::assertEquals($legacy, $binding->fresh()->payload);
-        config(['machine_provision.new_machine_version' => $this->release->version]);
+        $new->fill(['is_default' => false])->save();
+        $this->release->fill(['is_default' => true])->save();
         Bus::dispatched(MachineFailoverOperatorRunJob::class)->first()->handle($this->runner());
         $task = $this->task();
         self::assertEquals($pin, $task->payload['agent_release']);
@@ -1834,6 +1853,78 @@ trait TestsHandoverDispatch
         self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, [...$ids, str_repeat('8', 32)]));
         $task->fill(['public_ips' => [$peer->ip]])->save();
         self::assertFalse(MachineFailoverAcceptedReports::recognized($machine, $ids));
+        self::assertCount(1, $this->posts);
+    }
+
+    public function test_123_upgrade_keeps_1231_and_the_in_flight_candidate_on_their_own_release(): void
+    {
+        $this->release->update(['version'=>'v0.1.392']);
+        MachineOwnedInstance::query()->sole()->update(['version'=>$this->release->version]);
+        [$source, $machine, $candidate, $run] = $this->plannedOverlapFixture();
+        $peer = $this->addOverlapPeer($source, $run);
+        $owner = MachineOwnedInstance::where('task_id', $source['source']->id)->sole();
+        $policy = $source['policy']->fresh();
+        $admission = app(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class);
+        $pin = $admission->sourcePin($policy, $owner);
+        $peerBefore = $peer->fresh()->getAttributes();
+        $candidateBefore = $candidate->fresh()->payload['agent_release'];
+        $initial = $this->release;
+        $next = $initial->replicate();
+        $next->fill(['version'=>'v0.1.396','sha256'=>str_repeat('c',64),'binary_sha256'=>str_repeat('d',64),
+            'is_default'=>false,'status'=>'disabled'])->save();
+        $runtime = ['version'=>$next->version,'binary_sha256'=>$next->binary_sha256,'observation_session'=>str_repeat('f',32)];
+        $report = fn ($id, $ip, $override = []) => MachineFailoverAgentRelease::observeUpgrade(
+            $machine, $id, ['public_ipv4'=>$ip], $override + $runtime);
+        $report($owner->installation_id, $owner->ip);
+        self::assertSame($initial->id, $owner->fresh()->release_id);
+        $next->update(['status'=>'active']);
+        $report($owner->installation_id, $peer->ip);
+        $report($peer->installation_id, $owner->ip);
+        $report($owner->installation_id, $owner->ip, ['binary_sha256'=>$initial->binary_sha256]);
+        $report($owner->installation_id, $owner->ip, ['version'=>'v0.1.397']);
+        $report($candidate->installation_id, $candidate->public_ips[0]);
+        self::assertSame($initial->id, $owner->fresh()->release_id);
+        self::assertSame($peerBefore, $peer->fresh()->getAttributes());
+        self::assertSame($candidateBefore, $candidate->fresh()->payload['agent_release']);
+
+        Cache::put('machine_installations:'.$machine->id, [$peer->installation_id=>time()], 180);
+        $request = \Illuminate\Http\Request::create('/status', 'POST', [
+            'machine_id'=>$machine->id, 'token'=>$machine->token,
+            'status'=>['ip'=>['public_ipv4'=>$owner->ip], 'version'=>$next->version,
+                'runtime'=>['binary_sha256'=>$next->binary_sha256, 'node_statuses'=>[],
+                    'observation'=>['schema'=>1,'session'=>$runtime['observation_session'],'pid'=>11,'started_at'=>time()-40,'uptime_seconds'=>40]]],
+        ]);
+        $request->headers->set('X-Keli-Instance-Id', $owner->installation_id);
+        $response = app(\App\Http\Controllers\V2\Server\MachineController::class)->status($request);
+        self::assertTrue($response->getData(true)['identity_conflict']);
+        $owner->refresh();
+        self::assertSame($next->id, $owner->release_id);
+        self::assertSame($next->binary_sha256, $owner->binary_sha256);
+        self::assertSame($next->version, $owner->version);
+        self::assertSame($pin, $admission->sourcePin($policy, $owner));
+        self::assertNotNull($admission->acceptedReportSince(
+            \App\Models\MachineFailoverMember::where('policy_id',$policy->id)->sole(), $owner, $source['source']->fresh()));
+        $registered = $owner->getAttributes();
+        $report($owner->installation_id, $owner->ip);
+        $report($owner->installation_id, $owner->ip, $initial->only(['version','binary_sha256']));
+        self::assertSame($registered, $owner->fresh()->getAttributes());
+        DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id'=>$run->service_id,'enabled'=>true,
+            'generation'=>1,'service_revision'=>$run->service_revision,'admin_id'=>$this->admin->id,'changed_at'=>time()-60]);
+        $ids = [$owner->installation_id, $peer->installation_id, $candidate->installation_id];
+        $redis = $this->overlapRedis();
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
+        $rows = [];
+        foreach ([$owner,$peer] as $i) {
+            $id = $i->installation_id;
+            $row = ['installation_id'=>$id,'at'=>time(),'ips'=>[['ip'=>$i->ip,'observed'=>false]],
+                'runtime'=>$i->only(['version','binary_sha256'])];
+            $rows = MachineFailoverReportConflict::mergeReports($redis,$machine,$rows,fn () => [$id=>$row],$id);
+            self::assertSame([$id=>$row], MachineFailoverAcceptedReports::forMonitoring($i->policy_id,
+                fn () => MachineFailoverReportConflict::workerReports($redis,$machine,fn () => $rows)));
+        }
+        self::assertSame($peerBefore, $peer->fresh()->getAttributes());
+        self::assertSame($candidateBefore, $candidate->fresh()->payload['agent_release']);
+        self::assertSame(0, $this->dnsWrites);
         self::assertCount(1, $this->posts);
     }
 
@@ -3284,7 +3375,7 @@ trait TestsHandoverDispatch
         $this->sourceReport($this->fixtures[0], true);
         $new = $this->release->replicate();
         $new->fill(['version' => 'v0.1.1000', 'sha256' => str_repeat('c', 64), 'binary_sha256' => str_repeat('d', 64)])->save();
-        config(['machine_provision.new_machine_version' => $new->version]);
+        $this->release->fill(['is_default' => false])->save();
         $auto->schedule();
         $scan = Bus::dispatched(\App\Jobs\MachineFailoverServiceAutoCheckJob::class)->sole();
         $scan->handle($auto);

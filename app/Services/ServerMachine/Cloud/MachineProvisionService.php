@@ -188,14 +188,19 @@ class MachineProvisionService
             $id = (string) Str::uuid(); $installation = bin2hex(random_bytes(16)); $secret = bin2hex(random_bytes(32));
             $marker = 'keli-create-' . bin2hex(random_bytes(12));
             $release = null;
-            if ($operator && !$usdo1) {
+            if ($replacementPlan !== null || $initial !== null) {
+                $release = MachineFailoverAgentRelease::current();
+                if ($initial !== null && !MachineIntentJson::same($initial['release'] ?? [],
+                    array_diff_key($release, ['component'=>true, 'platform'=>true]))) throw new CloudException('release_changed');
+            } elseif ($operator && !$usdo1) {
                 if ($attempt) $release = MachineFailoverAgentRelease::checked($execution->payload['release']);
                 elseif (MachineManualChildReplacement::is($pending)) {
                     $run = \App\Models\MachineFailoverExecution::query()->findOrFail($pending['execution']);
                     $release = MachineFailoverAgentRelease::checked($run->payload['release']);
-                } elseif ($retryOf !== null) {
-                    $release = MachineFailoverAgentRelease::checked(Task::query()->findOrFail($retryOf)->payload['agent_release'] ?? []);
-                } else $release = MachineFailoverAgentRelease::current();
+                } else {
+                    // Pending automatic builds have no parent execution. A new task takes its own snapshot.
+                    $release = MachineFailoverAgentRelease::current();
+                }
             }
             $data = $this->bootstrap->build($machine, $plan['panel_origin'], $id, $installation, $secret, $usdo1,
                 managedFirstInstall: $isolated === null, release: $release);

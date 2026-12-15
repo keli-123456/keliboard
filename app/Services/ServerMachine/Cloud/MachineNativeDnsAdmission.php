@@ -52,6 +52,11 @@ class MachineNativeDnsAdmission
         $pin = ['instance' => $instance->only(['id', 'revision', 'policy_id', 'policy_revision', 'task_id', 'installation_id', 'resource_id', 'release_id', 'binary_sha256', 'version', 'ip']),
             'task' => $task->only(['id', 'account_id', 'account_revision', 'machine_id', 'machine_authority', 'external_id', 'provider_created_at', 'marker']),
             'provider' => $account->provider, 'addresses' => $addresses];
+        // Keep the signed publication identity stable across verified in-place Agent upgrades.
+        if (isset($instance->verification['admitted_release'])) {
+            foreach (['release_id', 'binary_sha256', 'version'] as $field)
+                $pin['instance'][$field] = $instance->verification['admitted_release'][$field];
+        }
         if ($instance->status === 'absent') MachineFailoverDeletedPair::absentReceipt($task, $pin);
         return $pin;
     }

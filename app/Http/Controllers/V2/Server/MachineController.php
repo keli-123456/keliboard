@@ -187,6 +187,12 @@ class MachineController extends Controller
                 'version' => $this->statusString($payload['version'] ?? null, 80) ?: null,
                 'valid_until' => $now + \App\Services\UserOnlineService::nodeDataExpirySeconds()]
                 + app(\App\Services\ServerMachine\MachineInstanceRuntime::class)->normalize($payload);
+            // Register before publishing the report so shared-machine readers see the matching binary.
+            try {
+                \App\Services\ServerMachine\Cloud\MachineFailoverAgentRelease::observeUpgrade($machine, $installation, $ip, $runtime);
+            } catch (\Throwable $error) {
+                Log::warning('Failover Agent registration unchanged', ['machine_id' => $machine->id, 'error_type' => get_class($error)]);
+            }
             app(\App\Services\ServerMachine\MachineAddressInventory::class)->record($machine, $installation, $ip, $now, $runtime, $probeReport, $payload['net'] ?? null);
         }
         if ($shared) {

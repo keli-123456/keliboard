@@ -451,9 +451,9 @@ class MachineProviderGroupsTest extends TestCase
             '2026_07_14_000001_add_binary_sha256_to_server_machine_release'] as $name)
             (require base_path("database/migrations/$name.php"))->up();
         $binary = str_repeat('b', 64);
-        config(['machine_provision.new_machine_version' => 'v1']);
+        config(['machine_provision.new_machine_version' => 'v0.1.392']);
         $release = \App\Models\ServerMachineRelease::query()->create(['version' => 'v1', 'binary_sha256' => $binary, 'sha256' => $binary,
-            'component' => 'kelinode-rs', 'platform' => 'linux-x86_64', 'manifest_path' => 'synthetic', 'archive_path' => 'synthetic']);
+            'component' => 'kelinode-rs', 'platform' => 'linux-x86_64', 'manifest_path' => 'synthetic', 'archive_path' => 'synthetic', 'is_default' => true]);
         $auto = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $sid);
         $tick = function (int $generation = 1) use ($auto, $sid) {
             $ticket = bin2hex(random_bytes(16));
@@ -1116,10 +1116,12 @@ class MachineProviderGroupsTest extends TestCase
         $source = \App\Models\MachineOwnedInstance::query()->where('active_policy_id',$policy->id)->sole();
         $probe = app(\App\Services\ServerMachine\MachineEntryProbe::class);
         $config = $probe->configuration();
-        $packet = function ($id,$ip,$at,$reachable,$count=3) use ($config,$report,$manual,$source) {
+        $candidateBuild = [];
+        $packet = function ($id,$ip,$at,$reachable,$count=3) use ($config,$report,$manual,$source,&$candidateBuild) {
             $raw = ['schema'=>1,'revision'=>$config['revision'],'checked_at'=>$at,'state'=>'ready',
                 'targets'=>array_map(fn ($t)=>['id'=>$t['id'],'status'=>$reachable?'reachable':'unreachable','source_ip'=>$ip],$config['targets'])];
             if ($id !== $source->installation_id) {
+                $report['runtime'] = $candidateBuild + $report['runtime'];
                 $raw += ['candidate_session'=>$report['runtime']['observation_session'],'candidate_elapsed_seconds'=>90];
                 if (!$reachable) $raw += ['failed_target_attempts'=>3,'source_failures'=>[$ip=>2],'consecutive_failures'=>2];
             }
@@ -1421,8 +1423,17 @@ class MachineProviderGroupsTest extends TestCase
                     self::assertNull($member->fresh()->credential_wait_task_id);
                 } finally { DB::rollBack(); $private=$saved; }
             }
+            // A manual retry belongs to the same execution. An automatic child has a new task, not a parent execution.
+            $firstBuild = $old->payload['agent_release'];
+            $previous = \App\Models\ServerMachineRelease::findOrFail($firstBuild['id']);
+            $previous->update(['is_default'=>false]);
+            $nextBuild = $previous->replicate();
+            $nextBuild->fill(['is_default'=>true,'version'=>'v2','sha256'=>str_repeat('c',64),'binary_sha256'=>str_repeat('d',64)])->save();
+            if (!$manual) $candidateBuild = $nextBuild->only(['version','binary_sha256']);
             $scan();
             $task=Task::query()->findOrFail($member->fresh()->auto_task_id);
+            self::assertSame($firstBuild, $old->fresh()->payload['agent_release']);
+            self::assertEquals($manual ? $firstBuild : $nextBuild->only(array_keys($firstBuild)), $task->payload['agent_release']);
             self::assertCount(2,$credentials,json_encode([$manual ? \App\Models\MachineFailoverExecutionMember::where('execution_id',$runId)->value('reason') : DB::table(MachineFailoverServiceAuto::TABLE)->value('blocker'),$task->reason]));
             self::assertNotSame($credentials[0],$credentials[1]);
             self::assertSame($old->id,$this->replenishCredential ? $task->payload['pending_source']['credential_resume_after']

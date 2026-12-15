@@ -189,7 +189,7 @@ final class MachineMemberBindingDns
                     [, $i,$p] = $pending();
                     if (isset($p['sent'][$family])) throw new CloudException('dns_outcome_unknown');
                     $p['sent'][$family] = ['admin_id'=>$admin,'at'=>time()];
-                    $i->fill(['verification'=>['binding_dns'=>$p]])->save();
+                    $i->fill(['verification'=>['binding_dns'=>$p] + $i->verification])->save();
                 });
                 $after = array_replace($record,['content'=>$change['to'],'marker'=>$pin['slot_marker']]);
                 $action = ['kind'=>'update','before'=>$record,'after'=>$after];
@@ -217,7 +217,7 @@ final class MachineMemberBindingDns
                         ->update(['address'=>$c['to']]) !== 1) throw new CloudException('ipv6_ownership_unconfirmed');
                 }
                 $p['verified_at'] = time();
-                $i->fill(['verification'=>['binding_dns'=>$p],'active_policy_id'=>$m->policy_id,'status'=>'active'])->save();
+                $i->fill(['verification'=>['binding_dns'=>$p] + $i->verification,'active_policy_id'=>$m->policy_id,'status'=>'active'])->save();
                 app(MachineInstanceOwnership::class)->assertExclusive(Policy::findOrFail($m->policy_id));
                 $this->managed->completeRebind($binding,$snapshot,$admin,$before,$auto,$p['rebind'] ?? null);
                 $service = Service::findOrFail($m->service_id);

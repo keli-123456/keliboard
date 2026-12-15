@@ -364,6 +364,7 @@ final class MachineFailoverOperator
         if (!is_int($release) || $release < 1) throw new CloudException('release_unavailable');
         $expiry = $this->handover->assertStart($grant->id, $service, $revision, $release, $admin);
         if (!hash_equals($grant->context_hash, $context)) throw new CloudException('handover_scope_changed');
+        if ($release !== MachineFailoverAgentRelease::current()['id']) throw new CloudException('release_changed');
         return [$grant, $release, $expiry];
     }
 }
