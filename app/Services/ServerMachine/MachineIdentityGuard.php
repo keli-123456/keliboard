@@ -23,14 +23,33 @@ class MachineIdentityGuard
     {
         $id = NodeReportSource::installation($installation);
         if ($id === null) return $this->conflicted($machineId);
+        return $this->rememberInstallations($machineId, [$id => time()]);
+    }
+
+    // Machine and node endpoints can report in either order. Never let a narrower
+    // node snapshot replace a still-fresh installation seen on another endpoint.
+    private function rememberInstallations(int $machineId, array $seen, bool $ambiguous = false): bool
+    {
         $key = 'machine_installations:' . $machineId;
-        $multiple = Cache::lock($key . ':lock', 5)->block(3, function () use ($key, $id): bool {
+        return Cache::lock($key . ':lock', 5)->block(3, function () use ($key, $machineId, $seen, $ambiguous): bool {
             $rows = $this->fresh((array) Cache::get($key, []));
-            if (isset($rows[$id]) || count($rows) < 8) $rows[$id] = time();
+            foreach ($seen as $id => $at) {
+                if (!isset($rows[$id]) && count($rows) >= 8) {
+                    $ambiguous = true;
+                    break;
+                }
+                $rows[$id] = max($rows[$id] ?? 0, $at);
+            }
+            $overlap = 'machine_report_overlap:' . $machineId;
+            if ($ambiguous) Cache::put($overlap, true, $this->ttl());
+            $unknown = $ambiguous || Cache::has($overlap);
             Cache::put($key, $rows, $this->ttl());
-            return count($rows) > 1;
+            $conflict = count($rows) > 1 || $unknown;
+            if ($conflict && class_exists(Cloud\MachineFailoverDomainState::class)) {
+                Cloud\MachineFailoverDomainState::conflict($machineId, $unknown ? [] : array_keys($rows));
+            }
+            return $conflict;
         });
-        return $multiple || Cache::has('machine_report_overlap:' . $machineId);
     }
 
     public function observeNodeOverlap(int $machineId, array $rows): void
@@ -41,7 +60,18 @@ class MachineIdentityGuard
         $stable = array_filter($fresh, fn ($row) => !empty($row['installation_id']));
         // IP is only corroboration of overlapping legacy reports, never an installation identifier.
         $mixed = $legacyIp && array_filter($stable, fn ($row) => !empty($row['reported_ip']) && $row['reported_ip'] !== $legacyIp);
-        if (count($stable) > 1 || $mixed) Cache::put('machine_report_overlap:' . $machineId, true, $this->ttl());
+        if (count($stable) < 2 && !$mixed) return;
+        $seen = [];
+        $ambiguous = count($stable) !== count($fresh);
+        foreach ($stable as $key => $row) {
+            $id = NodeReportSource::installation($row['installation_id']);
+            if (!$id || $key !== "machine:$machineId:$id" || !is_int($row['last_seen_at']) || $row['last_seen_at'] > time()) {
+                $ambiguous = true;
+                continue;
+            }
+            $seen[$id] = $row['last_seen_at'];
+        }
+        $this->rememberInstallations($machineId, $seen, $ambiguous);
     }
 
     public function conflicted(int $machineId): bool

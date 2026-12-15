@@ -68,7 +68,9 @@ final class MachineFailoverReportConflict
         if ($requiredReporter !== null && ($redis->get('state:conflict:' . $id) !== '1'
             || !in_array($requiredReporter, self::pair($redis, $id) ?? [], true))) return $rows;
         $pair = self::scope($redis, $machine);
-        if (!$pair) {
+        // The pending permit only covers the candidate. Keep already accepted
+        // siblings publishing through their own ownership checks.
+        if (!$pair || ($pair instanceof MachineFailoverPendingReportPair && $requiredReporter !== $pair->reporter())) {
             if ($requiredReporter === null || !($ids = self::pair($redis, $id))) return $rows;
             $old = array_intersect_key($rows, [$requiredReporter => true]);
             $delta = MachineFailoverAcceptedReports::verified($machine, $ids, $requiredReporter, fn () => $merge($old, time()));
@@ -78,7 +80,6 @@ final class MachineFailoverReportConflict
         }
         if ($pair instanceof MachineFailoverPendingReportPair) {
             // Only a new authenticated packet for this installation may update its own evidence.
-            if ($requiredReporter !== $pair->reporter()) return $rows;
             $delta = $pair->reports($merge($pair->reports($rows), time()));
             if (!$delta || ($rows[$requiredReporter] ?? null) === $delta[$requiredReporter]) return $rows;
             $fresh = self::scope($redis, $machine);

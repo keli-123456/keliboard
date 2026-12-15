@@ -12,7 +12,13 @@ use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask;
 use App\Models\ServerMachine;
 use App\Models\ServerMachineRelease;
+use App\Services\Node\NodeInstanceRegistry;
 use App\Services\ServerMachine\Cloud\CloudException;
+use App\Services\ServerMachine\Cloud\MachineAcceptanceEvidence;
+use App\Services\ServerMachine\Cloud\MachineCloudHealth;
+use App\Services\ServerMachine\Cloud\MachineFailoverAcceptedReports;
+use App\Services\ServerMachine\Cloud\MachineFailoverOperatorPermit;
+use App\Services\ServerMachine\Cloud\MachineFailoverReportConflict;
 use App\Services\ServerMachine\Cloud\MachineTemplateRebind;
 use App\Services\ServerMachine\Cloud\MachineFailoverExistingSource;
 use App\Services\ServerMachine\Cloud\MachineFailoverHandoverEvidence;
@@ -796,6 +802,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 self::assertNull(MachineTemplateRebind::pendingDns($sid));
                 self::assertEmpty($service->refresh()->pending_members);
                 self::assertSame('active',$owner->fresh()->status);
+                $this->verifySharedTemplateReports($machine,$otherTask,$otherPolicy->id);
             }
             return;
         }
@@ -843,6 +850,125 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         Bus::assertNothingDispatched();
     }
 
+    private function verifySharedTemplateReports(ServerMachine $machine, MachineProvisionTask $task, int $policy): void
+    {
+        $peer = MachineOwnedInstance::where('status','active')->where('policy_id','!=',$policy)
+            ->whereIn('policy_id', DB::table('v2_machine_failover_member')->where('machine_id',$machine->id)->select('policy_id'))->sole();
+        $ids = [$peer->installation_id, $task->installation_id];
+        $redis = new class extends \Illuminate\Redis\Connections\Connection {
+            public array $map = [];
+            public function createSubscription($channels, \Closure $callback, $method = 'subscribe') {}
+            public function command($method, array $p = []) {
+                return match ($method) {
+                    'get' => $this->map[$p[0]] ?? false,
+                    'setex' => $this->map[$p[0]] = $p[2],
+                };
+            }
+        };
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
+        $row = fn ($id, $ip) => ['installation_id'=>$id,'at'=>time(),'ips'=>[['ip'=>$ip,'observed'=>false]],
+            'runtime'=>['binary_sha256'=>str_repeat('b',64),'version'=>'v0.1.388']];
+        $original = $row($ids[0],$peer->ip);
+        $candidate = $row($ids[1],$task->public_ips[0]);
+        if ($task->status === 'waiting_agent') $candidate = $this->boundNodeReport($candidate,$task->public_ips[0]);
+        $rows = [];
+        $publish = function ($report) use (&$rows,$redis,$machine) {
+            $id=$report['installation_id'];
+            $rows=MachineFailoverReportConflict::mergeReports($redis,$machine,$rows,fn()=>[$id=>$report],$id);
+        };
+        $read = function () use (&$rows,$redis,$machine) {
+            return MachineFailoverReportConflict::workerReports($redis,$machine,fn()=>$rows);
+        };
+        $pin = $task->payload['pending_source'];
+        $publish($row($ids[1],$peer->ip));
+        $publish(['runtime'=>['binary_sha256'=>str_repeat('c',64),'version'=>'v0.1.388']]+$candidate);
+        self::assertSame([], $rows);
+        $publish($candidate);
+        $publish($original);
+        self::assertSame([$ids[0]=>$original], MachineFailoverAcceptedReports::forMonitoring($peer->policy_id,$read));
+        if ($task->status === 'waiting_agent') {
+            self::assertSame([$ids[1]=>$candidate], MachineFailoverOperatorPermit::pending($pin,$read));
+            self::assertSame([], MachineFailoverOperatorPermit::pending(['id'=>'other']+$pin,$read));
+            $auto = DB::table('v2_machine_failover_service_auto')->where('service_id',$pin['service']);
+            DB::beginTransaction();
+            try {
+                $this->verifyBoundNodeHealth($machine,$task,$peer,$policy,$read);
+                $auto->update(['enabled'=>false,'generation'=>$pin['generation']+1]);
+                self::assertSame([], MachineFailoverOperatorPermit::pending($pin,$read));
+                $auto->update(['enabled'=>true,'generation'=>$pin['generation']+2]);
+                $fresh = app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class)->reportPin($task);
+                self::assertSame([], MachineFailoverOperatorPermit::pending($pin,$read));
+                self::assertSame([$ids[1]=>$candidate], MachineFailoverOperatorPermit::pending($fresh,$read));
+                $task->newQuery()->whereKey($task->id)->update(['deadline_at'=>time()-1]);
+                self::assertSame([], MachineFailoverOperatorPermit::pending($fresh,$read));
+            } finally { DB::rollBack(); }
+        } else {
+            $current = MachineOwnedInstance::where('task_id',$task->id)->sole();
+            self::assertSame([], MachineFailoverOperatorPermit::pending($pin,$read));
+            self::assertSame($current->status === 'active' ? [$ids[1]=>$candidate] : [],
+                MachineFailoverAcceptedReports::forMonitoring($policy,$read));
+            self::assertSame([$ids[1]=>$candidate], MachineFailoverAcceptedReports::forDnsObservation($policy,$read));
+            $verification = $tampered = $current->verification;
+            $tampered['binding_dns']['rebind']['seal'] = str_repeat('0',64);
+            $current->update(['verification'=>$tampered]);
+            self::assertSame([], MachineFailoverAcceptedReports::forDnsObservation($policy,$read));
+            $current->update(['verification'=>$verification]);
+        }
+        self::assertSame($candidate,$rows[$ids[1]]);
+        self::assertSame([], $read());
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, [...$ids, str_repeat('f',32)]);
+        MachineFailoverReportConflict::observe($redis, $machine->id, 180, $ids);
+        self::assertSame([], MachineFailoverAcceptedReports::forMonitoring($peer->policy_id,$read));
+        self::assertSame([], MachineFailoverOperatorPermit::pending($pin,$read));
+        self::assertSame([], MachineFailoverAcceptedReports::forDnsObservation($policy,$read));
+    }
+
+    private function boundNodeReport(array $row, string $ip): array
+    {
+        $row['runtime'] += ['configured_nodes'=>[['id'=>56,'protocol'=>'hysteria2','port'=>8443]],
+            'observation_session'=>str_repeat('c',32)];
+        foreach ([10,5,0] as $age) {
+            $row['runtime']['observation_uptime'] = 30-$age;
+            $row['report_streak'] = MachineAddressInventory::reportStreak($row['report_streak'] ?? [],
+                ['public_ipv4'=>$ip],$row['runtime'],$row['at']-$age);
+        }
+        $config = app(MachineEntryProbe::class)->configuration();
+        $row['entry_probe_updated_at'] = $row['at'];
+        $row['entry_probe'] = ['schema'=>1,'revision'=>$config['revision'],'checked_at'=>$row['at'],'state'=>'ready',
+            'targets'=>array_map(fn ($t)=>['id'=>$t['id'],'source_ip'=>$ip,'status'=>'reachable'],$config['targets'])];
+        return $row;
+    }
+
+    private function verifyBoundNodeHealth(ServerMachine $machine, MachineProvisionTask $task, MachineOwnedInstance $peer, int $policy, callable $read): void
+    {
+        \Illuminate\Support\Facades\Schema::table('v2_server', function ($table) {
+            $table->string('type')->nullable();
+            $table->integer('server_port')->nullable();
+        });
+        DB::table('v2_server')->insert(['id'=>56,'machine_id'=>$machine->id,'enabled'=>true,'type'=>'hysteria','server_port'=>8443]);
+        $inventory = $this->getMockBuilder(MachineAddressInventory::class)->onlyMethods(['snapshots'])->getMock();
+        $inventory->method('snapshots')->willReturnCallback(fn () => [$machine->id=>$read()]);
+        $registry = $this->createMock(NodeInstanceRegistry::class);
+        $report = fn ($id) => ['installation_id'=>$id,'machine_id'=>$machine->id,'last_status_at'=>time()];
+        $original = $report($peer->installation_id);
+        $registry->expects(self::exactly(2))->method('snapshot')->with(56)
+            ->willReturn([$original], [$original, $report($task->installation_id)]);
+        $health = new MachineCloudHealth($inventory,$registry);
+        $resource = new MachineCloudResource(['machine_id'=>$machine->id,'installation_id'=>$task->installation_id,
+            'machine_authority'=>$task->machine_authority,'public_ips'=>$task->public_ips]);
+        $check = fn () => MachineFailoverOperatorPermit::pending($task->payload['pending_source'],
+            fn () => $health->snapshot($resource,$task->dispatched_at));
+        self::assertSame(['agent'=>'fresh','nodes'=>'waiting','ready'=>false], $check());
+        $instance = new MachineOwnedInstance(['task_id'=>$task->id,'installation_id'=>$task->installation_id,
+            'ip'=>$task->public_ips[0],'binary_sha256'=>str_repeat('b',64),'version'=>'v0.1.388']);
+        $evidence = MachineFailoverOperatorPermit::pending($task->payload['pending_source'],
+            fn () => (new MachineAcceptanceEvidence($inventory,$health))->capture($instance,\App\Models\MachineFailoverPolicy::findOrFail($policy)));
+        self::assertSame([56],array_column($evidence['nodes'],'id'));
+        self::assertSame($instance->ip,$evidence['ip']);
+        self::assertCount(3,$evidence['first_report_times']);
+        self::assertSame($evidence['first_report_times'][2],$evidence['first_ipv4_checked_at']);
+    }
+
     private function acceptTemplateSource(MachineProvisionTask $source,array $entry,object $automation,
         \App\Models\MachineFailoverPolicy $next,ServerMachine $machine,bool $second=false): MachineProvisionTask
     {
@@ -862,7 +988,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         DB::transaction(fn()=>$pending->assertTask($task,$pin,true,true));
         try { DB::transaction(fn()=>$pending->assertTask($task,$pin,true,true)); self::fail('Duplicate task binding'); }
         catch (CloudException $e) { self::assertSame('initial_source_scope_changed',$e->getMessage()); }
-        $task->update(['status'=>'awaiting_acceptance','bootstrap_state'=>'succeeded','dispatched_at'=>time()-40,
+        $task->update(['status'=>'awaiting_acceptance','bootstrap_state'=>'succeeded','bootstrap_at'=>time()-35,'dispatched_at'=>time()-40,
             'external_id'=>$second ? '8686' : '8484','provider_created_at'=>'2026-12-10T01:02:03Z',
             'public_ips'=>$second ? ['8.26.56.31','2606:4700::1114'] : ['8.26.56.29','2606:4700::1113']]);
         $console=new \ReflectionProperty(app(),'isRunningInConsole');
@@ -871,6 +997,11 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             $console->setValue(app(),false);
             self::assertTrue($pending->assertCallback($task));
         } finally { $console->setValue(app(),$wasConsole); }
+        if ($second) {
+            $task->update(['status'=>'waiting_agent']);
+            $this->verifySharedTemplateReports($machine,$task,$next->id);
+            $task->update(['status'=>'awaiting_acceptance']);
+        }
         app(MachineAddressInventory::class)->record($machine,$task->installation_id,[
             'public_ipv4'=>$task->public_ips[0],'public_ipv6'=>$task->public_ips[1]],time(),[
             'binary_sha256'=>str_repeat('b',64),'version'=>'v0.1.388','observation_session'=>str_repeat('c',32)]);
@@ -890,6 +1021,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         $reports[]=time()-2;
         self::assertNull($scan->invoke($auto,$automation));
         self::assertSame('accepted',$task->refresh()->status);
+        if ($second) $this->verifySharedTemplateReports($machine,$task,$next->id);
         return $task;
     }
 }

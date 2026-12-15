@@ -1,4 +1,12 @@
-"""Adapt the existing private-state overlay without changing its Redis ACL or public identity guard."""
+"""Assemble shared report ingress while preserving private Redis readers and ACLs."""
+
+from hashlib import sha256
+from pathlib import Path
+
+
+def _public_guard() -> str:
+    guard = Path(__file__).resolve().parents[2] / "app/Services/ServerMachine/MachineIdentityGuard.php"
+    return guard.read_text(encoding="utf-8")
 
 
 def once(source: str, original: str, updated: str) -> str:
@@ -30,14 +38,23 @@ def patch_guard(source: str) -> str:
 
 
 def patch_source_presence(source: str) -> str:
-    """Keep the private conflict/Redis implementation; copy only the public HTTP hook."""
-    from pathlib import Path
-    guard = Path(__file__).resolve().parents[2] / "app/Services/ServerMachine/MachineIdentityGuard.php"
+    """Upgrade the pre-presence baseline, keeping the private evidence readers."""
     begin = "    public function observe(int $machineId, Request $request): bool\n"
     end = "    public function observeInstallation("
-    public = guard.read_text(encoding="utf-8").split(begin, 1)[1].split(end, 1)[0]
+    public = _public_guard().split(begin, 1)[1].split(end, 1)[0]
     original = "    {\n        return $this->observeInstallation($machineId, $request->header('X-Keli-Instance-Id'));\n    }\n"
-    return once(source, begin + original + end, begin + public + end)
+    return patch_node_overlap(once(source, begin + original + end, begin + public + end))
+
+
+def patch_node_overlap(source: str) -> str:
+    """Use the same identity writers for public and privately assembled Web."""
+    begin = "    public function observeInstallation("
+    end = "    public function conflicted("
+    old = source[source.index(begin):source.index(end)]
+    if sha256(old.encode()).hexdigest() != "459b470cb67cc394933c4bc3ad5ee7df1aa3bfc2a716f341d2def268377c6b81":
+        raise ValueError("private overlap writer changed")
+    public = _public_guard()
+    return once(source, old, public[public.index(begin):public.index(end)])
 
 
 def patch_domain(source: str) -> str:

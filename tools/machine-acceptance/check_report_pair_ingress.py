@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVER = "app/Services/ServerMachine/"
 FILES = {
     "app/Http/Controllers/V2/Server/MachineController.php": patch_pair_controller,
+    "app/Services/Node/NodeInstanceRegistry.php": None,
     SERVER + "MachineAddressInventory.php": patch_pair_inventory,
     SERVER + "Cloud/MachineFailoverDomainState.php": patch_pair_publisher,
     SERVER + "MachineIdentityGuard.php": patch_source_presence,
@@ -38,7 +39,7 @@ def main():
         boot = work / "bootstrap.php"
         boot.write_text("<?php\nrequire getenv('KELI_TEST_BOOTSTRAP');\n" + "\n".join(requires), encoding="utf-8")
         return subprocess.run([args.php, "vendor/bin/phpunit", "--bootstrap", str(boot),
-                               "--filter", "test_private_overlap_ingress_from_http_status_and_telemetry|test_private_candidate_error_survives",
+                               "--filter", "test_private_overlap_ingress_|test_private_candidate_error_survives",
                                "tests/Integration/PlannedOverlapIngressTest.php"], cwd=ROOT, timeout=90,
                               env={**os.environ, "KELI_TEST_BOOTSTRAP": str(args.bootstrap.resolve())}).returncode
 

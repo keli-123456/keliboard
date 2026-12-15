@@ -171,6 +171,22 @@ final class MachineTemplateRebind
             && MachineFailoverMemberDns::accepted($task->evidence ?? [],(int)$task->dispatched_at,(int)$task->finished_at);
     }
 
+    public static function reportSince(Member $member, Instance $owner, Task $task): ?int
+    {
+        $plan = $owner->verification['binding_dns'] ?? [];
+        $proof = $plan['rebind'] ?? null;
+        if (!is_array($proof) || !is_int($plan['admin'] ?? null) || !is_string($plan['context'] ?? null)
+            || !is_string($plan['binding'] ?? null) || !is_string($plan['digest'] ?? null)
+            || ($proof['digest'] ?? null) !== $plan['digest'] || !$task->finished_at) return null;
+        try {
+            self::verify($proof, $plan['admin'], $plan['context'], $plan['binding']);
+        } catch (CloudException) { return null; }
+        if (!self::ready($member, $owner, $task, $proof)) return null;
+        if ($owner->status === 'dns_pending') return $task->finished_at;
+        $verified = $plan['verified_at'] ?? null;
+        return is_int($verified) && $verified >= $task->finished_at ? $verified : null;
+    }
+
     public static function pendingDns(int $service): ?Instance
     {
         return Instance::where('status','dns_pending')->whereIn('policy_id',Member::where('service_id',$service)->select('policy_id'))->first();

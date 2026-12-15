@@ -146,7 +146,10 @@ final class MachineFailoverAcceptedReports
             return MachineFailoverPendingReportPair::candidateReport($t,$ips[0],$read());
         }
         if ($publisher === null && $policy === null) return [];
-        $owned = $known->filter(fn ($i) => $i->resource_id && $i->status === 'active' && $i->active_policy_id === $i->policy_id);
+        $owned = $known->filter(fn ($i) => $i->resource_id && (
+            ($i->status === 'active' && $i->active_policy_id === $i->policy_id)
+            || ($i->status === 'dns_pending' && $i->active_policy_id === null && isset($i->verification['binding_dns']['rebind']))
+        ));
         if ($owned->pluck('ip')->unique()->count() !== $owned->count()) return [];
         $i = $publisher !== null ? $owned->firstWhere('installation_id', $publisher) : $owned->firstWhere('policy_id', $policy);
         if (!$i instanceof MachineOwnedInstance || !in_array($i->installation_id,$ids,true)) return [];
@@ -159,7 +162,14 @@ final class MachineFailoverAcceptedReports
         $rebound = MachineFailoverSourceAdmission::rebound($member,$i,$task);
         if (!$rebound && ($task->evidence['ipv4_probe'] ?? null) !== 'reachable') return [];
         $since = $member->auto_joined_at;
-        if ($rebound) {
+        $binding = $i->verification['binding_dns'] ?? [];
+        if (isset($binding['rebind'])) {
+            // A template rebind is neither an adopted instance nor a native
+            // replacement. Its signed first-instance receipt pins this reporter.
+            if ($i->status === 'dns_pending' && $publisher === null && !self::$dnsRead) return [];
+            $since = MachineTemplateRebind::reportSince($member,$i,$task);
+            if (!$since) return [];
+        } elseif ($rebound) {
             $since = $task->finished_at;
             if (!$since) return [];
         } elseif (!$since) {

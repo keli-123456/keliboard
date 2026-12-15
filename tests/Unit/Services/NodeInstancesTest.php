@@ -263,6 +263,34 @@ final class NodeInstancesTest extends TestCase
         $this->assertTrue($guard->observe(1, $this->request(str_repeat('b', 32))));
         $this->assertTrue($guard->conflicted(1)); $this->assertFalse($guard->conflicted(2));
     }
+    public function test_node_overlap_merges_fresh_installations_without_replaying_old_machine_heartbeats(): void
+    {
+        $guard = new MachineIdentityGuard();
+        $a = str_repeat('a',32); $b = str_repeat('b',32); $c = str_repeat('c',32);
+        $now = time();
+        $guard->observeInstallation(21,$c);
+        $rows = [];
+        foreach ([$a=>$now-50, $b=>$now-5, str_repeat('d',32)=>$now-181] as $id=>$at) {
+            $source = NodeReportSource::from($this->request($id,21));
+            $rows[$source['key']] = $source + ['last_seen_at'=>$at];
+        }
+        $guard->observeNodeOverlap(21,$rows);
+        self::assertTrue($guard->conflicted(21));
+        self::assertFalse(Cache::has('machine_report_overlap:21'));
+        $seen = Cache::get('machine_installations:21');
+        self::assertEqualsCanonicalizing([$a,$b,$c], array_keys($seen));
+        self::assertSame($now-50, $seen[$a]);
+        $guard->observeInstallation(21,$a);
+        $guard->observeNodeOverlap(21,$rows);
+        self::assertGreaterThanOrEqual($now, Cache::get('machine_installations:21')[$a]);
+        $rows['machine:21:'.$b]['installation_id'] = $a;
+        $guard->observeNodeOverlap(21,$rows);
+        self::assertTrue(Cache::has('machine_report_overlap:21'));
+        foreach (range(0,8) as $digit) $guard->observeInstallation(22,str_repeat((string)$digit,32));
+        self::assertCount(8, Cache::get('machine_installations:22'));
+        self::assertTrue(Cache::has('machine_report_overlap:22'));
+    }
+
     public function test_per_machine_automatic_certificate_sharing_is_rejected(): void {
         $a = $this->machine('a'); $b = $this->machine('b');
         $node = $this->node($a->id, ['tls_settings' => ['cert_mode' => 'self']], 'trusttunnel');

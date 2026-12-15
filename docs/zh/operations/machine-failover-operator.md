@@ -49,6 +49,8 @@ php artisan machines:work-operator-failover --check-dns-runtime
 
 若普通监控已有三条上报，而任务仍显示「等待 Agent 上报」，先比对候选在专用证据中的上报时间和探测时间，不要因此重新建机。对已具备身份配对校验的私有运行包，Web 还须应用同一适配脚本中的 `patch_pair_controller`、`patch_pair_inventory`、`patch_pair_publisher`，并配套更新 `MachineFailoverReportConflict`。写入仅限本次收到的状态或探测，不把共享上报当作独占上报，也不发布到待命采集。工作器仍须按原授权读取。可在本地对修复前的私有 Web 目录运行 `python tools/machine-acceptance/check_report_pair_ingress.py <目录>`，用内存数据库和测试 Redis 连接复核实际接收方法。
 
+共用面板机器并绑定节点时，已带离线上报钩子的私有 Web 包需对原版 `MachineIdentityGuard.php` 单独应用一次 `patch_node_overlap`；旧包的 `patch_source_presence` 已包含此步，勿重复应用。保留私有读取方法，核对 `NodeInstanceRegistry.php` 的节点上报和读取路径，并同步 Web、工作器与采集器使用的 `MachineFailoverReportConflict`、`MachineFailoverAcceptedReports`、`MachineTemplateRebind` 和 `MachineMemberBindingDns`。原有身份不明标记等待自然过期，不手动清除。按安装身份分开核对本机上报、绑定节点回执和原任务时限；开关关闭或任务超时不能当作验收通过。
+
 旧入口会同时显示交接授权与 DNS 原记录核验的阻塞原因。旧入口缺少归属标记，或任一入口的服务商读回失败时不会创建候选；已核验的原记录 ID 会绑定到确认，工作器在建机前再次核对。预览不接纳 DNS、不签发授权。
 
 ### 一次性托管现有默认 A

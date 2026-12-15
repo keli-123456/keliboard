@@ -3,6 +3,8 @@
 namespace Tests\Integration;
 
 use App\Http\Controllers\V2\Server\MachineController;
+use App\Services\Node\{NodeInstanceRegistry,NodeReportSource};
+use App\Services\ServerMachine\Cloud\MachineFailoverReportConflict;
 use App\Services\ServerMachine\Cloud\{MachineFailoverAgentOnly,MachineFailoverDomainState,MachineFailoverOperatorPermit,MachineFailoverOperatorRedis};
 use App\Services\ServerMachine\{MachineAddressInventory,MachineEntryProbe,MachineIdentityGuard};
 use Illuminate\Http\Request;
@@ -70,6 +72,42 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
         self::assertSame($now, $read()['entry_probe']['checked_at']);
     }
 
+    private function nodeReport(int $machine, string $id, int $node = 56): void
+    {
+        $request = Request::create('/fixture', 'POST', [], [], [], ['HTTP_X_KELI_INSTANCE_ID' => $id]);
+        $request->attributes->set('node_report_source', NodeReportSource::resolve($request, $machine));
+        self::assertTrue(app(NodeInstanceRegistry::class)->record((object) ['id'=>$node], $request, ['last_status_at'=>time()]));
+    }
+
+    public function test_private_overlap_ingress_keeps_all_identities_and_never_clears_an_ambiguous_report(): void
+    {
+        $this->privateStore();
+        \App\Models\MachineFailoverMember::create(['machine_id'=>21,'name'=>'123','policy_id'=>4,'service_id'=>1,
+            'policy_revision'=>2,'priority'=>1,'enabled'=>true]);
+        config(['machine_failover.operator_private_state'=>true]);
+        $guard = app(MachineIdentityGuard::class);
+        $redis = ReportFixtureRedis::$store;
+        $ids = [str_repeat('a',32), str_repeat('b',32)];
+        $this->nodeReport(21, $ids[0]);
+        $this->nodeReport(22, str_repeat('c',32));
+        $this->nodeReport(21, $ids[1]);
+        self::assertTrue($guard->conflicted(21));
+        self::assertFalse($guard->conflicted(22));
+        self::assertSame($ids, MachineFailoverReportConflict::pair($redis,21));
+        $reports = MachineFailoverDomainState::withEvidence(fn () => app(NodeInstanceRegistry::class)->snapshot(56));
+        self::assertSame($ids, array_column($reports, 'installation_id'));
+        self::assertSame([21,21], array_column($reports, 'machine_id'));
+        self::assertCount(2, array_column($reports, 'last_status_at'));
+        self::assertTrue($guard->observeInstallation(21,$ids[0]));
+        self::assertSame($ids, MachineFailoverReportConflict::pair($redis,21));
+        $this->nodeReport(21, '');
+        self::assertNull(MachineFailoverReportConflict::pair($redis,21));
+        $this->nodeReport(21, $ids[0],57);
+        $this->nodeReport(21, $ids[1],57);
+        self::assertTrue($guard->observeInstallation(21,$ids[1]));
+        self::assertNull(MachineFailoverReportConflict::pair($redis,21));
+    }
+
     public function test_private_overlap_ingress_from_http_status_and_telemetry(): void
     {
         $this->privateStore();
@@ -98,6 +136,10 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
             } finally { Carbon::setTestNow(); }
         };
         app(MachineIdentityGuard::class)->observeInstallation($machine->id, $old);
+        $this->nodeReport($machine->id, $old);
+        $this->nodeReport($machine->id, $next);
+        self::assertSame([$old,$next], MachineFailoverReportConflict::pair(ReportFixtureRedis::$store,$machine->id));
+        self::assertSame([], $workerRead(), 'Node overlap alone is not machine evidence');
         foreach ([-6, -5] as $i) $status($next, $ip, $now + $i);
         self::assertFalse(MachineFailoverAgentOnly::consecutive($workerRead()[$next] ?? [], $task->dispatched_at, $now, [$ip]));
         self::assertSame('waiting_reports', $this->operatorTick(['id'=>$run->id])['members'][0]['phase']);

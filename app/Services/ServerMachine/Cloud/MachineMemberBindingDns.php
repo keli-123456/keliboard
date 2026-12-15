@@ -146,7 +146,8 @@ final class MachineMemberBindingDns
         $candidate->fill(['status'=>'active','active_policy_id'=>$policy->id]);
         $ips = app(MachineNativeDnsAdmission::class)->sourcePin($policy,$candidate)['addresses'];
         $machine = ServerMachine::findOrFail($m->machine_id);
-        $report = app(MachineAddressInventory::class)->snapshots([$machine],true)[$machine->id][$i->installation_id] ?? [];
+        $read = fn () => app(MachineAddressInventory::class)->snapshots([$machine],true)[$machine->id][$i->installation_id] ?? [];
+        $report = $auto ? MachineFailoverAcceptedReports::forDnsObservation($m->policy_id, $read) : $read();
         $reported = array_column(array_filter($report['ips'] ?? [],fn($r)=>($r['observed'] ?? true) === false),'ip');
         if (($report['installation_id'] ?? null) !== $i->installation_id || ($report['at'] ?? 0) < time()-180
             || $report['at'] > time()+30 || ($report['runtime']['binary_sha256'] ?? null) !== $i->binary_sha256
