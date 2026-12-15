@@ -6,6 +6,7 @@ namespace Tests\Unit\Http;
 
 use App\Http\Controllers\V2\Admin\Server\ManageController;
 use App\Models\Server;
+use App\Services\ServerMachine\Cloud\MachineEntryDomainNodes;
 use App\Services\ServerTlsCertificateResolver;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Request;
@@ -90,6 +91,36 @@ final class ServerManageTlsCertificateTest extends TestCase
             str_repeat('a', 64),
             app(ServerTlsCertificateResolver::class)->resolveHysteriaPinSha256($server)
         );
+    }
+
+    public function test_get_nodes_follows_the_subscription_domain_without_overwriting_the_custom_host(): void
+    {
+        $base = ['name'=>'linjp','type'=>'trojan','port'=>'443','server_port'=>8443,'machine_id'=>21,'group_ids'=>'[]','protocol_settings'=>'{}'];
+        DB::table('v2_server')->insert([
+            ['id'=>56,'host'=>'manual.example.test','sort'=>1]+$base,
+            ['id'=>57,'host'=>'sibling.example.test','sort'=>2]+$base,
+        ]);
+        Schema::create(MachineEntryDomainNodes::TABLE, function (Blueprint $table): void {
+            $table->unsignedBigInteger('node_id')->primary();
+            $table->string('hostname');
+        });
+        $binding = DB::table(MachineEntryDomainNodes::TABLE)->where('node_id',56);
+        $binding->insert(['node_id'=>56,'hostname'=>'usdo1.example.test']);
+        $list = fn () => (new ManageController())->getNodes(Request::create('/api/v2/admin/server/manage/getNodes'))->getData(true)['data'];
+        foreach (['usdo1.example.test','linjp11.example.test'] as $hostname) {
+            $binding->update(['hostname'=>$hostname]);
+            $nodes = $list();
+            self::assertSame([56,57],array_column($nodes,'id'));
+            self::assertSame('manual.example.test',$nodes[0]['host']);
+            self::assertSame($hostname,$nodes[0]['service_hostname']);
+            self::assertSame($hostname,MachineEntryDomainNodes::forSubscription($nodes)[0]['host']);
+            self::assertArrayNotHasKey('service_hostname',$nodes[1]);
+            self::assertSame('sibling.example.test',$nodes[1]['host']);
+        }
+        $binding->delete();
+        $node = $list()[0];
+        self::assertArrayNotHasKey('service_hostname',$node);
+        self::assertSame('manual.example.test',$node['host']);
     }
 
     private function createTables(): void

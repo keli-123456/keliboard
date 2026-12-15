@@ -7,6 +7,7 @@ use App\Http\Requests\Admin\ServerSave;
 use App\Models\Server;
 use App\Models\ServerGroup;
 use App\Services\NodeRealtime\NodeRealtimePublisher;
+use App\Services\ServerMachine\Cloud\MachineEntryDomainNodes;
 use App\Services\ServerService;
 use App\Support\ProtocolCapabilityService;
 use Illuminate\Http\Request;
@@ -41,13 +42,9 @@ class ManageController extends Controller
     {
         $servers = ServerService::getAllServers();
         $instanceSummaries = app(\App\Services\Node\NodeInstanceRegistry::class)->summaries($servers);
-        $tlsCertificatesByServer = $this->tlsCertificatesByServer(
-            $servers->pluck('id')
-                ->map(fn ($id): int => (int) $id)
-                ->filter(fn (int $id): bool => $id > 0)
-                ->values()
-                ->all()
-        );
+        $serverIds = $servers->pluck('id')->map(fn ($id): int => (int) $id)->filter(fn (int $id): bool => $id > 0)->values()->all();
+        $tlsCertificatesByServer = $this->tlsCertificatesByServer($serverIds);
+        $serviceHosts = MachineEntryDomainNodes::hostnames($serverIds);
         $groupIds = $servers
             ->flatMap(fn (Server $server): array => (array) ($server->group_ids ?? []))
             ->map(fn ($id): int => (int) $id)
@@ -67,7 +64,9 @@ class ManageController extends Controller
             ? collect()
             : Server::whereIn('id', $parentIds)->get()->keyBy('id');
 
-        $servers = $servers->map(function (Server $item) use ($groups, $parents, $tlsCertificatesByServer, $instanceSummaries) {
+        $servers = $servers->map(function (Server $item) use ($groups, $parents, $tlsCertificatesByServer, $instanceSummaries, $serviceHosts) {
+            // The editor and bulk updates still need the saved custom host.
+            if (isset($serviceHosts[$item->id])) $item['service_hostname'] = $serviceHosts[$item->id];
             $item['instance_summary'] = $instanceSummaries[(int) $item->id];
             $item['groups'] = collect((array) ($item->group_ids ?? []))
                 ->map(fn ($id) => $groups->get((int) $id))

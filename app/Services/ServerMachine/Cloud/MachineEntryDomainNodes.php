@@ -13,10 +13,17 @@ final class MachineEntryDomainNodes
 {
     public const TABLE = 'v2_node_entry_domain';
 
+    /** @return array<int,string> Current entry hostname keyed by node ID. */
+    public static function hostnames(array $nodeIds): array
+    {
+        if (!$nodeIds || !Schema::hasTable(self::TABLE)) return [];
+        return DB::table(self::TABLE)->useWritePdo()->whereIn('node_id',$nodeIds)->pluck('hostname','node_id')->all();
+    }
+
     public static function forSubscription(array $servers): array
     {
-        if (!$servers || !Schema::hasTable(self::TABLE)) return $servers;
-        $hosts = DB::table(self::TABLE)->useWritePdo()->whereIn('node_id',array_column($servers,'id'))->pluck('hostname','node_id');
+        $hosts = self::hostnames(array_column($servers,'id'));
+        if (!$hosts) return $servers;
         foreach ($servers as &$server) {
             if (!isset($hosts[$server['id']])) continue;
             $server['host'] = $hosts[$server['id']];
