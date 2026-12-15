@@ -399,6 +399,10 @@ trait TestsHandoverDispatch
         };
         $this->retryClock->at = $at - 63;
         app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
+        foreach ([-65,-64] as $i) $this->report($a,$task,$task->public_ips[0],false,$at+$i);
+        $run = $this->operatorTick($run);
+        self::assertSame('waiting_reports',$run['members'][0]['phase']);
+        self::assertSame(0,$this->candidateDeletes);
         $this->report($a, $task, $task->public_ips[0], false, $at - 63);
         $run = $this->operatorTick($run);
         self::assertSame('checking_ipv4', $run['members'][0]['phase'], json_encode($run));
@@ -993,6 +997,18 @@ trait TestsHandoverDispatch
         if ($paired) {
             self::assertSame($untouched,array_intersect_key($this->records,$untouched));
             self::assertSame($ip,$this->records[ManagedRecord::query()->whereNotNull('active_service_id')->sole()->payload['pin']['id']]['Value']);
+            $journal = DnsRun::query()->sole();
+            $saved = \App\Models\MachineFailoverDnsSet::query()->findOrFail($journal->set_id);
+            self::assertNotSame($journal->set_revision,$saved->revision);
+            $retirement = app(\App\Services\ServerMachine\Cloud\MachineCloudRetirement::class);
+            $verify = new \ReflectionMethod($retirement,'verifyPublication');
+            $raw = app(\App\Services\ServerMachine\Dns\DnsProviderClient::class)->inspectRecordSet(
+                \App\Models\MachineDnsCredential::findOrFail($saved->credential_id),$saved->toArray());
+            $verify->invoke($retirement,$journal,$saved,$raw);
+            foreach ($raw as &$record) if ($record['id'] === $pin['id']) $record['marker'] = 'changed';
+            unset($record);
+            $this->code('managed_dns_identity_changed',fn () => $verify->invoke($retirement,$journal,$saved,$raw));
+            self::assertSame(1,$this->dnsWrites);
             return;
         }
         if ($disableInFlight) {
@@ -3225,9 +3241,9 @@ trait TestsHandoverDispatch
         self::assertSame(0, $this->dnsWrites);
     }
 
-    private function deferredOperator(bool $managed = false): array
+    private function deferredOperator(bool $managed = false, bool $bound = false): array
     {
-        [$service, , $operator, $member] = $this->plannedOperator();
+        [$service, , $operator, $member] = $this->plannedOperator($bound);
         if ($managed) {
             $this->handoverSchema();
             $this->enrollManualRecord($service, $operator, $member);
@@ -3296,9 +3312,10 @@ trait TestsHandoverDispatch
     #[\PHPUnit\Framework\Attributes\TestWith([false, false, false, 'uncertain'], 'admin stops with uncertain readback')]
     #[\PHPUnit\Framework\Attributes\TestWith([false, false, false, 'early'], 'admin stops before first absence read')]
     #[\PHPUnit\Framework\Attributes\TestWith([false, true, false, 'scheduled'], 'admin stops and the dedicated service scan confirms deletion')]
-    public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel, bool $shared = false, bool $twice = false, string $stop = ''): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false, false, false, '', true], 'bound business node confirms cleanup and retries')]
+    public function test_planned_retry_requires_opt_in_two_absences_cooldown_and_same_generation(bool $cancel, bool $shared = false, bool $twice = false, string $stop = '', bool $bound = false): void
     {
-        [$id, $operator, $admin, $preview] = $this->deferredOperator(true);
+        [$id, $operator, $admin, $preview] = $this->deferredOperator(true, $bound);
         $modern = $shared || $twice;
         if ($modern) (require base_path('database/migrations/2026_12_07_000002_create_machine_failover_pool.php'))->up();
         self::assertArrayNotHasKey('retry_confirmation', $preview());
@@ -3331,9 +3348,9 @@ trait TestsHandoverDispatch
         app()->instance(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class, $this->retryClock);
         $base = $this->retryClock->at = time();
         $task->fill(['dispatched_at' => $base - 75])->save();
-        $report = function ($n) use ($base, $task) {
+        $report = function ($n) use ($base, $task, $bound) {
             $this->retryClock->at = $base+$n;
-            $this->report($this->fixtures[0], $task, $task->public_ips[0], false, $base+$n, true, uptime: 200+$n);
+            $this->report($this->fixtures[0], $task, $task->public_ips[0], false, $base+$n, !$bound, uptime: 200+$n);
         };
         $tick = fn () => $this->operatorTick(['id' => $run->id]);
         $row = DB::table(MachineFailoverServiceAuto::TABLE)->sole();
@@ -3477,6 +3494,23 @@ trait TestsHandoverDispatch
         self::assertNull($next($row));
         ++$this->retryClock->at;
         self::assertSame($run->id, $next($row)['parent']);
+        if ($bound) {
+            $intent = $next($row);
+            $key = 'node_instances:'.$task->machine_id;
+            $previous = Cache::get($key);
+            $rows = $previous;
+            $rows[$task->installation_id]['last_seen_at'] = $intent['cleaned'][$task->id]['at'] + 1;
+            Cache::put($key,$rows,300);
+            try {
+                \App\Services\ServerMachine\Cloud\MachinePlannedRetry::duringContinuation($intent,
+                    fn () => app(\App\Services\ServerMachine\Cloud\MachineInstanceOwnership::class)->assertExclusive($this->fixtures[0]['policy']));
+                self::fail('A new report after confirmed deletion must block the retry');
+            } catch (\App\Services\ServerMachine\Cloud\CloudException $error) {
+                self::assertSame('shared_node_group',$error->getMessage());
+            } finally {
+                Cache::put($key,$previous,300);
+            }
+        }
         if ($cancel) {
             $auto->configure($id, $revision, 1, false, $admin);
             self::assertNull($progress()['retry_at']);
@@ -3564,7 +3598,7 @@ trait TestsHandoverDispatch
         }
         $nextTask->fill(['dispatched_at' => time() - 15])->save();
         foreach ([-8, -7, -6] as $i) {
-            $this->report($this->fixtures[0], $nextTask, $nextTask->public_ips[0], true, time()+$i, true, uptime: 110+$i);
+            $this->report($this->fixtures[0], $nextTask, $nextTask->public_ips[0], true, time()+$i, !$bound, uptime: 110+$i);
         }
         $target = ['id' => $second->id];
         for ($i = 0; $i < 14 && ($target['status'] ?? 'running') === 'running'; ++$i) {

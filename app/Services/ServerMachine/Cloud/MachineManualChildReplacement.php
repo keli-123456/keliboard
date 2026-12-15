@@ -71,26 +71,10 @@ final class MachineManualChildReplacement
             || !MachineIntentJson::same(MachineFailoverManagedDns::memberAllowance($service) ?? [], MachineFailoverMemberDns::scope($anchor)))
             throw new CloudException('managed_dns_scope_changed');
         $managed->assertCurrent($binding,$snapshot,$admin,$anchor['member_id'],initiating:true,settingsOnly:true);
-        $this->checkDnsReceipts($snapshot['member_dns_scope']['saved_set'] ?? $snapshot['dns_sets'][0],$service,$id,$anchor['ttl']);
+        MachineFailoverMemberDns::checkReceipts($snapshot['member_dns_scope']['saved_set'] ?? $snapshot['dns_sets'][0],$service,$id,$anchor['ttl']);
         $this->handover->assertSettledForManaged($service);
         if (MachineFailoverPool::conflicts($service, $anchor['hostname'])) throw new CloudException('handover_slot_held');
         return $scope + ['managed_record'=>$binding->id];
-    }
-
-    private function checkDnsReceipts(array $set, int $service, int $member, int $originalTtl): void
-    {
-        if (!Schema::hasTable(MachineFailoverMemberDns::TABLE) || !Schema::hasTable(MachineMemberIpv6Sync::SETTINGS))
-            throw new CloudException('runtime_migration_required');
-        MachineManagedDnsTtl::assertSettled($set['id']);
-        $a = DB::table(MachineFailoverMemberDns::TABLE)->useWritePdo()->where('service_id',$service)->where('member_id',$member)->first();
-        if ($a && (!$a->record_id || $a->desired_ip !== $a->published_ip || !$a->verified_at))
-            throw new CloudException('member_dns_unconfirmed');
-        if ($a && (int)($a->publication_ttl ?? $originalTtl) !== $set['ttl']) throw new CloudException('dns_ttl_readback_unconfirmed');
-        if (!DB::table(MachineMemberIpv6Sync::SETTINGS)->useWritePdo()->where('set_id',$set['id'])->where('enabled',true)->exists()) return;
-        if (!Schema::hasTable(MachineMemberIpv6Sync::RECORDS)) throw new CloudException('runtime_migration_required');
-        $aaaa = DB::table(MachineMemberIpv6Sync::RECORDS)->useWritePdo()->where('set_id',$set['id'])->where('member_id',$member)->first();
-        if ($aaaa && (!$aaaa->record_id || $aaaa->state !== 'verified')) throw new CloudException('ipv6_readback_unconfirmed');
-        if ($aaaa && (int)($aaaa->publication_ttl ?? $set['ttl']) !== $set['ttl']) throw new CloudException('dns_ttl_readback_unconfirmed');
     }
 
     public function start(array $scope,int $admin,string $request,int $expiry, ?array $retry = null): array

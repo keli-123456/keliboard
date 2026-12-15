@@ -14,9 +14,10 @@ final class MachineManagedDnsTtl
 {
     public const PENDING = 'v2_failover_dns_ttl_pending';
 
-    public static function assertSettled(int $set): void
+    public static function assertSettled(int $set, ?string $record = null): void
     {
-        if (Schema::hasTable(self::PENDING) && DB::table(self::PENDING)->useWritePdo()->where('set_id',$set)->exists())
+        if (Schema::hasTable(self::PENDING) && DB::table(self::PENDING)->useWritePdo()->where('set_id',$set)
+            ->when($record !== null, fn ($q) => $q->where('record_id',$record))->exists())
             throw new CloudException('dns_ttl_readback_unconfirmed');
     }
 
@@ -50,7 +51,7 @@ final class MachineManagedDnsTtl
         } else {
             if ($before['ttl'] !== $oldTtl) throw new CloudException('dns_ownership_changed');
             if ($before === $expected) return;
-            self::assertSettled($set['id']);
+            self::assertSettled($set['id'], $id);
             if ($set['provider'] === 'aliyun' && $set['ttl'] < DnsProviderClient::ALIYUN_STANDARD_TTL) {
                 $min = $provider->aliyunDomainMinTtl($credential,$set['zone']);
                 if ($min === null) throw new CloudException('dns_ttl_unverified');

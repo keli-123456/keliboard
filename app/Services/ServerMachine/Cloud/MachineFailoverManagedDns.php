@@ -470,9 +470,9 @@ final class MachineFailoverManagedDns
 
     public function applyIdentity(Binding $binding, array $set, array $rows): array
     {
-        MachineManagedDnsTtl::assertSettled($set['id']);
+        MachineManagedDnsTtl::assertSettled($set['id'], $binding->payload['pin']['id']);
         $pin = $binding->payload['pin'];
-        $rows = MachineFailoverMemberDns::anchorRows($binding->service_id, $pin, $rows);
+        $rows = MachineFailoverMemberDns::anchorRows($binding->service_id, $pin, $rows, pinnedWrite: true);
         $record = $this->singleRecord(($set['provider'] === 'cloudflare' || !empty($pin['entry_selected'])) ? $this->pinnedAnchor($rows,$pin['id']) : $rows);
         if (!MachineFailoverMemberDns::matchesProvider($pin,$set['provider'],$set['zone']) || $set['id'] !== $pin['set_id'] || $set['revision'] !== $pin['set_revision']
             || $set['credential_id'] !== $pin['credential_id'] || $set['credential_revision'] !== $pin['credential_revision']
@@ -485,7 +485,7 @@ final class MachineFailoverManagedDns
 
     public function assertUpdate(Binding $binding, array $set, array $action, ?string $knownId = null): void
     {
-        MachineManagedDnsTtl::assertSettled($set['id']);
+        MachineManagedDnsTtl::assertSettled($set['id'], $binding->payload['pin']['id']);
         $pin = $binding->payload['pin'];
         $address = $action['after']['content'] ?? null;
         if (is_string($address) && Schema::hasTable(MachineFailoverMemberDns::TABLE)

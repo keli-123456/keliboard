@@ -564,8 +564,24 @@ class MachineFailoverDnsSetsTest extends TestCase
                 $memberDns = \App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::class;
                 self::assertSame([$rid(500)],array_column($memberDns::anchorRows($a->service_id,$pin,$rows),'id'));
                 $changed = $rows; $changed[2]['marker'] = 'other-owner';
+                self::assertSame([$rid(500)],array_column($memberDns::anchorRows($a->service_id,$pin,$changed,pinnedWrite:true),'id'));
                 $this->code('ipv6_ownership_unconfirmed',fn () => $memberDns::anchorRows($a->service_id,$pin,$changed));
                 $this->code('ipv6_ownership_unconfirmed',fn () => $memberDns::anchorRows($a->service_id,$pin,array_slice($rows,0,3)));
+                (require base_path('database/migrations/2026_12_05_010000_track_managed_dns_ttl.php'))->up();
+                $snapshot = ['dns_sets'=>[$set]];
+                $pending = DB::table(\App\Services\ServerMachine\Cloud\MachineManagedDnsTtl::PENDING);
+                $pending->insert(['set_id'=>$set['id'],'record_id'=>$rid(501),'scope_hash'=>str_repeat('c',64),'after_hash'=>str_repeat('d',64)]);
+                $memberDns::assertAnchorReady($snapshot,$pin);
+                $this->code('dns_ttl_readback_unconfirmed',fn () => $memberDns::checkReceipts($set,$a->service_id,$b->id,$pin['ttl']));
+                $pending->update(['record_id'=>$pin['id']]);
+                $this->code('dns_ttl_readback_unconfirmed',fn () => $memberDns::assertAnchorReady($snapshot,$pin));
+                $pending->delete();
+                $journal = DB::table($sync::RECORDS)->where('set_id',$set['id']);
+                (clone $journal)->where('member_id',$b->id)->update(['state'=>'updating']);
+                $memberDns::assertAnchorReady($snapshot,$pin);
+                (clone $journal)->where('member_id',$a->id)->update(['state'=>'updating']);
+                $this->code('ipv6_readback_unconfirmed',fn () => $memberDns::assertAnchorReady($snapshot,$pin));
+                $journal->update(['state'=>'verified']);
             } else {
                 self::assertSame([$b->id],array_column($inspected['ipv6_rows'],'member_id'));
                 self::assertSame('exact_match',$inspected['ipv6_rows'][0]['reason']);

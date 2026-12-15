@@ -527,7 +527,7 @@ trait TestsMemberCli
             ->callback($first->id, $first->installation_id, $this->callbackSecret($first), 'succeeded'));
         $first->refresh()->fill(['dispatched_at' => time() - 30, 'status' => 'waiting_ipv4_probe', 'next_check_at' => time() + 60])->save();
         foreach ([-20, -15, -10] as $index => $delta) {
-            $this->report($this->fixtures[0], $first, $first->public_ips[0], false, time() + $delta);
+            $this->boundReports($this->fixtures[0], $first, $first->public_ips[0], false, time() + $delta);
             $step(); $this->assertSame($index === 2 ? 1 : 0, $this->candidateDeletes);
         }
         $step(); $step();
@@ -546,8 +546,8 @@ trait TestsMemberCli
         catch (\RuntimeException $error) { $this->assertSame('member_candidate_callback_member_changed', $error->getMessage()); }
         $authority->within('round-step', 'control', fn () => app(\App\Services\ServerMachine\Cloud\MachineProvisionService::class)
             ->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[0], $task, $task->public_ips[0], true, time());
+        $task->refresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], true, time());
         for ($i = 0; $i < 45; $i++) {
             $r = $step(); if ($r['phase'] === 'finished') break;
         }

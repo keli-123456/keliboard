@@ -34,8 +34,7 @@ final class MachinePlannedRetry
             return null;
         }
         $policy = Policy::query()->findOrFail($scope['planned']['policy_id']);
-        if (!MachineFailoverAgentOnly::unbound($policy->machine_id)
-            || MachineFailoverWorkflow::configured() !== MachineFailoverWorkflow::READINESS) return null;
+        if (MachineFailoverWorkflow::configured() !== MachineFailoverWorkflow::READINESS) return null;
 
         return ['generation' => (int) $row->generation, 'cooldown' => self::RETRY_SECONDS,
             'policy_cooldown' => $policy->cooldown_seconds,

@@ -110,6 +110,7 @@ final class MachineFailoverHandover
                 throw new CloudException('managed_dns_scope_changed');
             $dns->assertCurrent($binding, $snapshot, $admin, $member);
         } else $dns->assertCurrent($binding, $snapshot, $admin, $member, initiating: true, settingsOnly: true);
+        MachineFailoverMemberDns::assertAnchorReady($snapshot,$binding->payload['pin']);
         $this->requireSettled($binding->service_id);
         $pool = MachineFailoverPool::reserve($binding->service_id, $binding->payload['pin']['hostname']);
         $this->releasePreviouslySettledReservations($binding);

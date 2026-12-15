@@ -84,8 +84,59 @@ class MachineFailoverMemberDnsTest extends TestCase
         self::assertSame(['A','A','A'],array_column($this->rows,'type'));
         $this->denied('dns_shared_address',fn () => $this->publish(22,'8.8.4.4'));
         unset($this->rows[101]);
-        $this->denied('dns_ownership_changed',fn () => $this->publish(22,'9.9.9.10'));
+        $this->denied('dns_ownership_changed',fn () => $this->publish(21,'8.8.8.9'));
+        $this->publish(22,'9.9.9.10');
+        self::assertSame('102',$this->actions[3]['parameters']['RecordId']);
+        self::assertSame([$anchor,array_replace($other,['content'=>'9.9.9.10'])],array_values($this->rows));
+        self::assertCount(4,$this->actions);
+    }
+
+    public function test_uncertain_sibling_is_read_only_without_blocking_a_pinned_writer(): void
+    {
+        $this->publish(22,'9.9.9.9');
+        $this->lose = true;
+        $this->denied('dns_outcome_unknown',fn () => $this->publish(21,'8.8.8.8'));
+        $peer = $this->rows[102];
+        $this->lose = false;
+        $this->denied('dns_shared_address',fn () => $this->publish(22,'8.8.8.8'));
+        $this->publish(22,'9.9.9.10','101');
+        self::assertSame('101',$this->actions[2]['parameters']['RecordId']);
+        self::assertSame($peer,$this->rows[102]);
+        $this->denied('member_dns_unconfirmed',fn () => $this->publish(21,'8.8.8.8'));
+        self::assertNull(DB::table(Publisher::TABLE)->where('member_id',21)->value('record_id'));
+        $binding = new \App\Models\MachineFailoverManagedRecord(['service_id'=>9,'payload'=>['pin'=>$this->pin]]);
+        $managed = app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class);
+        self::assertSame('100',$managed->applyIdentity($binding,$this->set,array_values($this->rows))[0]['id']);
+        $this->denied('member_dns_unconfirmed',fn () => Publisher::anchorRows(9,$this->pin,array_values($this->rows)));
+        $this->rows[] = $peer;
+        $this->denied('dns_ownership_changed',fn () => $this->publish(22,'9.9.9.11'));
         self::assertCount(3,$this->actions);
+    }
+
+    public function test_unconfirmed_update_reserves_both_addresses_and_does_not_change_peer_ownership(): void
+    {
+        $this->publish(21,'8.8.8.8');
+        $this->publish(22,'9.9.9.9');
+        $this->lose = true;
+        $this->denied('dns_outcome_unknown',fn () => $this->publish(21,'8.8.4.4'));
+        $this->lose = false;
+        foreach (['8.8.8.8','8.8.4.4'] as $ip)
+            $this->denied('dns_shared_address',fn () => $this->publish(22,$ip));
+        $this->publish(22,'9.9.9.10');
+        self::assertSame('8.8.8.8',DB::table(Publisher::TABLE)->where('member_id',21)->value('published_ip'));
+        $this->publish(21,'8.8.4.4');
+        self::assertSame('8.8.4.4',DB::table(Publisher::TABLE)->where('member_id',21)->value('published_ip'));
+        self::assertCount(4,$this->actions);
+    }
+
+    public function test_peer_drift_cannot_hide_a_duplicate_address_from_a_pinned_writer(): void
+    {
+        $this->publish(21,'8.8.8.8');
+        $this->publish(22,'9.9.9.9');
+        $this->rows[101]['content'] = $this->rows[100]['content'];
+        $this->denied('dns_shared_address',fn () => $this->publish(22,'9.9.9.10','102'));
+        $this->denied('dns_shared_address',fn () => Publisher::anchorRows(9,$this->pin,$this->rows,true));
+        self::assertCount(2,$this->actions);
     }
 
     public function test_existing_slot_cannot_fall_back_to_creating_or_using_a_different_record(): void

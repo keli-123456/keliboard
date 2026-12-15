@@ -88,13 +88,11 @@ class MachineFailoverNativeBridge
             $episode = $plan->evidence['episode_key'] ?? null;
             if (!is_string($episode) || $this->claimsEpisode($episode)) throw new CloudException('replacement_episode_used');
             $request = substr($this->hash(['service_auto', $service, $generation, $episode]), 0, 32);
-            $managed = app(MachineFailoverManagedDns::class)->find($service);
-            if ($managed?->id !== $row->binding_id) throw new CloudException('managed_dns_scope_changed');
+            [$managed, $grant, $release] = app(MachineFailoverServiceAuto::class)
+                ->replacementAuthority($snapshot, $admin, $row->binding_id);
             if ($managed) {
                 $grant = app(MachineFailoverHandover::class)->openManaged($managed, $snapshot, $admin, $member['id'], $request, null, $generation);
                 $release = $grant->release['id'];
-            } else {
-                [$grant, $release] = app(MachineFailoverOperator::class)->grant($service, $revision, $admin, $row->context_hash);
             }
             $grant->fill(['stop_receipt' => $grant->stop_receipt + ['automatic_generation' => $generation]])->save();
             return MachineFailoverOperatorPermit::start($grant->id, $service, $revision, $release, $admin, [$planId],
@@ -187,7 +185,7 @@ class MachineFailoverNativeBridge
                 }
                 if (Member::query()->where('episode_key', $source['episode_key'])->exists()) throw new CloudException('replacement_episode_used');
                 $agentOnly = MachineFailoverAgentOnly::eligible($policy, $snapshot, $workflow);
-                $retry = $planned === null || ($operator && $agentOnly) ? app(MachineCandidateRetry::class)->pin($policy, $workflow) : null;
+                $retry = $planned === null || $operator ? app(MachineCandidateRetry::class)->pin($policy, $workflow) : null;
                 $rows[] = ['member_id' => $match[0]['id'], 'policy_id' => $policy->id, 'policy_revision' => $policy->revision, 'plan_id' => $id,
                     'episode_key' => $source['episode_key'], 'payload' => ['source' => $source, 'priority' => $match[0]['priority'],
                         'source_instance_id' => $active->id] + $dnsPayload

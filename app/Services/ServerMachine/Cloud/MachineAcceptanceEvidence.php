@@ -25,8 +25,10 @@ class MachineAcceptanceEvidence
         $agentOnly = MachineFailoverAgentOnly::forTask($task);
         if (!$health['ready'] || $health['nodes'] !== ($agentOnly ? 'not_bound' : 'fresh')) throw new CloudException('reports_not_ready');
         $row = $this->addresses->snapshots([$machine], true)[$machine->id][$instance->installation_id] ?? [];
-        if (($agentOnly || isset($task->payload['pending_source']) || MachineFailoverAgentOnly::plannedForTask($task))
-            && !MachineFailoverAgentOnly::consecutive($row, $task->dispatched_at, time(), [$instance->ip], $agentOnly))
+        $session = $task->payload['node_readiness']['context']['session'] ?? null;
+        if ($task->status !== 'accepted' && $session !== null && isset($row['runtime']['observation_session'])
+            && $row['runtime']['observation_session'] !== $session) throw new CloudException('readiness_evidence_changed');
+        if (!MachineFailoverAgentOnly::reportsReady($task, $row, time(), [$instance->ip], $agentOnly))
             throw new CloudException('reports_not_ready');
         $runtime = $row['runtime'] ?? [];
         if (($runtime['binary_sha256'] ?? null) !== $instance->binary_sha256

@@ -35,7 +35,7 @@ class MachineCandidateRetry
         if (isset($run->payload['manual_child'], $member->payload['planned_retry'])
             && $run->payload['manual_child']['member'] === $member->member_id
             && $run->payload['manual_child']['policy'] === $member->policy_id) return 'planned_policy';
-        return ($member->payload['planned'] ?? false) === true && ($member->payload['agent_only'] ?? false) === true
+        return ($member->payload['planned'] ?? false) === true
             && isset($member->payload[self::KEY]) ? 'planned_policy' : null;
     }
 
@@ -507,7 +507,7 @@ class MachineCandidateRetry
         $valid = ($state === null || $state === 'round_failed')
             && $health['ready'] && $health['nodes'] === ($agentOnly ? 'not_bound' : 'fresh')
             && $release !== null
-            && (($run && !$agentOnly) || MachineFailoverAgentOnly::consecutive($row, $task->dispatched_at, $this->clock(), $ips, $agentOnly))
+            && MachineFailoverAgentOnly::reportsReady($task, $row, $this->clock(), $ips, $agentOnly)
             && $config['enabled'] && $probe !== null
             && ($snapshot['address_installation_id'] ?? null) === $task->installation_id
             && ($snapshot['valid_until'] ?? 0) >= $this->clock() && ($snapshot['checked_at'] ?? 0) > $task->dispatched_at

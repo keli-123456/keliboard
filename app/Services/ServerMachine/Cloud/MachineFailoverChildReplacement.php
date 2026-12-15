@@ -73,7 +73,8 @@ final class MachineFailoverChildReplacement
         }
         MachineFailoverOperatorPermit::pending($pin, function () use ($pin, $task) {
             if (!$task || MachineManualCredentialRetry::proven($task)) {
-                [$policy, $member, $source, $auto] = $this->scope($pin);
+                [$policy, $member, $source, $auto,, $snapshot] = $this->scope($pin);
+                MachineFailoverMemberDns::assertChildReady($snapshot, $member, $auto);
                 $this->requireFailure($policy, $member, $source, $auto, $pin);
                 // Older workers released the slot after a preflight refusal, leaving
                 // the original idempotency key occupied. Reattach only that exact receipt.
@@ -291,7 +292,7 @@ final class MachineFailoverChildReplacement
         if (!MachineMemberDnsExecutionScope::allowsChild($snapshot,$member)) throw new CloudException('initial_source_scope_changed');
         if (!hash_equals($manual ? $pin['context'] : (string) $auto->context_hash, $registry->fingerprint($snapshot)))
             throw new CloudException('config_changed');
-        return [$policy, $member, $source, $auto, $svc];
+        return [$policy, $member, $source, $auto, $svc, $snapshot];
     }
 
     private function requireFailure(Policy $policy, Member $member, Instance $source, object $auto, array $pin): void
@@ -318,7 +319,7 @@ final class MachineFailoverChildReplacement
 
     public function assertTask(Task $task, array $pin, bool $bind, bool $lock): void
     {
-        [$policy, $member, $source, $auto, $svc] = $this->scope($pin, $bind || $lock);
+        [$policy, $member, $source, $auto, $svc, $snapshot] = $this->scope($pin, $bind || $lock);
         $plan = $task->payload['plan'];
         $stored = $task->payload['pending_source'] ?? [];
         $originalAdmin = $stored['admin'] ?? null;
@@ -352,7 +353,10 @@ final class MachineFailoverChildReplacement
                 $tried=$this->rejectedChain($policy,$pin,Task::query()->lockForUpdate()->findOrFail($parent));
                 if (in_array($task->account_id,$tried,true)) throw new CloudException('original_intent_only');
             }
-            if (!$manual) $this->requireFailure($policy,$member,$source,$auto,$pin);
+            if (!$manual) {
+                MachineFailoverMemberDns::assertChildReady($snapshot, $member, $auto);
+                $this->requireFailure($policy,$member,$source,$auto,$pin);
+            }
             $ownership = app(MachineInstanceOwnership::class);
             $ownership->assertExclusive($policy);
             if (!$manual && app(MachineProvisionLimits::class)->memberDailyLimitBlocksReplacement($policy,$task->id)) throw new CloudException('daily_budget_reached');

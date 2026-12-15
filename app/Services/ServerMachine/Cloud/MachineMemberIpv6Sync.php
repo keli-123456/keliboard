@@ -42,6 +42,15 @@ final class MachineMemberIpv6Sync
             && $set->ttl === $pin['ttl'] && $s->scope_hash === self::scope($set);
     }
 
+    public static function separateWriter(array $pin): bool
+    {
+        if (!Schema::hasTable(self::SETTINGS)) return false;
+        $set = DnsSet::query()->useWritePdo()->find($pin['set_id']);
+        if (!$set || !self::ownsSavedScope($set)) return false;
+        $scope = MachineMemberAInspection::scope($set);
+        return !empty($scope['explicit']) && MachineIntentJson::same($scope['pin'],$pin);
+    }
+
     public static function ownsSavedScope(DnsSet $set): bool
     {
         return Schema::hasTable(self::SETTINGS) && Schema::hasTable(self::RECORDS)
@@ -339,6 +348,9 @@ final class MachineMemberIpv6Sync
         $r = (clone $table)->first();
         if (!$r && !$ip) return;
         if ($r && !$r->record_id) throw new CloudException('ipv6_ownership_unconfirmed');
+        $siblings = self::records($set->id)->where('member_id','!=',$member);
+        if ($ip && (clone $siblings)->where('address',$ip)->exists()) throw new CloudException('dns_shared_address');
+        if ($r && $siblings->where('record_id',$r->record_id)->exists()) throw new CloudException('ipv6_ownership_unconfirmed');
         $wire = $set->toArray();
         if ($ip !== null && $r && $r->state === 'verified' && isset($r->publication_ttl) && (int)$r->publication_ttl !== $set->ttl) {
             $marker = $this->marker($set,$member);
@@ -355,8 +367,9 @@ final class MachineMemberIpv6Sync
                 });
             return;
         }
-        MachineManagedDnsTtl::assertSettled($set->id);
+        if ($r) MachineManagedDnsTtl::assertSettled($set->id, $r->record_id);
         $inventory = $this->provider->inspectRecordSet($c,$wire);
+        if (count(array_unique(array_column($inventory,'id'))) !== count($inventory)) throw new CloudException('ipv6_ownership_unconfirmed');
         $marker = $this->marker($set,$member);
         if ($set->provider === 'cloudflare' && collect($inventory)->contains(fn ($row) =>
             $row['marker'] === $marker && $row['id'] !== ($r->record_id ?? null))) throw new CloudException('ipv6_ownership_unconfirmed');

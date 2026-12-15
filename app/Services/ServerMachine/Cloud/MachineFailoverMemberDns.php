@@ -40,6 +40,54 @@ final class MachineFailoverMemberDns
         return 'keli-set-'.substr(hash('sha256',$hash.':'.$member),0,48);
     }
 
+    public static function assertAnchorReady(array $snapshot, array $pin): void
+    {
+        MachineManagedDnsTtl::assertSettled($pin['set_id'], $pin['id']);
+        if (Schema::hasTable(MachineMemberIpv6Sync::SETTINGS))
+            self::checkIpv6Receipt($snapshot['member_dns_scope']['saved_set'] ?? $snapshot['dns_sets'][0],$pin['member_id']);
+    }
+
+    public static function checkReceipts(array $set, int $service, int $member, int $originalTtl): void
+    {
+        if (!Schema::hasTable(self::TABLE) || !Schema::hasTable(MachineMemberIpv6Sync::SETTINGS))
+            throw new CloudException('runtime_migration_required');
+        $a = DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->where('member_id',$member)->first();
+        if ($a && (!$a->record_id || $a->desired_ip !== $a->published_ip || !$a->verified_at))
+            throw new CloudException('member_dns_unconfirmed');
+        if ($a) MachineManagedDnsTtl::assertSettled($set['id'], $a->record_id);
+        if ($a && (int)($a->publication_ttl ?? $originalTtl) !== $set['ttl']) throw new CloudException('dns_ttl_readback_unconfirmed');
+        self::checkIpv6Receipt($set,$member);
+    }
+
+    private static function checkIpv6Receipt(array $set, int $member): void
+    {
+        if (!DB::table(MachineMemberIpv6Sync::SETTINGS)->useWritePdo()->where('set_id',$set['id'])->where('enabled',true)->exists()) return;
+        if (!Schema::hasTable(MachineMemberIpv6Sync::RECORDS)) throw new CloudException('runtime_migration_required');
+        $aaaa = DB::table(MachineMemberIpv6Sync::RECORDS)->useWritePdo()->where('set_id',$set['id'])->where('member_id',$member)->first();
+        if ($aaaa && (!$aaaa->record_id || $aaaa->state !== 'verified')) throw new CloudException('ipv6_readback_unconfirmed');
+        if ($aaaa) MachineManagedDnsTtl::assertSettled($set['id'], $aaaa->record_id);
+        if ($aaaa && (int)($aaaa->publication_ttl ?? $set['ttl']) !== $set['ttl']) throw new CloudException('dns_ttl_readback_unconfirmed');
+    }
+
+    public static function assertChildReady(array $snapshot, Member $member, object $auto): void
+    {
+        $service = $member->service_id;
+        $allowed = MachineFailoverManagedDns::memberAllowance($service);
+        $owned = Schema::hasTable(self::TABLE) ? DB::table(self::TABLE)->useWritePdo()
+            ->where('service_id',$service)->where('member_id',$member->id)->first() : null;
+        $required = $snapshot['member_dns_scope']['owners'][$member->id] ?? null;
+        if (!$owned && !$required && !$allowed) return; // A genuinely DNS-free child.
+        $managed = app(MachineFailoverManagedDns::class);
+        $binding = $managed->find($service);
+        $pin = $binding?->payload['pin'] ?? [];
+        if (!$binding || $binding->id !== $auto->binding_id || !$allowed || !MachineIntentJson::same(self::scope($pin), $allowed)
+            || ($required && $required !== ($owned->record_id ?? null))
+            || ($owned && $owned->scope_hash !== MachineFailoverHandoverEvidence::hash($allowed)))
+            throw new CloudException('member_dns_scope_changed');
+        $managed->assertCurrent($binding,$snapshot,(int)$auto->admin_id,$pin['member_id']);
+        self::checkReceipts($snapshot['member_dns_scope']['saved_set'] ?? $snapshot['dns_sets'][0],$service,$member->id,$pin['ttl']);
+    }
+
     public function syncTtls(array $snapshot, object $scan): void
     {
         $service = (int)$scan->service_id;
@@ -154,7 +202,8 @@ final class MachineFailoverMemberDns
                     $current = $manual;
                 } else {
                     $current = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id',$child->service_id)->first();
-                    if (!$scan || !$current || !$current->enabled || (int)$current->generation !== (int)$scan->generation) throw new CloudException('member_dns_scope_changed');
+                    if (!$scan || !$current || !$current->enabled || $current->binding_id !== $binding->id
+                        || (int)$current->generation !== (int)$scan->generation) throw new CloudException('member_dns_scope_changed');
                 }
                 if ($managed->find($child->service_id)?->id !== $binding->id) throw new CloudException('member_dns_scope_changed');
                 $snapshot = $registry->snapshot($child->service_id,(int)$current->service_revision);
@@ -227,13 +276,15 @@ final class MachineFailoverMemberDns
     }
 
     /** Remove only independently recorded, unchanged peers from the legacy single-record view. */
-    public static function anchorRows(int $service, array $pin, array $rows): array
+    public static function anchorRows(int $service, array $pin, array $rows, bool $pinnedWrite = false): array
     {
-        $rows = self::aInventory($rows,$pin);
+        $rows = self::aInventory($rows,$pin,$pinnedWrite);
         if (!Schema::hasTable(self::TABLE)) return $rows;
         $hash = MachineFailoverHandoverEvidence::hash(self::scope($pin));
+        $peers = DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get();
+        if ($pinnedWrite) return self::isolatePeers($rows,$peers,$pin,$hash);
         $addresses = [];
-        foreach (DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get() as $peer) {
+        foreach ($peers as $peer) {
             if ($peer->scope_hash !== $hash || !$peer->record_id || !$peer->verified_at || !$peer->published_ip || $peer->published_ip !== $peer->desired_ip)
                 throw new CloudException('member_dns_unconfirmed');
             if (isset($addresses[$peer->published_ip])) throw new CloudException('dns_shared_address');
@@ -242,6 +293,49 @@ final class MachineFailoverMemberDns
         }
         foreach ($rows as $record) if ($record['type'] === 'A' && isset($addresses[$record['content']])) throw new CloudException('dns_shared_address');
         return array_values($rows);
+    }
+
+    // Exclude siblings only from the working view. Never adopt their ID, settle
+    // their journal, or drop them from the inventory compared after a write.
+    private static function isolatePeers(array $rows, iterable $peers, array $pin, string $hash, ?int $member = null, ?string $ip = null): array
+    {
+        $ids = [$pin['id'] => true];
+        $reserved = [];
+        $pending = [];
+        $siblings = [];
+        foreach ($peers as $peer) {
+            $id = $peer->record_id;
+            if ($peer->scope_hash !== $hash || (int)$peer->member_id === $pin['member_id']
+                || ($id !== null && (!$id || isset($ids[$id])))) throw new CloudException('member_dns_scope_changed');
+            if ($id !== null) $ids[$id] = true;
+            if ((int)$peer->member_id === $member) continue;
+            foreach (array_unique(array_filter([$peer->published_ip,$peer->desired_ip])) as $address) {
+                if ($address === $ip) throw new CloudException('dns_shared_address');
+                $reserved[$address] = true;
+            }
+            if ($id) $siblings[$id] = true;
+            elseif ($peer->desired_ip) $pending[$peer->desired_ip] = true;
+        }
+        $addresses = [];
+        $result = [];
+        foreach ($rows as $record) {
+            $id = $record['id'];
+            if ($record['type'] === 'A' && $record['line'] === 'default' && $record['hostname'] === $pin['hostname']) {
+                $address = $record['content'];
+                if (isset($addresses[$address])) throw new CloudException('dns_shared_address');
+                $addresses[$address] = true;
+                if (isset($siblings[$id])) {
+                    if ($ip === $address) throw new CloudException('dns_shared_address');
+                    continue;
+                }
+                if (isset($ids[$id]) && isset($reserved[$address])) throw new CloudException('dns_shared_address');
+                // A lost add has no ID. Its possible result remains read-only;
+                // neither its address nor the anchor ID may be used for adoption.
+                if (!isset($ids[$id]) && isset($pending[$address])) continue;
+            }
+            $result[] = $record;
+        }
+        return $result;
     }
 
     public static function removePeer(array $rows, object $peer, array $pin): array
@@ -264,18 +358,11 @@ final class MachineFailoverMemberDns
     {
         if (DB::transactionLevel() !== 0) throw new CloudException('member_dns_unconfirmed');
         if (!self::matchesProvider($pin,$set['provider'],$set['zone'])) throw new CloudException('member_dns_scope_changed');
-        MachineManagedDnsTtl::assertSettled($set['id']);
-        $all = $this->provider->inspectRecordSet($credential,$set);
         $peers = DB::table(self::TABLE)->useWritePdo()->where('service_id',$service)->get();
-        $self = null;
-        $rows = self::aInventory($all,$pin);
-        foreach ($peers as $peer) {
-            if ($peer->scope_hash !== $hash) throw new CloudException('member_dns_scope_changed');
-            if ((int)$peer->member_id === $member) { $self = $peer; continue; }
-            if (!$peer->record_id || $peer->published_ip !== $peer->desired_ip) throw new CloudException('member_dns_unconfirmed');
-            if ($peer->published_ip === $ip) throw new CloudException('dns_shared_address');
-            $rows = self::removePeer($rows,$peer,$pin);
-        }
+        $self = $peers->firstWhere('member_id',$member);
+        if ($self?->record_id) MachineManagedDnsTtl::assertSettled($set['id'], $self->record_id);
+        $all = $this->provider->inspectRecordSet($credential,$set);
+        $rows = self::isolatePeers(self::aInventory($all,$pin,true),$peers,$pin,$hash,$member,$ip);
         if ($requiredRecordId !== null && ($self->record_id ?? null) !== $requiredRecordId
             || $inherited && $self && empty($self->inherited)) throw new CloudException('dns_ownership_changed');
         // A lost AddDomainRecord reply cannot establish ownership, even if the IP appears.
@@ -355,9 +442,10 @@ final class MachineFailoverMemberDns
     }
 
     // The pinned A writer never claims AAAA. CNAMEs and foreign A records still block it.
-    private static function aInventory(array $rows,array $pin): array
+    private static function aInventory(array $rows,array $pin,bool $pinnedWrite = false): array
     {
-        if (MachineMemberIpv6Sync::independentOfA($pin))
+        if (count(array_unique(array_column($rows,'id'))) !== count($rows)) throw new CloudException('dns_ownership_changed');
+        if (MachineMemberIpv6Sync::independentOfA($pin) || ($pinnedWrite && MachineMemberIpv6Sync::separateWriter($pin)))
             return array_values(array_filter($rows, static fn ($row) => $row['type'] !== 'AAAA'));
         return app(MachineMemberIpv6Sync::class)->withoutOwnedIpv6($pin,$rows);
     }

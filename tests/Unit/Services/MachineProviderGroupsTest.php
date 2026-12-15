@@ -670,6 +670,9 @@ class MachineProviderGroupsTest extends TestCase
         $tick(); self::assertSame(1, $seen); self::assertSame(2, Task::query()->count()); self::assertSame(2, Resource::query()->count());
         if ($scenario === 'receipt_review') {
             self::assertTrue($accepted->enabled);
+            $prefs = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid)->sole();
+            self::assertSame('automatic_dns_not_authorized',$prefs->blocker);
+            self::assertTrue((bool)$prefs->enabled);
             self::assertEqualsCanonicalizing([$policy->id,$accepted->policy_id],$checked);
             $packet = ['at' => time()] + $report;
             $publish($packet);
@@ -718,7 +721,9 @@ class MachineProviderGroupsTest extends TestCase
             $afterPublish = function () use ($sid,$scope,$accepted,$auto,$registry) {
                 $set = $scope['dns_sets'][0]; $anchor = $set['slots'][0]['member_id'];
                 self::assertSame('501', DB::table(\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::TABLE)->sole()->record_id);
-                DB::table('v2_machine_failover_dns_set')->where('id',$set['id'])->update(['revision'=>$set['revision']+1,'ttl'=>1]);
+                // This legacy fixture has no TTL receipt migration. Adding slots must
+                // not also introduce an unrelated, unconfirmed change from 600 to 1.
+                DB::table('v2_machine_failover_dns_set')->where('id',$set['id'])->update(['revision'=>$set['revision']+1]);
                 $saved = \App\Models\MachineFailoverDnsSet::query()->findOrFail($set['id']);
                 DB::table(\App\Services\ServerMachine\Cloud\MachineMemberIpv6Sync::SETTINGS)->insert([
                     'set_id'=>$saved->id,'enabled'=>true,'generation'=>1,'admin_id'=>$this->admin->id,
@@ -866,10 +871,11 @@ class MachineProviderGroupsTest extends TestCase
             'hostname'=>$set['hostname'],'credential_id'=>99,'credential_revision'=>1,'ttl'=>600,
             'remark_hash'=>hash('sha256','original'),'slot_marker'=>$set['slots'][0]['marker']];
         if ($set['provider'] === 'cloudflare') $pin = ['id'=>sprintf('%032x',500),'provider'=>'cloudflare','zone'=>$set['zone']]+$pin;
-        \App\Models\MachineFailoverManagedRecord::query()->create(['id'=>(string)Str::uuid(),'service_id'=>$sid,'active_service_id'=>$sid,
+        $binding = \App\Models\MachineFailoverManagedRecord::query()->create(['id'=>(string)Str::uuid(),'service_id'=>$sid,'active_service_id'=>$sid,
             'service_revision'=>$scope['service']['revision'],'admin_id'=>$this->admin->id,'enrolled_at'=>time(),
             'context_hash'=>app(MachineFailoverServiceRegistry::class)->fingerprint($scope),'proof_hash'=>str_repeat('c',64),
             'payload'=>['pin'=>$pin,'release'=>$release->fresh()->only(['id','version','sha256','binary_sha256'])]]);
+        DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid)->update(['binding_id'=>$binding->id]);
         config(['machine_failover.member_a_sets'=>[$sid=>\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::scope($pin)]]);
         $admission = $this->getMockBuilder(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class)
             ->setConstructorArgs([app(\App\Services\ServerMachine\Cloud\MachineFailoverExecutionGate::class)])->onlyMethods(['pinSources'])->getMock();

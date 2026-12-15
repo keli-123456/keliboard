@@ -1163,6 +1163,20 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             $managed=app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class)->find($sid);
             self::assertSame($managed->id,$state->value('binding_id'));
             self::assertNotSame($binding->id,$managed->id);
+            if ($scenario === 'managed-template-anchor') {
+                $admission = app(\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class);
+                $eligible = new \ReflectionMethod($admission,'managedFirstSource');
+                $step = new \App\Models\MachineFailoverExecutionMember();
+                $step->member_id = $member->id;
+                $receipts = [$managed->payload['pin']['set_id'] => ['id'=>'verified-run']];
+                $active = $owner->fresh();
+                self::assertTrue($eligible->invoke($admission,$active,$step,$receipts));
+                self::assertFalse($eligible->invoke($admission,$active,$step,[]));
+                $verification = $active->verification;
+                unset($verification['binding_dns']['verified_at']);
+                $active->verification = $verification;
+                self::assertFalse($eligible->invoke($admission,$active,$step,$receipts));
+            }
             app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class)->assertCurrent(
                 $managed,$registry->snapshot($sid,$rev+1),$admin,$first->id,initiating:true);
             self::assertTrue((bool)$state->value('enabled'));

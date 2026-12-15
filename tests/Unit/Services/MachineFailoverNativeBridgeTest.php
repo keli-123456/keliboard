@@ -178,6 +178,11 @@ class MachineFailoverNativeBridgeTest extends TestCase
         Carbon::setTestNow(Carbon::createFromTimestampUTC($at)); app(MachineFailoverObserver::class)->observe($f['policy']->id); Carbon::setTestNow();
     }
 
+    private function boundReports(array $f, Task $task, string $ip, bool $healthy, int $at): void
+    {
+        foreach ([-2,-1,0] as $offset) $this->report($f, $task, $ip, $healthy, $at + $offset);
+    }
+
     private function report(array $f, Task $task, string $ip, bool $healthy, int $at, bool $agentOnly = false, ?string $session = null, ?int $uptime = null, int $failures = 2): void
     {
         $config = app(MachineEntryProbe::class)->configuration();
@@ -189,7 +194,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $runtime = $agentOnly ? app(\App\Services\ServerMachine\MachineInstanceRuntime::class)->normalize(['runtime' => [
             'binary_sha256' => $this->release->binary_sha256, 'node_statuses' => [],
             'observation' => ['schema' => 1, 'session' => $session, 'pid' => 1, 'started_at' => 1, 'uptime_seconds' => $uptime ?? $at]]])
-            : ['binary_sha256' => $this->release->binary_sha256, 'observation_session' => $session, 'observation_uptime' => $uptime,
+            : ['binary_sha256' => $this->release->binary_sha256, 'observation_session' => $session, 'observation_uptime' => $uptime ?? $at,
                 'configured_nodes' => [['id' => $f['machine']->id, 'protocol' => 'hysteria2', 'port' => 8443]]];
         if (!empty($task->payload['candidate_probe']) && $task->status !== 'accepted') {
             $probe += ['candidate_session' => $session, 'candidate_elapsed_seconds' => 65];
@@ -428,12 +433,18 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $this->assertSame('waiting_initialization', $run['members'][0]['phase']);
         $task = $this->task();
         $this->assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
+        $task->refresh()->fill(['dispatched_at' => time() - 10, 'next_check_at' => 0])->save();
         $run = $this->advance($run); $this->assertSame('waiting_reports', $run['members'][0]['phase']);
+        $now = time();
+        foreach ([-3,-2,-2] as $offset) $this->report($this->fixtures[0], $task, $task->public_ips[0], true, $now + $offset);
+        $task->refresh()->fill(['next_check_at' => 0])->save();
+        $run = $this->advance($run);
+        $this->assertSame('waiting_reports', $run['members'][0]['phase']);
+        $this->assertSame(0, $this->dnsWrites);
         $this->report($this->fixtures[0], $task, $task->public_ips[0], false, time() - 1);
         $task->refresh()->fill(['next_check_at' => 0])->save();
         $run = $this->advance($run); $this->assertSame('checking_ipv4', $run['members'][0]['phase']);
-        $this->report($this->fixtures[0], $task, $task->public_ips[0], true, time());
+        $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], true, time());
         $task->refresh()->fill(['next_check_at' => 0])->save();
         $run = $this->advance($run); $this->assertSame('awaiting_dns', $run['members'][0]['phase'], json_encode($run));
         $run = $this->advance($run); $this->assertSame('completed', $run['status'], json_encode($run));
@@ -651,8 +662,8 @@ class MachineFailoverNativeBridgeTest extends TestCase
     {
         $task = $this->task($member); $this->assertSame('waiting_initialization', $task->status);
         $this->assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[$member], $task, $task->public_ips[0], true, time());
+        $task->refresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[$member], $task, $task->public_ips[0], true, time());
         return $this->advance($run);
     }
 
@@ -1098,7 +1109,7 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $this->duringVerification = function ($challenge) {
             if ($challenge['schema'] !== 1) return;
             $task = $this->task(); $this->dualStack = false;
-            $this->report($this->fixtures[0], $task, $task->public_ips[0], true, time());
+            $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], true, time());
         };
         $run = $this->ready($run); $this->assertSame('needs_review', $run['status'], json_encode($run));
         $this->assertSame(0, $this->dnsWrites); $this->assertSame(0, \App\Models\MachineNativeAddressProof::count());
@@ -1182,8 +1193,8 @@ class MachineFailoverNativeBridgeTest extends TestCase
     {
         $run = $this->advance($this->startSets(['A', 'AAAA'], 'cloudflare', 2)); $task = $this->task();
         $this->assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[0], $task, $task->public_ips[0], true, time());
+        $task->refresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], true, time());
         $this->duringDnsRead = function () {
             if (\App\Models\MachineFailoverDnsRun::count() === 1) throw new ConnectionException('isolated preparation interruption');
         };
@@ -1352,6 +1363,51 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $payload = Attempt::query()->first()->payload; $this->assertArrayHasKey('forwarding_receipt', $payload); $this->assertArrayHasKey('dns_receipt', $payload);
         $json = json_encode($run); foreach (['synthetic-token', 'synthetic-machine', 'root_pass', 'callback_hash', 'coordinated_attempt'] as $secret) $this->assertStringNotContainsString($secret, $json);
     }
+    public function test_retirement_of_bound_source_requires_the_actual_new_installation_and_linked_entry(): void
+    {
+        $this->nodeReadiness = true;
+        $run = $this->finishSets($this->ready($this->advance($this->startSets(legacyDns: false))));
+        self::assertSame('completed',$run['status']);
+        $old = MachineOwnedInstance::where('status','retained')->sole();
+        $new = MachineOwnedInstance::where('status','active')->sole();
+        $r = \App\Models\MachineCloudResource::findOrFail($old->resource_id);
+        $account = \App\Models\MachineCloudAccount::findOrFail($r->account_id);
+        $check = fn () => app(\App\Services\ServerMachine\Cloud\MachineCloudRetirement::class)->switchedSource($r,$account);
+        $observer = \Mockery::mock(\App\Services\ServerMachine\Cloud\MachineFailoverObserver::class);
+        $observer->shouldReceive('summary')->andReturn(['evidence_current'=>true, 'probe'=>[
+            'state'=>'healthy','installation_id'=>$new->installation_id,'valid_until'=>now()->timestamp+90]]);
+        app()->instance(\App\Services\ServerMachine\Cloud\MachineFailoverObserver::class,$observer);
+        $nodes = DB::table('v2_server')->where('machine_id',$r->machine_id);
+        $nodes->update(['host'=>'foreign.example.test']);
+        self::assertNull($check());
+        $nodes->update(['host'=>\App\Models\MachineFailoverDnsSet::query()->value('hostname')]);
+        self::assertSame($old->policy_id,$check()['policy_id'] ?? null);
+        foreach (['v2_node_entry_domain'=>'2026_12_11_180000_create_failover_entry_domains',
+            'v2_node_report_address'=>'2026_12_12_210000_create_node_report_address',
+            'v2_server_machine_binding'=>'2026_11_04_000001_create_server_machine_bindings'] as $table=>$migration) {
+            if (!\Illuminate\Support\Facades\Schema::hasTable($table)) (require database_path("migrations/$migration.php"))->up();
+        }
+        $node = (clone $nodes)->value('id');
+        $set = \App\Models\MachineFailoverDnsSet::query()->firstOrFail();
+        DB::table('v2_node_entry_domain')->insert(['node_id'=>$node,'set_id'=>$set->id,'hostname'=>'stale.example.test','admin_id'=>1]);
+        self::assertNull($check());
+        DB::table('v2_node_entry_domain')->where('node_id',$node)->update(['hostname'=>$set->hostname]);
+        self::assertNotNull($check());
+        DB::table('v2_node_report_address')->insert(['node_id'=>$node,'machine_id'=>$r->machine_id,'installation_id'=>$old->installation_id,'family'=>'ipv4']);
+        self::assertNull($check());
+        DB::table('v2_node_report_address')->where('node_id',$node)->delete();
+        DB::table('v2_server_machine_binding')->insert(['server_id'=>$node,'machine_id'=>$r->machine_id+1,'created_at'=>time()]);
+        self::assertNull($check());
+        DB::table('v2_server_machine_binding')->where('server_id',$node)->delete();
+        self::assertNotNull($check());
+        $nodes->update(['enabled'=>false]);
+        self::assertNull($check());
+        $nodes->update(['enabled'=>true]);
+        Cache::put('node_instances:'.$r->machine_id,[$old->installation_id=>['machine_id'=>$r->machine_id,
+            'installation_id'=>$old->installation_id,'last_status_at'=>time()]],300);
+        self::assertNull($check());
+    }
+
     public function test_retirement_requires_the_sealed_prior_source_and_fresh_unbound_successor(): void
     {
         $run = $this->finishSets($this->ready($this->advance($this->startSets(legacyDns: false))));
@@ -1393,8 +1449,8 @@ class MachineFailoverNativeBridgeTest extends TestCase
         $this->fixtures = [$this->fixture(2, 'linode', true)];
         $run = $this->advance($this->start()); $task = $this->task();
         $this->assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[0], $task, $task->public_ips[0], false, time());
+        $task->refresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], false, time());
         $run = $this->advance($run);
         $this->assertNotSame('completed', $run['status']); $this->assertSame(0, $this->dnsWrites);
         $this->assertSame(0, $this->verifications); $this->assertSame(0, MachineDnsTransition::count());
@@ -1568,8 +1624,8 @@ class MachineFailoverNativeBridgeTest extends TestCase
     public function test_verification_boundary_without_a_receipt_never_sends_the_worker_challenge_twice(): void
     {
         $run = $this->advance($this->start()); $task = $this->task();
-        $task->fill(['bootstrap_state' => 'succeeded', 'dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[0], $task, $task->public_ips[0], true, time());
+        $task->fill(['bootstrap_state' => 'succeeded', 'dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], true, time());
         app(MachineProvisionService::class)->process($task->id); $task->refresh(); $this->assertSame('awaiting_acceptance', $task->status);
         $attempt = Attempt::query()->first(); $payload = $attempt->payload; $payload['verification_started_at'] = time(); $attempt->payload = $payload; $attempt->save();
         $run = $this->advance($run); $this->assertSame('needs_review', $run['status']);
@@ -1951,8 +2007,8 @@ class MachineFailoverNativeBridgeTest extends TestCase
     {
         $task = $this->task($member); $this->assertSame('waiting_initialization', $task->status);
         $this->assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[$member], $task, $task->public_ips[0], true, time());
+        $task->refresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[$member], $task, $task->public_ips[0], true, time());
     }
     private function stopRuntime(array $run): array
     {

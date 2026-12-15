@@ -284,8 +284,8 @@ trait TestsUsdo1IntegratedExecution
         $task = $this->task();
         self::assertSame('waiting_initialization', $task->status);
         self::assertTrue($package->callback($grant, $task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded', $launch));
-        $task->fresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($f, $task, $task->public_ips[0], true, time());
+        $task->fresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($f, $task, $task->public_ips[0], true, time());
         if ($mode === 'dns_drift') $record['Remark'] = 'competing writer';
         for ($i = 0; $i < 10; $i++) if (($last = $pulse())['status'] !== 'running') break;
         if ($mode === 'dns_drift') {

@@ -71,6 +71,26 @@ final class MachineFailoverServiceAuto
         }));
     }
 
+    // This is a read of an existing authority, never a request to issue one.
+    // Recheck the same inputs under the start lock; a scan is not a permit.
+    public function replacementAuthority(array $snapshot, int $admin, ?string $bindingId, bool $initiating = false): array
+    {
+        $service = $snapshot['service']['id'];
+        $managed = app(MachineFailoverManagedDns::class);
+        $binding = $managed->find($service);
+        if ($binding?->id !== $bindingId) throw new CloudException('managed_dns_scope_changed');
+        if (!$binding) {
+            if (!Schema::hasTable(MachineFailoverHandoverGrant::TABLE)) throw new CloudException('handover_not_authorized');
+            [$grant, $release] = app(MachineFailoverOperator::class)->grant($service, $snapshot['service']['revision'],
+                $admin, $this->registry->fingerprint($snapshot));
+            return [null, $grant, $release];
+        }
+        $managed->assertCurrent($binding, $snapshot, $admin, $binding->payload['pin']['member_id'], initiating: $initiating);
+        // Enabling monitoring must still allow the sync worker to settle outstanding receipts.
+        if (!$initiating) MachineFailoverMemberDns::assertAnchorReady($snapshot,$binding->payload['pin']);
+        return [$binding, null, null];
+    }
+
     public function configure(int $service, int $revision, int $generation, bool $enabled, int $admin, ?string $firstConfirmation = null): array
     {
         $this->registry->actor($admin);
@@ -110,10 +130,9 @@ final class MachineFailoverServiceAuto
                 if ($binding && $proof) {
                     if ($proof['digest'] !== app(MachineFailoverManagedDns::class)->submissionProof($service,$binding->id,$admin))
                         throw new CloudException('managed_dns_scope_changed');
-                } elseif ($binding) app(MachineFailoverManagedDns::class)->assertCurrent($binding, $snapshot, $admin,
-                    $binding->payload['pin']['member_id'], initiating: true);
-                elseif ($first['rebind']['standalone_first'] ?? false)
+                } elseif (!$binding && ($first['rebind']['standalone_first'] ?? false))
                     MachineTemplateRebind::review($current,$first,$admin,null,$hash);
+                else $this->replacementAuthority($snapshot, $admin, $binding?->id, initiating: true);
                 $review = MachineTemplateRebind::confirmBuilds($current,$snapshot,$generation,$admin,$binding?->id,$firstConfirmation);
                 if ($review !== null) return ['first_review'=>$review];
                 if ($inventory !== null) {
@@ -121,8 +140,6 @@ final class MachineFailoverServiceAuto
                     $current->updated_by = $admin;
                     $current->saveOrFail();
                 }
-                if (!$binding && empty($first['rebind']['standalone_first']))
-                    app(MachineFailoverOperator::class)->grant($service, $revision, $admin, $hash);
             }
             DB::table(self::TABLE)->updateOrInsert(['service_id' => $service], ['enabled' => $enabled, 'admin_id' => $admin,
                 'service_revision' => $revision, 'generation' => $generation + 1, 'context_hash' => $hash, 'binding_id' => $binding?->id,
@@ -247,7 +264,17 @@ final class MachineFailoverServiceAuto
             $qualified = [];
             $retries = [];
             $deferred = [];
+            $anchorIssue = null;
             if ($scopeVerified && !$transition) {
+                if (!empty($snapshot['dns_sets'])) {
+                    try {
+                        $this->replacementAuthority($snapshot, (int)$row->admin_id, $row->binding_id);
+                    } catch (CloudException $error) {
+                        $anchorIssue = $error->getMessage() === 'handover_not_authorized' ? 'automatic_dns_not_authorized' : self::reason($error);
+                    } catch (\Illuminate\Contracts\Cache\LockTimeoutException) {
+                        $anchorIssue = 'dns_writer_busy';
+                    }
+                }
                 try { app(MachineFailoverPowerRead::class)->refresh($row); }
                 catch (\Exception $error) { report($error); $reason = 'source_power_unconfirmed'; }
                 try { app(MachineFailoverMemberDns::class)->syncTtls($snapshot,$row); }
@@ -273,8 +300,10 @@ final class MachineFailoverServiceAuto
                             $proof = !$child->auto_task_id && !empty($sample['threshold_reached'])
                                 ? app(MachineCandidateRetry::class)->lastAutomatic(MachineFailoverPolicy::findOrFail($child->policy_id)) : null;
                             if (!$proof) app(MachineFailoverChildReplacement::class)->advance($child, $row, $sample);
-                            elseif (!app(MachineCandidateRetry::class)->cooling($proof)) $deferred[] = [$proof['confirmed_at'], $child, $sample];
-                            else $reason ??= 'replacement_cooldown';
+                            elseif (!app(MachineCandidateRetry::class)->cooling($proof)) {
+                                MachineFailoverMemberDns::assertChildReady($snapshot,$child,$row);
+                                $deferred[] = [$proof['confirmed_at'], $child, $sample];
+                            } else $reason ??= 'replacement_cooldown';
                         }
                     } catch (CloudException $error) {
                         $reason ??= self::reason($error);
@@ -303,7 +332,7 @@ final class MachineFailoverServiceAuto
                     $reason ??= self::reason($error);
                     continue;
                 }
-                if ($transition) continue;
+                if ($transition || $anchorIssue) continue;
                 if (($sample['state'] ?? null) !== 'failed' || empty($sample['threshold_reached'])) continue;
                 $qualified[] = $member['policy_id'];
                 $prior = app(MachineCandidateRetry::class)->lastAutomatic(MachineFailoverPolicy::findOrFail($member['policy_id']));
@@ -330,7 +359,7 @@ final class MachineFailoverServiceAuto
             // A blocked automatic plan only supersedes a planned retry for that
             // same policy. An eligible plan or an active writer still goes first.
             if (!$transition && !$deferred && !$this->running($service)) {
-                $roster = array_filter($snapshot['members'], static fn ($member) =>
+                $roster = array_filter($snapshot['members'], static fn ($member) => !$anchorIssue &&
                     !in_array($member['policy_id'], $qualified, true));
                 foreach ($inherited ?? [] as $child) {
                     if (!$child->auto_task_id) $roster[] = ['id'=>$child->id];
@@ -363,7 +392,7 @@ final class MachineFailoverServiceAuto
             $firstIssue = app(MachineFailoverPendingSource::class)->advance($row);
             $reason ??= $firstIssue;
         }
-        return $reason;
+        return $reason ?? $anchorIssue ?? null;
     }
 
     private static function reason(\Exception $error): string

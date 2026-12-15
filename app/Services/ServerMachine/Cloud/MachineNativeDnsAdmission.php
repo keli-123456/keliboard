@@ -309,7 +309,8 @@ class MachineNativeDnsAdmission
             $source = Instance::query()->where('active_policy_id', $policy->id)->lockForUpdate()->firstOrFail();
             if ($source->id !== $context['source']['instance']['id']) throw new CloudException('native_source_identity_changed');
             $oldResource = MachineCloudResource::query()->lockForUpdate()->findOrFail($source->resource_id);
-            $retired = $source->status === 'active' && !$oldResource->dns_hold ? $context['source'] : null;
+            $retired = $source->status === 'active' && (!$oldResource->dns_hold
+                || $this->managedFirstSource($source, $member, $receipts)) ? $context['source'] : null;
             $source->fill(['active_policy_id' => null, 'status' => $source->status === 'absent' ? 'absent' : 'retained'])->save();
             MachineCloudResource::query()->whereKey($source->resource_id)->update(['dns_hold' => true]);
             $candidate->fill(['active_policy_id' => $policy->id, 'status' => 'active', 'revision' => $candidate->revision + 1])->save();
@@ -327,6 +328,21 @@ class MachineNativeDnsAdmission
         });
         $task = Task::query()->findOrFail($attempt->task_id); if ($task->replacement_id) app(MachineReplacementService::class)->sync($task);
     }
+    private function managedFirstSource(Instance $source, Member $step, array $receipts): bool
+    {
+        $task = Task::find($source->task_id);
+        $member = \App\Models\MachineFailoverMember::find($step->member_id);
+        if (!$member || !$member->enabled || !$task || $member->policy_id !== $source->policy_id
+            || $member->policy_revision !== $source->policy_revision || $member->auto_joined_at
+            || !isset($task->payload['pending_source'])) return false;
+        $binding = app(MachineFailoverManagedDns::class)->find($member->service_id);
+        $pin = $binding?->payload['pin'] ?? [];
+        if (($pin['member_id'] ?? null) !== $member->id || !isset($receipts[$pin['set_id']])) return false;
+        // Only a proved first build may carry its original DNS hold into this handover.
+        return MachineTemplateRebind::reportSince($member, $source, $task) !== null
+            || MachineTemplateRebind::firstReportSince($member, $source, $task) !== null;
+    }
+
     /** Authenticate a completed promotion, without issuing a new permit or relying on today's DNS settings. */
     public function acceptedReportSince(\App\Models\MachineFailoverMember $m, Instance $i, Task $task): ?int
     {

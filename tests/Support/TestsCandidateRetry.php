@@ -62,7 +62,7 @@ trait TestsCandidateRetry
     private function candidateSample(array $run, int $at, string $kind = 'failed', bool $viaRunner = false): array
     {
         $task = $this->task(); $f = $this->fixtures[0];
-        $this->report($f, $task, $task->public_ips[0], $kind === 'healthy', $at);
+        $this->boundReports($f, $task, $task->public_ips[0], $kind === 'healthy', $at);
         if (!in_array($kind, ['failed', 'healthy'], true)) {
             $key = 'machine_addresses:' . $task->machine_id . ':' . $task->machine_authority;
             $rows = Cache::get($key); $row = &$rows[$task->installation_id];

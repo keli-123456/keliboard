@@ -73,8 +73,8 @@ trait TestsUsdo1NativeBindings
         self::assertSame('waiting_initialization', $native->advance()['phase']);
         $task = $this->task();
         self::assertTrue(app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded'));
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[0], $task, $task->public_ips[0], true, time());
+        $task->refresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], true, time());
         $state = $native->advance();
         self::assertSame('awaiting_dns', $state['phase'], $state['reason'] ?? '');
         $native->advance(); $native->advance();

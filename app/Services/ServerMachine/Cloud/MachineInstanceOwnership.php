@@ -59,7 +59,7 @@ class MachineInstanceOwnership
             if (($row['at'] ?? 0) >= time() - 300 && !in_array($id, $allowed, true)
                 && !MachinePlannedRetry::staleReport($policy, (string) $id, (int) $row['at'])) throw new CloudException('machine_in_use');
         }
-        $this->assertNodeScope($machine, $allowed);
+        $this->assertNodeScope($machine, $allowed, $policy);
     }
 
     public function siblings(ServerMachine $machine, ?int $policyId, ?int $service = null): \Illuminate\Support\Collection
@@ -109,7 +109,7 @@ class MachineInstanceOwnership
         return $owned;
     }
 
-    private function assertNodeScope(ServerMachine $machine, array $allowed): void
+    private function assertNodeScope(ServerMachine $machine, array $allowed, Policy $policy): void
     {
         $bindings = NodeMachineBinding::available() ? DB::table('v2_server_machine_binding')->where('machine_id', $machine->id)->pluck('server_id') : [];
         $nodes = Server::query()->where('enabled', true)->where(fn ($query) => $query->where('machine_id', $machine->id)->orWhereIn('id', $bindings))->get(['id', 'machine_id']);
@@ -117,8 +117,12 @@ class MachineInstanceOwnership
             if ($node->machine_id !== $machine->id || (NodeMachineBinding::available()
                 && DB::table('v2_server_machine_binding')->where('server_id', $node->id)->where('machine_id', '!=', $machine->id)->exists())) throw new CloudException('shared_node_group');
             foreach (app(NodeInstanceRegistry::class)->snapshot($node->id) as $report) {
-                if (($report['last_seen_at'] ?? 0) >= time() - 300 && (($report['machine_id'] ?? null) !== $machine->id
-                    || !in_array($report['installation_id'] ?? null, $allowed, true))) throw new CloudException('shared_node_group');
+                $seen = $report['last_seen_at'] ?? 0;
+                if ($seen < time() - 300) continue;
+                $id = $report['installation_id'] ?? null;
+                if (($report['machine_id'] ?? null) !== $machine->id || !is_string($id)) throw new CloudException('shared_node_group');
+                if (!in_array($id, $allowed, true) && (!is_int($seen) || !MachinePlannedRetry::staleReport($policy, $id, $seen)))
+                    throw new CloudException('shared_node_group');
             }
         }
     }

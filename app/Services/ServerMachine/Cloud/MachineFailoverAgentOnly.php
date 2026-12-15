@@ -51,6 +51,15 @@ final class MachineFailoverAgentOnly
         return (self::memberForTask($task)->payload['planned'] ?? false) === true;
     }
 
+    // Node heartbeats supplement the installation's three reports; they never replace them.
+    public static function reportsReady(MachineProvisionTask $task, array $row, int $now, array $ips, bool $agentOnly): bool
+    {
+        $required = $agentOnly || isset($task->payload['pending_source'])
+            || (isset($task->payload['coordinated_attempt']) && (
+                MachineFailoverWorkflow::forTask($task) === MachineFailoverWorkflow::READINESS || self::plannedForTask($task)));
+        return !$required || self::consecutive($row, $task->dispatched_at, $now, $ips, $agentOnly);
+    }
+
     private static function memberForTask(MachineProvisionTask $task): ?MachineFailoverExecutionMember
     {
         $id = $task->payload['coordinated_attempt'] ?? null;
@@ -63,7 +72,12 @@ final class MachineFailoverAgentOnly
         $streak = $row['report_streak'] ?? [];
         $ats = $streak['at'] ?? [];
         $nodes = $row['runtime']['configured_nodes'] ?? null;
-        return count($ats) === 3 && $ats[0] > $after && $ats[0] >= $now - 180
+        if (!is_array($ats) || !array_is_list($ats) || count($ats) !== 3
+            || !is_int($ats[0]) || !is_int($ats[1]) || !is_int($ats[2])) return false;
+        foreach (['session'=>'observation_session','binary'=>'binary_sha256','version'=>'version'] as $field=>$runtime) {
+            if (isset($streak[$field]) && $streak[$field] !== ($row['runtime'][$runtime] ?? null)) return false;
+        }
+        return $ats[0] > $after && $ats[0] >= $now - 180
             && $ats[0] < $ats[1] && $ats[1] < $ats[2] && $ats[2] >= $now - 90
             && $ats[2] <= ($row['at'] ?? 0) && ($row['at'] ?? PHP_INT_MAX) <= $now + 3
             && ($streak['uptime'] ?? null) === ($row['runtime']['observation_uptime'] ?? -1)

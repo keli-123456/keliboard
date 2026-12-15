@@ -386,8 +386,7 @@ class MachineProvisionService
                 }
                 $phase = 'ipv4_probe';
                 $rows = $this->addresses->snapshots([$machine])[$machine->id] ?? [];
-                if (($agentOnly || isset($task->payload['pending_source']) || MachineFailoverAgentOnly::plannedForTask($task))
-                    && !MachineFailoverAgentOnly::consecutive($rows[$task->installation_id] ?? [], $task->dispatched_at, time(), $task->public_ips ?? [], $agentOnly)) {
+                if (!MachineFailoverAgentOnly::reportsReady($task, $rows[$task->installation_id] ?? [], time(), $task->public_ips ?? [], $agentOnly)) {
                     $this->move($task, 'waiting_agent', null, ['reports' => $health]); $this->wait($task); return;
                 }
                 $probe = $this->addresses->probes($rows, time())[$task->installation_id] ?? [];

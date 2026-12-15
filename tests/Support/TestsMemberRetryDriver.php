@@ -86,7 +86,7 @@ trait TestsMemberRetryDriver
         app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded');
         $task->refresh()->fill(['dispatched_at' => time() - 30, 'status' => 'waiting_ipv4_probe', 'next_check_at' => time() + 60])->save();
         foreach ([-20, -15, -10] as $index => $delta) {
-            $this->report($this->fixtures[0], $task, $task->public_ips[0], false, time() + $delta);
+            $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], false, time() + $delta);
             $state = $driver->step();
             $this->assertNull($state['first_error'], json_encode($state));
             $this->assertSame($index === 2 ? 1 : 0, $this->candidateDeletes);
@@ -132,8 +132,8 @@ trait TestsMemberRetryDriver
         $this->assertSame($canonical, $first->fresh()->payload['request']);
         $task = $this->task();
         app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded');
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[0], $task, $task->public_ips[0], true, time());
+        $task->refresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], true, time());
         for ($i = 0; $i < 45 && $driver->state()['phase'] !== 'cleanup'; $i++) $driver->step();
         $state = $driver->state();
         $this->assertSame('cleanup', $state['phase'], json_encode($state));
@@ -198,8 +198,8 @@ trait TestsMemberRetryDriver
         $this->memberDriverFinishCooldown($driver);
         $task = $this->task();
         app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded');
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[0], $task, $task->public_ips[0], true, time());
+        $task->refresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], true, time());
         for ($i = 0; $i < 45 && $driver->state()['phase'] !== 'cleanup'; $i++) $driver->step();
         $this->assertNull($driver->state()['first_error'], json_encode($driver->state()));
         $this->assertTrue($driver->state()['branches']['dns_cutover']);
@@ -327,8 +327,8 @@ trait TestsMemberRetryDriver
     {
         $driver = $this->memberDriverCandidate(); $task = $this->task();
         app(MachineProvisionService::class)->callback($task->id, $task->installation_id, $this->callbackSecret($task), 'succeeded');
-        $task->refresh()->fill(['dispatched_at' => time() - 2, 'next_check_at' => 0])->save();
-        $this->report($this->fixtures[0], $task, $task->public_ips[0], true, time());
+        $task->refresh()->fill(['dispatched_at' => time() - 6, 'next_check_at' => 0])->save();
+        $this->boundReports($this->fixtures[0], $task, $task->public_ips[0], true, time());
         for ($i = 0; $i < 12 && $driver->state()['phase'] !== 'cleanup'; $i++) $driver->step();
         $this->assertSame('cleanup', $driver->state()['phase']);
         $this->assertSame('member_first_candidate_dns_forbidden', $driver->state()['native_stop']['reason']);
