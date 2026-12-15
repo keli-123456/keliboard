@@ -288,8 +288,8 @@ final class MachineFailoverServiceAuto
                 catch (\Exception $error) { report($error); $reason = 'source_power_unconfirmed'; }
                 try { app(MachineFailoverMemberDns::class)->syncTtls($snapshot,$row); }
                 catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
-                    $reason = preg_match('/^[a-z0-9_]{1,64}$/D',$error->getMessage()) ? $error->getMessage() : 'member_dns_unconfirmed';
-                } catch (\Illuminate\Contracts\Cache\LockTimeoutException) { $reason = 'dns_writer_busy'; }
+                    $reason = self::preferIssue($reason, preg_match('/^[a-z0-9_]{1,64}$/D',$error->getMessage()) ? $error->getMessage() : 'member_dns_unconfirmed');
+                } catch (\Illuminate\Contracts\Cache\LockTimeoutException) { $reason ??= 'dns_writer_busy'; }
             }
             if (Schema::hasColumn('v2_machine_failover_member', 'auto_joined_at')) {
                 if ($scopeVerified && !$transition) {
@@ -315,18 +315,18 @@ final class MachineFailoverServiceAuto
                             } else $reason ??= 'replacement_cooldown';
                         }
                     } catch (CloudException $error) {
-                        $reason ??= self::reason($error);
+                        $reason = self::preferIssue($reason, self::reason($error));
                     } catch (\Illuminate\Contracts\Cache\LockTimeoutException) {
                         $reason ??= 'task_active';
                     }
                     if (!$scopeVerified || $transition) continue;
                     try { app(MachineFailoverMemberDns::class)->sync($child, $row); }
                     catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
-                        $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'member_dns_unconfirmed';
+                        $reason = self::preferIssue($reason, preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'member_dns_unconfirmed');
                     } catch (\Illuminate\Contracts\Cache\LockTimeoutException) { $reason ??= 'dns_writer_busy'; }
                     catch (\Exception) {
                         // Do not leak provider/DB details or skip the remaining members' observations.
-                        $reason ??= 'member_dns_unconfirmed';
+                        $reason = self::preferIssue($reason, 'member_dns_unconfirmed');
                     }
                 }
             }
@@ -338,7 +338,7 @@ final class MachineFailoverServiceAuto
                     continue;
                 }
                 catch (CloudException $error) {
-                    $reason ??= self::reason($error);
+                    $reason = self::preferIssue($reason, self::reason($error));
                     continue;
                 }
                 if ($transition || $anchorIssue) continue;
@@ -358,7 +358,7 @@ final class MachineFailoverServiceAuto
                 $report = app(MachineFailoverShadow::class)->report($service, (int) $row->service_revision, (int) $row->admin_id, false, $retries, operatorPreview: true);
                 foreach ($report['members'] as $member) {
                     if (!in_array($member['policy_id'], $qualified, true)) continue;
-                    if ($member['decision'] !== 'would_replace') { $reason ??= $member['blockers'][0] ?? null; continue; }
+                    if ($member['decision'] !== 'would_replace') { $reason = self::preferIssue($reason, $member['blockers'][0] ?? null); continue; }
                     $plan = app(MachineFailoverTriggerPreview::class)->qualifiedPlan($member);
                     if (!$plan || !$this->freshEpisode($plan, $row, $member['source']['required_failures'])) continue;
                     $deferred[] = [$retries[$member['policy_id']]['confirmed_at'] ?? 0, null, $plan];
@@ -386,7 +386,7 @@ final class MachineFailoverServiceAuto
                     }
                     break;
                 } catch (CloudException $error) {
-                    $reason ??= preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'automatic_check_failed';
+                    $reason = self::preferIssue($reason, self::reason($error));
                     // Do not try a different member after ambiguous dispatch or cleanup.
                     if (!in_array($error->getMessage(), ['daily_budget_reached','credential_group_daily_budget',
                         'credential_capacity_full','cooldown_active','replacement_cooldown','waiting_for_credential',
@@ -394,14 +394,22 @@ final class MachineFailoverServiceAuto
                 }
             }
         } catch (CloudException $error) {
-            $reason = self::reason($error);
+            $reason = self::preferIssue(self::reason($error), $reason);
         }
         // A missing/failing probe belongs to that source, not to an unprovisioned sibling.
         if ($scopeVerified && empty($first) && empty($pending) && Schema::hasColumn('v2_machine_failover_service', 'pending_members')) {
             $firstIssue = app(MachineFailoverPendingSource::class)->advance($row);
-            $reason ??= $firstIssue;
+            $reason = self::preferIssue($reason, $firstIssue);
         }
-        return $reason ?? $anchorIssue ?? null;
+        return self::preferIssue($reason, $anchorIssue ?? null);
+    }
+
+    // This is the service's single display reason, not an execution or retry decision.
+    private static function preferIssue(?string $current, ?string $next): ?string
+    {
+        if ($current === 'dns_writer_busy' && $next !== null
+            && !in_array($next, ['task_active', 'run_active', 'replacement_cooldown'], true)) return $next;
+        return $current ?? $next;
     }
 
     private static function reason(\Exception $error): string

@@ -163,12 +163,11 @@ final class MachineMemberIpv6Sync
 
     public function locked(DnsSet $set, callable $work): mixed
     {
-        return $this->services->locked(fn () => MachineFailoverDnsRegistry::hostnameLock($set->hostname)->block(2,
-            fn () => MachineFailoverDnsRegistry::credentialLock($set->credential_id)->block(2, function () use ($set,$work) {
-                $fresh = DnsSet::query()->useWritePdo()->findOrFail($set->id);
-                if (self::scope($set) !== self::scope($fresh)) throw new CloudException('config_changed');
-                return $work($fresh);
-            })));
+        return $this->services->withDnsLocks($set->hostname, $set->credential_id, function () use ($set,$work) {
+            $fresh = DnsSet::query()->useWritePdo()->findOrFail($set->id);
+            if (self::scope($set) !== self::scope($fresh)) throw new CloudException('config_changed');
+            return $work($fresh);
+        });
     }
 
     private function credential(DnsSet $set): MachineDnsCredential
@@ -236,7 +235,7 @@ final class MachineMemberIpv6Sync
     {
         $set = DnsSet::query()->useWritePdo()->find($id);
         if (!$set) return;
-        $this->locked($set,function ($set) use ($id,$generation) {
+        $check = fn (?array $read = null) => $this->locked($set,function ($set) use ($id,$generation,$read) {
             if (MachineDnsEnrollmentSync::pending($set->service_id)) return;
             $s = self::settings($id)->first();
             if (!$s || (int)$s->generation !== $generation) return;
@@ -266,14 +265,42 @@ final class MachineMemberIpv6Sync
                     sort($members);
                     $member = collect($members)->first(fn ($m) => $m > $s->cursor) ?? ($members[0] ?? null);
                     if (!$member) return;
+                    $ledger = self::records($id)->where('member_id',$member)->first();
+                    if ($read !== null) {
+                        if ($read['cursor'] !== $s->cursor || $read['member'] !== $member || $read['ledger'] !== (array)$ledger
+                            || $read['admin'] !== (int)$s->admin_id) return;
+                    } elseif ($ledger && $ledger->state === 'verified' && $ledger->record_id
+                        && (int)($ledger->publication_ttl ?? $set->ttl) === $set->ttl) {
+                        return ['member'=>$member, 'admin'=>(int)$s->admin_id, 'cursor'=>$s->cursor, 'ledger'=>(array)$ledger];
+                    }
                     $state->update(['cursor'=>$member]);
-                    $this->syncMember($set,$credential,$member,(int)$s->admin_id);
+                    if (isset($read['error'])) throw $read['error'];
+                    $this->syncMember($set,$credential,$member,(int)$s->admin_id,verification: $read['verification'] ?? null);
                 }
                 $state->update(['blocker'=>self::records($id)->where('state','review')->exists() ? 'ipv6_ownership_unconfirmed' : null]);
             } catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $e) {
                 $state->update(['blocker'=>preg_match('/^[a-z0-9_]{1,64}$/D',$e->getMessage()) ? $e->getMessage() : 'ipv6_sync_unconfirmed']);
             }
         });
+        try {
+            if ($read = $check()) {
+                try {
+                    $revision = \App\Models\MachineFailoverService::query()->findOrFail($set->service_id)->revision;
+                    $read['verification'] = app(MachineFailoverDnsInspection::class)->inspectWithInventory(
+                        $set->service_id,$revision,$id,$set->revision,$read['admin']);
+                } catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $e) {
+                    $read['error'] = $e;
+                }
+                $check($read);
+            }
+        } catch (\Illuminate\Contracts\Cache\LockTimeoutException $error) {
+            if ($error->getMessage() !== 'dns_acquisition_timeout') throw $error;
+            // Only reschedule this DNS check. Do not retry an uncertain create/update/delete here.
+            $retry = time() + 5 + $id % 5;
+            self::settings($id)->where('generation',$generation)->where('next_check','>',$retry)
+                ->where(fn ($q) => $q->whereNull('blocker')->orWhere('blocker','dns_writer_busy'))
+                ->update(['blocker'=>'dns_writer_busy','next_check'=>$retry]);
+        }
     }
 
     public function syncPlannedChild(int $id,\App\Models\MachineFailoverExecution $run,Member $member): void
@@ -290,7 +317,7 @@ final class MachineMemberIpv6Sync
         });
     }
 
-    private function syncMember(DnsSet $set,MachineDnsCredential $c,int $id,int $admin,bool $mandatory = false): void
+    private function syncMember(DnsSet $set,MachineDnsCredential $c,int $id,int $admin,bool $mandatory = false,?array $verification = null): void
     {
         $m = Member::query()->where('service_id',$set->service_id)->where('enabled',true)->find($id);
         if (!$m && !$mandatory) return;
@@ -304,16 +331,20 @@ final class MachineMemberIpv6Sync
         $pin = app(MachineNativeDnsAdmission::class)->sourcePin($p,$i);
         $inspection = app(MachineFailoverDnsInspection::class);
         $service = \App\Models\MachineFailoverService::query()->findOrFail($set->service_id);
-        $report = $inspection->inspect($service->id,$service->revision,$set->id,$set->revision,$admin);
+        $ip = $pin['addresses']['AAAA'] ?? null;
+        // A pre-read may only confirm a settled, unchanged AAAA. Changes always use
+        // a fresh locked inspection and the normal intent and readback sequence.
+        if ($verification && ($verification[0]['service_revision'] !== $service->revision || !$ip
+            || self::records($set->id)->where('member_id',$id)->value('address') !== $ip)) $verification = null;
+        $report = $verification[0] ?? $inspection->inspect($service->id,$service->revision,$set->id,$set->revision,$admin);
         if (!collect($report['rows'])->contains(fn ($r) => $r['type'] === 'A' && $r['line'] === 'default' && $r['member_id'] === $id
             && $r['state'] === 'match' && $r['expected_ip'] === $i->ip)) throw new CloudException('member_dns_acceptance_unverified');
-        $ip = $pin['addresses']['AAAA'] ?? null;
         if ($ip !== null) {
             [, $reported,$task] = $inspection->ownedAddresses($p);
             if (MachineEntryProbe::publicIp($ip) !== $ip || !str_contains($ip,':') || $task !== $i->task_id || !in_array($ip,$reported,true))
                 throw new CloudException('member_dns_acceptance_unverified');
         }
-        $this->reconcile($set,$c,$id,$ip);
+        $this->reconcile($set,$c,$id,$ip,$verification[1] ?? null);
         if ($mandatory) {
             $record = self::records($set->id)->where('member_id',$id)->first();
             if ($ip === null ? $record !== null : (!$record || $record->state !== 'verified' || $record->address !== $ip
@@ -343,10 +374,12 @@ final class MachineMemberIpv6Sync
         return $row;
     }
 
-    private function reconcile(DnsSet $set,MachineDnsCredential $c,int $member,?string $ip): void
+    private function reconcile(DnsSet $set,MachineDnsCredential $c,int $member,?string $ip,?array $verification = null): void
     {
         $table = self::records($set->id)->where('member_id',$member);
         $r = (clone $table)->first();
+        if ($verification !== null && (!$r || !$ip || $r->state !== 'verified' || $r->address !== $ip
+            || (int)($r->publication_ttl ?? $set->ttl) !== $set->ttl)) throw new CloudException('ipv6_ownership_unconfirmed');
         if (!$r && !$ip) return;
         if ($r && !$r->record_id) throw new CloudException('ipv6_ownership_unconfirmed');
         $siblings = self::records($set->id)->where('member_id','!=',$member);
@@ -369,7 +402,7 @@ final class MachineMemberIpv6Sync
             return;
         }
         if ($r) MachineManagedDnsTtl::assertSettled($set->id, $r->record_id);
-        $inventory = $this->provider->inspectRecordSet($c,$wire);
+        $inventory = $verification ?? $this->provider->inspectRecordSet($c,$wire);
         if (count(array_unique(array_column($inventory,'id'))) !== count($inventory)) throw new CloudException('ipv6_ownership_unconfirmed');
         $marker = $this->marker($set,$member);
         if ($set->provider === 'cloudflare' && collect($inventory)->contains(fn ($row) =>
@@ -383,6 +416,7 @@ final class MachineMemberIpv6Sync
         }
         if ($r && !$before) throw new CloudException('ipv6_ownership_unconfirmed');
         if ($r && $ip === $r->address) return;
+        if ($verification !== null) throw new CloudException('ipv6_ownership_unconfirmed');
         if ($ip && collect($inventory)->contains(fn ($v) => $v['type'] === 'CNAME'
             || ($v['type'] === 'AAAA' && $v['line'] === 'default' && $v['content'] === $ip))) throw new CloudException('dns_foreign_record');
         $after = $ip ? ['hostname'=>$set->hostname,'type'=>'AAAA','line'=>'default','ttl'=>$set->ttl,'content'=>$ip,'marker'=>$marker,'locked'=>false,'proxied'=>false] : null;

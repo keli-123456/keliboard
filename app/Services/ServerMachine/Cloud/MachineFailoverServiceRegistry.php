@@ -38,6 +38,29 @@ class MachineFailoverServiceRegistry
 
     public function locked(callable $work): mixed { return $this->writeLock()->block(2, $work); }
 
+    public function withDnsLocks(string $hostname, int $credential, callable $work): mixed
+    {
+        $locks = [$this->writeLock(), MachineFailoverDnsRegistry::hostnameLock($hostname),
+            MachineFailoverDnsRegistry::credentialLock($credential)];
+        $deadline = hrtime(true) + 2_000_000_000;
+        do {
+            $held = [];
+            try {
+                foreach ($locks as $lock) {
+                    if (!$lock->get()) break;
+                    $held[] = $lock;
+                }
+                // Retry acquisition only. Even a timeout inside the callback must not replay a write.
+                if (count($held) === count($locks)) return $work();
+            } finally {
+                foreach (array_reverse($held) as $lock) $lock->release();
+            }
+            // Never queue behind one credential while holding the global service lock.
+            usleep(random_int(50_000, 120_000));
+        } while (hrtime(true) < $deadline);
+        throw new LockTimeoutException('dns_acquisition_timeout');
+    }
+
     public function lockedStart(?int $expiresAt, callable $work): mixed
     {
         if ($expiresAt === null) return $this->locked($work);
@@ -76,6 +99,7 @@ class MachineFailoverServiceRegistry
                 'used_service_id' => $members->get($policy->id)?->service_id])->all();
         $services = Service::query()->orderBy('id')->limit(50)->get();
         $activity = app(MachineFailoverServiceActivity::class)->overview($services->modelKeys());
+        $reviews = $result['budget_available'] ? app(MachineFailoverHistory::class)->servicesWithOpenReviews($services->modelKeys()) : [];
         $result['service_auto_available'] = app(MachineFailoverServiceAuto::class)->available();
         $result['member_rebind_available'] = $result['service_auto_available'] && $result['source_monitoring_available'];
         $result['member_unbind_available'] = $result['member_rebind_available'];
@@ -89,7 +113,7 @@ class MachineFailoverServiceRegistry
             ->whereIn('service_id', $services->modelKeys())->get()->keyBy('service_id') : collect();
         $now = now()->timestamp;
         $samples = $timing ? $this->monitorSamples($auto->where('enabled', true)->keys()->all()) : [];
-        $result['services'] = $services->map(function ($service) use ($auto, $timing, $monitorService, $activity, $samples, $now, $managed, $slots) {
+        $result['services'] = $services->map(function ($service) use ($auto, $timing, $monitorService, $activity, $samples, $now, $managed, $slots, $reviews) {
             $scan = $auto->get($service->id);
             $automatic = MachineFailoverServiceAuto::present($scan, $timing);
             $diagnose = $automatic['enabled'] && $scan->service_revision === $service->revision
@@ -112,7 +136,7 @@ class MachineFailoverServiceRegistry
             }
             return $view
                 + ['activity' => $activity[$service->id] ?? null, 'collection_interrupted' => $interrupted,
-                    'automatic' => $automatic];
+                    'open_review' => isset($reviews[$service->id]), 'automatic' => $automatic];
         })->all();
         $result['server_time'] = now()->timestamp;
         return $result;

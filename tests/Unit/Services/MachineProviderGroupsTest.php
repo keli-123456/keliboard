@@ -1122,10 +1122,14 @@ class MachineProviderGroupsTest extends TestCase
             $this->exerciseDnsAdoption($sid,$scope,$task,$anchor,$scan,$report,$set,$base,$rid,$enrollmentCase);
             return;
         }
-        $original=$rows; $writes=[];
+        $original=$rows; $writes=[]; $duringRead=null;
         $provider=$this->createMock(\App\Services\ServerMachine\Dns\DnsProviderClient::class);
-        $provider->method('inspectRecordSet')->willReturnCallback(function () use (&$rows) { return $rows; });
+        $provider->method('inspectRecordSet')->willReturnCallback(function () use (&$rows,&$duringRead) {
+            if ($duringRead) $duringRead();
+            return $rows;
+        });
         $create=function ($c,$wire,$action,$writer) use (&$rows,&$writes,$cf,$rid,$ttl) {
+            self::assertFalse(\App\Services\ServerMachine\Cloud\MachineFailoverDnsRegistry::credentialLock($c->id)->get());
             $writer->consume($c,$wire,$action);
             self::assertSame(['create',null,$ttl],[$action['kind'],$action['before'],$action['after']['ttl']]);
             $request=app(\App\Services\ServerMachine\Dns\MachineDnsRecordSetProvider::class)->mutation($wire,$action);
@@ -1194,9 +1198,31 @@ class MachineProviderGroupsTest extends TestCase
         app()->instance(MachineAddressInventory::class,$inventory);
         $settings->update(['enabled'=>false,'generation'=>3]); $check(); self::assertSame(['A'],$writes);
         $settings->update(['enabled'=>true,'generation'=>4]);
-        $check(); $check();
+        $check();
+        // Simulate another service on the same credential during both periodic reads.
+        $otherChecks = 0;
+        $duringRead = function () use ($registry,$set,&$otherChecks) {
+            $registry->withDnsLocks('peer.example.test',$set->credential_id,function () use (&$otherChecks) { ++$otherChecks; });
+        };
+        $check();
+        self::assertSame(1,$otherChecks);
         (clone $ledger)->where('member_id',$child->id)->update(['verified_at'=>1]); $scan();
+        self::assertSame(2,$otherChecks);
+        $duringRead = null;
         self::assertGreaterThan(1,(int)(clone $ledger)->where('member_id',$child->id)->value('verified_at'));
+        if ($enroll && !$paired) {
+            // A newer verification wins even when the previous provider reply arrives last.
+            $receipt = (clone $ledger)->where('member_id',$child->id);
+            $receipt->update(['verified_at'=>1]);
+            $duringRead = fn () => $receipt->update(['verified_at'=>2]);
+            $this->code('dns_writer_busy',fn () => app($publisher)->sync($child,$auto->first()));
+            self::assertSame(2,(int)$receipt->value('verified_at'));
+            // Changing the IPv6 generation while reading must not clear a newer diagnosis.
+            $duringRead = fn () => $settings->update(['generation'=>5,'blocker'=>'dns_ownership_changed']);
+            $check();
+            self::assertSame('dns_ownership_changed',$settings->value('blocker'));
+            $duringRead = null;
+        }
         self::assertSame(['A','AAAA'],$writes,json_encode((clone $settings)->first()));
         self::assertSame($original,array_slice($rows,0,4)); self::assertSame($ips,array_column(array_slice($rows,4),'content'));
         $inspection=app(\App\Services\ServerMachine\Cloud\MachineFailoverDnsInspection::class)->inspect($sid,$scope['service']['revision'],$set->id,$set->revision,$this->admin->id);

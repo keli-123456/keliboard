@@ -667,12 +667,26 @@ class MachineFailoverBudgetTest extends TestCase
         $this->review()->read($this->attempt()->id, null, $this->admin->id); $this->expectException(\RuntimeException::class);
         (require base_path('database/migrations/2026_11_07_200000_create_machine_failover_review.php'))->down();
     }
+    public function test_queued_retry_exposes_its_direct_parent_before_the_first_probe(): void
+    {
+        $this->attempt('queued');
+        $member = ExecutionMember::query()->sole();
+        $parent = (string) Str::uuid();
+        $member->fill(['phase'=>'queued', 'payload'=>['planned_retry'=>['parent'=>$parent]]])->save();
+        $detail = $this->finance()->report($member->execution_id, $this->admin->id)['members'][0];
+        self::assertNull($detail['progress']);
+        self::assertSame($parent, $detail['retry_parent']);
+    }
+
     public function test_cancelled_but_unsettled_attempt_stays_in_open_review_until_locally_settled(): void
     {
         $attempt = $this->attempt('queued'); Execution::query()->update(['status' => 'cancelled']);
         ExecutionMember::query()->update(['phase' => 'cancelled']); $history = app(MachineFailoverHistory::class);
+        $open = fn () => array_keys($history->servicesWithOpenReviews([$this->service->id, $this->service->id+1]));
+        $this->assertSame([$this->service->id], $open());
         $this->assertSame(1, $history->page($this->service->id, 1, $this->admin->id, 'open')['total']);
         $this->assertSame(1, $this->read()['runs'][0]['needs_review']); $this->settle($attempt);
+        $this->assertSame([], $open());
         $this->assertSame(0, $history->page($this->service->id, 1, $this->admin->id, 'open')['total']);
         $this->assertSame('closed', $this->read()['runs'][0]['review_state']);
     }

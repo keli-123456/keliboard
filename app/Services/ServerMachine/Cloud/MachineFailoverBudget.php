@@ -113,6 +113,8 @@ class MachineFailoverBudget
                 $name = MachineFailoverMember::query()->whereKey($member->member_id)->value('name');
                 return $member->only(['id', 'member_id', 'policy_id', 'policy_revision', 'phase']) + ['name' => $name,
                     'progress' => $progress[$member->id] ?? null,
+                    // A retry can already be queued before its candidate has an attempt or a probe.
+                    'retry_parent' => $member->payload['planned_retry']['parent'] ?? null,
                     'reason' => $this->replacementReason($member->reason, $member->payload['replacement_diagnostic'] ?? null),
                     'replacement_diagnostic' => CloudException::safeReplacementDiagnostic($member->payload['replacement_diagnostic'] ?? null),
                     'review' => $review->summary($member->id, null),

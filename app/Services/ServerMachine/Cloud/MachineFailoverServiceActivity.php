@@ -49,6 +49,9 @@ final class MachineFailoverServiceActivity
                     'phase' => $run->status === 'running' && !$stopAt && is_string($phase) && preg_match('/^[a-z][a-z0-9_]{0,31}$/D', $phase) ? $phase : null,
                     'done' => (int) $closed->sum('amount'), 'total' => (int) $rows->sum('amount'),
                     'updated_at' => max((int) $run->created_at, (int) $run->updated_at, (int) $rows->max('last_change'), $stopAt)];
+                if ($mode === 'native' && $run->status === 'running') {
+                    $summaries[$service]['execution'] = $run->id;
+                }
                 if (!$stopAt && $summaries[$service]['total'] === 1 && isset($progress[$run->id])) {
                     $summaries[$service]['candidate'] = reset($progress[$run->id]);
                 }

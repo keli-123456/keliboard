@@ -24,6 +24,12 @@ final class MachineFailoverDnsInspection
 
     public function inspect(int $service, int $revision, int $setId, int $setRevision, int $admin, bool $requireEnrolledAnchor = false): array
     {
+        return $this->inspectWithInventory($service, $revision, $setId, $setRevision, $admin, $requireEnrolledAnchor)[0];
+    }
+
+    // Internal verification only. The raw provider inventory must not be returned by the admin API.
+    public function inspectWithInventory(int $service, int $revision, int $setId, int $setRevision, int $admin, bool $requireEnrolledAnchor = false): array
+    {
         [$context, $credential] = $this->scope($service, $revision, $setId, $setRevision, $admin, $requireEnrolledAnchor);
         $before = $this->expected($context['members']);
         try {
@@ -49,9 +55,9 @@ final class MachineFailoverDnsInspection
         if (!empty($context['publications']['explicit'])) {
             $this->includeConfiguredIpv6($report, $context, $addresses, $records);
         }
-        return ['schema' => 1, 'read_only' => true, 'dns_writes' => 0, 'cloud_writes' => 0, 'service_id' => $service, 'service_revision' => $revision,
+        return [['schema' => 1, 'read_only' => true, 'dns_writes' => 0, 'cloud_writes' => 0, 'service_id' => $service, 'service_revision' => $revision,
             'set_id' => $setId, 'set_revision' => $setRevision, 'credential_id' => $set['credential_id'], 'credential_revision' => $set['credential_revision'],
-            'hostname' => $set['hostname'], 'provider' => $set['provider'], 'checked_at' => time()] + $report;
+            'hostname' => $set['hostname'], 'provider' => $set['provider'], 'checked_at' => time()] + $report, $records];
     }
 
     private function includeConfiguredIpv6(array &$report, array $context, array $addresses, array $records): void

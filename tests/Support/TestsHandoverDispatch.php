@@ -3580,6 +3580,8 @@ trait TestsHandoverDispatch
         self::assertSame(1, Grant::query()->whereNotNull('writer_slot')->count());
         $second = Execution::query()->where('status', 'running')->sole();
         self::assertSame($second->id, $progress()['next']);
+        self::assertSame($run->id, Member::where('execution_id', $second->id)->sole()->payload['planned_retry']['parent']);
+        self::assertSame($second->id, app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceActivity::class)->overview([$id])[$id]['execution']);
         self::assertNull($progress()['retry_at']);
         self::assertSame($new->id, $second->payload['release']['id']);
         self::assertNotSame($new->id, $run->payload['release']['id']);

@@ -131,6 +131,16 @@ class MachineFailoverHistory
         return ['service_id' => $service, 'service_revision' => $revision, 'filter' => $filter, 'items' => $items, 'total' => $total,
             'history_days' => $this->days(), 'next_cursor' => $next, 'cloud_writes' => 0, 'execution_enabled' => false, 'automatic_rotation' => false, 'dns_cutover' => false];
     }
+    // Keep the list and the review drawer on the same closure receipts. The
+    // newest run alone cannot tell us whether an older member still needs help.
+    public function servicesWithOpenReviews(array $services): array
+    {
+        if (!$services || !app(MachineFailoverReview::class)->available()) return [];
+        return Execution::query()->whereIn('service_id', $services)
+            ->whereNotIn('status', ['running', 'stopping'])->whereExists($this->openMembers())
+            ->distinct()->pluck('service_id')->flip()->all();
+    }
+
     private function openMembers()
     {
         return DB::table('v2_machine_failover_execution_member AS em')->selectRaw('1')

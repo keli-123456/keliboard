@@ -186,7 +186,7 @@ class MachineFailoverServicesTest extends TestCase
         } finally { DB::disableQueryLog(); }
         $this->assertSame($run['id'], $row['latest_run']['id']);
         $this->assertSame(['mode' => 'native', 'status' => 'running', 'service_revision' => 1, 'phase' => 'waiting_agent',
-            'done' => 1, 'total' => 2, 'updated_at' => $started + 30], $row['activity']);
+            'done' => 1, 'total' => 2, 'updated_at' => $started + 30, 'execution' => $native], $row['activity']);
         $this->assertStringNotContainsString('private-', json_encode($row['activity'], JSON_THROW_ON_ERROR));
         $this->assertSame([['id' => $this->service['id'], 'name' => 'Synthetic service', 'running' => 'running',
             'collection_interrupted' => false, 'configuration' => []]], $attention());
@@ -195,6 +195,7 @@ class MachineFailoverServicesTest extends TestCase
             'created_at' => $started, 'updated_at' => $started + 41]);
         $stopping = $this->registry->overview()['services'][0]['activity'];
         $this->assertSame(['stopping', null, $started + 41], [$stopping['status'], $stopping['phase'], $stopping['updated_at']]);
+        $this->assertSame($native, $stopping['execution']);
         $this->assertSame('stopping', $attention()[0]['running']);
         DB::table('v2_machine_failover_execution')->where('id', $native)->update(['status' => 'needs_review']);
         $this->assertSame('simulation', $this->registry->overview()['services'][0]['activity']['mode']);
@@ -216,6 +217,35 @@ class MachineFailoverServicesTest extends TestCase
         $nonAdmin = User::query()->create(['is_admin' => false]);
         $this->code('permission_revoked', fn () => $attention->report($nonAdmin->id));
         $this->untouched();
+    }
+
+    public function test_dns_wait_never_hides_another_members_intervention_reason(): void
+    {
+        $display = new \ReflectionMethod(MachineFailoverServiceAuto::class, 'preferIssue');
+        foreach (['dns_ownership_changed', 'waiting_for_credential'] as $issue) {
+            self::assertSame($issue, $display->invoke(null, 'dns_writer_busy', $issue));
+            self::assertSame($issue, $display->invoke(null, $issue, 'dns_writer_busy'));
+        }
+        foreach (['task_active', 'run_active', 'replacement_cooldown'] as $wait) {
+            self::assertSame($wait, $display->invoke(null, $wait, 'dns_writer_busy'));
+            self::assertSame('dns_writer_busy', $display->invoke(null, 'dns_writer_busy', $wait));
+        }
+    }
+
+    public function test_dns_lock_timeout_inside_work_is_never_replayed_and_does_not_leak_locks(): void
+    {
+        $calls = 0;
+        try {
+            $this->registry->withDnsLocks('one.example.test', 55, function () use (&$calls) {
+                ++$calls;
+                throw new \Illuminate\Contracts\Cache\LockTimeoutException('after dispatch');
+            });
+            self::fail('Timeout should reach the caller');
+        } catch (\Illuminate\Contracts\Cache\LockTimeoutException $error) {
+            self::assertSame('after dispatch', $error->getMessage());
+        }
+        self::assertSame(1, $calls);
+        self::assertTrue($this->registry->withDnsLocks('one.example.test', 55, fn () => true));
     }
 
     public function test_service_members_are_unique_and_do_not_mutate_existing_policies(): void
