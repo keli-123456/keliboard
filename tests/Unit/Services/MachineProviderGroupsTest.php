@@ -630,13 +630,7 @@ class MachineProviderGroupsTest extends TestCase
             $expired = clone $task->fresh();
             $proof=$expired->evidence; $proof['first_receipt_review']['until']=$now-1; $expired->evidence=$proof;
             self::assertFalse($review::reviewActive($expired,$pin));
-            $redis = new class extends \Illuminate\Redis\Connections\Connection {
-                public array $map=[];
-                public function createSubscription($channels,\Closure $callback,$method='subscribe') {}
-                public function command($method,array $parameters=[]) { return match ($method) {
-                    'get' => $this->map[$parameters[0]]??false,'setex' => $this->map[$parameters[0]]=$parameters[2],
-                    default => throw new \LogicException('unexpected Redis operation')}; }
-            };
+            $redis = $this->reportRedis();
             $conflict=\App\Services\ServerMachine\Cloud\MachineFailoverReportConflict::class;
             $conflict::observe($redis,$this->machine->id,180,[$origin,$next]);
             $old=[$origin=>['installation_id'=>$origin,'at'=>$now]]; $private=$old;
@@ -863,6 +857,30 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame(2,Task::where('slot',$task->slot)->count());
     }
 
+    private function reportRedis(): \Illuminate\Redis\Connections\Connection
+    {
+        return new class extends \Illuminate\Redis\Connections\Connection {
+            public array $map=[];
+            public function createSubscription($channels,\Closure $callback,$method='subscribe') {}
+            public function command($method,array $parameters=[]) { return match ($method) {
+                'get' => $this->map[$parameters[0]]??false,'setex' => $this->map[$parameters[0]]=$parameters[2],
+                default => throw new \LogicException('unexpected Redis operation')}; }
+        };
+    }
+
+    private function panelDnsRead(callable $read): mixed
+    {
+        $console=new \ReflectionProperty(app(),'isRunningInConsole');
+        $wasConsole=$console->getValue(app());
+        try {
+            $console->setValue(app(),false);
+            return $read();
+        } finally {
+            $console->setValue(app(),$wasConsole);
+            self::assertNull(\App\Services\ServerMachine\Cloud\MachineFailoverAcceptedReports::reading());
+        }
+    }
+
     private function exerciseDnsAdoption($sid,$scope,$task,$anchor,$scan,$report,$set,$base,$rid,$scenario): void
     {
         (require base_path('database/migrations/2026_12_05_010000_track_managed_dns_ttl.php'))->up();
@@ -873,11 +891,13 @@ class MachineProviderGroupsTest extends TestCase
         $auto=DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$sid);
         DB::table($v6::SETTINGS)->where('set_id',$set->id)->update(['enabled'=>true]);
         $source=Task::findOrFail($anchor->task_id);
-        $source->update(['slot'=>'admitted-source']);
+        $source->update(['slot'=>'admitted-source','evidence'=>['ipv4_probe'=>'reachable']]);
         Policy::whereKey($anchor->policy_id)->update(['slot'=>$source->slot,'isolation_confirmed'=>true]);
         $registry=app(MachineFailoverServiceRegistry::class);
         $auto->update(['context_hash'=>$registry->fingerprint($registry->latestSnapshot($sid))]);
         $expected=[$anchor->ip,'2606:4700::1113',$report['report_streak']['ipv4'],'2606:4700::1114'];
+        // DNS reads the next report after admission, not the sample used to admit the child.
+        $report['at']=time();
         $reports=[];
         foreach ([[$source,$anchor->resource_id,0],[$task,$task->evidence['first_resource_id'],2]] as [$t,$resource,$start]) {
             $ips=array_slice($expected,$start,2);
@@ -886,11 +906,24 @@ class MachineProviderGroupsTest extends TestCase
             $reports[$t->installation_id]=['installation_id'=>$t->installation_id,'ips'=>array_map(fn($ip)=>['ip'=>$ip,'observed'=>false],$ips)]+$report;
         }
         $inventory=$this->createMock(MachineAddressInventory::class);
-        $inventory->method('snapshots')->willReturn([$this->machine->id=>$reports]);
+        if ($scenario==='stale') {
+            // The private report store only exposes the verified installation for the requested policy.
+            $redis=$this->reportRedis();
+            $conflict=\App\Services\ServerMachine\Cloud\MachineFailoverReportConflict::class;
+            $conflict::observe($redis,$this->machine->id,180,array_keys($reports));
+            $read=function () use ($conflict,$redis,&$reports) {
+                return $conflict::workerReports($redis,$this->machine,fn()=>$reports);
+            };
+            self::assertSame([],$read());
+            $inventory->method('snapshots')->willReturnCallback(fn()=>[$this->machine->id=>$read()]);
+        } else {
+            $inventory->method('snapshots')->willReturn([$this->machine->id=>$reports]);
+        }
         app()->instance(MachineAddressInventory::class,$inventory);
         $class=\App\Services\ServerMachine\Cloud\MachineNativeDnsAdmission::class;
         $admission=$this->getMockBuilder($class)->setConstructorArgs([app(\App\Services\ServerMachine\Cloud\MachineFailoverExecutionGate::class)])
-            ->onlyMethods(['pinSources'])->getMock();
+            ->onlyMethods(['pinSources','acceptedReportSince'])->getMock();
+        $admission->method('acceptedReportSince')->willReturn($report['at']-10);
         $admission->method('pinSources')->willReturnCallback(fn($s)=>[$s['members'][0]['id']=>$admission->sourcePin(Policy::findOrFail($anchor->policy_id),$anchor)]);
         app()->instance($class,$admission);
 
@@ -920,10 +953,26 @@ class MachineProviderGroupsTest extends TestCase
         });
         app()->instance(\App\Services\ServerMachine\Dns\DnsProviderClient::class,$provider);
         $operator=app(\App\Services\ServerMachine\Cloud\MachineFailoverOperator::class);
-        $review=fn()=>$operator->reviewEnrollment($sid,$scope['service']['revision'],$set->id,$set->revision,$this->admin->id);
-        $enroll=fn($v)=>$operator->enroll($sid,$v['confirmation'],$this->admin->id);
+        $review=fn()=>$this->panelDnsRead(fn()=>$operator->reviewEnrollment($sid,$scope['service']['revision'],$set->id,$set->revision,$this->admin->id));
+        $enroll=fn($v)=>$this->panelDnsRead(fn()=>$operator->enroll($sid,$v['confirmation'],$this->admin->id));
         $view=$review();
         self::assertSame($expected,array_column($view['changes'],'address'));
+        if ($scenario==='stale') {
+            $members=array_column($view['changes'],'member_id');
+            self::assertSame([$members[0],$members[0],$members[2],$members[2]],$members);
+            self::assertNotSame($members[0],$members[2]);
+            self::assertSame(['A','AAAA','A','AAAA'],array_column($view['changes'],'type'));
+            // Losing one verified reporter leaves two old AAAAs for a single target. Never guess.
+            $saved=$reports;
+            $reports[$source->installation_id]['at']=time()-181;
+            $this->code('enrollment_ambiguous',$review);
+            $reports=$saved;
+            $reports[$task->installation_id]['installation_id']=$source->installation_id;
+            $this->code('enrollment_ambiguous',$review);
+            $reports=$saved;
+            self::assertNull($sync::pending($sid));
+            self::assertSame([],$writes);
+        }
         self::assertSame(2,$view['preserved']);
         self::assertSame($scenario!=='stale' ? ['create','create','keep','create'] : array_fill(0,4,'update'),array_column($view['changes'],'action'));
         $rows[0]['ttl']++;
@@ -972,8 +1021,8 @@ class MachineProviderGroupsTest extends TestCase
         self::assertSame(app($managed)->find($sid)->id,$auto->value('binding_id'));
         $snapshot=app(MachineFailoverServiceRegistry::class)->latestSnapshot($sid);
         app(MachineFailoverServiceAuto::class)->replacementAuthority($snapshot,$this->admin->id,$auto->value('binding_id'));
-        $check=app(\App\Services\ServerMachine\Cloud\MachineFailoverDnsInspection::class)->inspect(
-            $sid,$scope['service']['revision'],$set->id,$set->revision,$this->admin->id);
+        $check=$this->panelDnsRead(fn()=>app(\App\Services\ServerMachine\Cloud\MachineFailoverDnsInspection::class)->inspect(
+            $sid,$scope['service']['revision'],$set->id,$set->revision,$this->admin->id));
         $inspected=[...$check['rows'],...$check['ipv6_rows']];
         self::assertSame(array_fill(0,4,'match'),array_column($inspected,'state'),json_encode($inspected));
         app($v6)->check($set->id,1);

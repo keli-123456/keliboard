@@ -152,9 +152,11 @@ final class MachineFailoverDnsInspection
 
     public function ownedAddresses(MachineFailoverPolicy $policy): array
     {
+        // A shared machine exposes only the selected installation. Keep Web reads request-scoped.
+        $read = fn () => $this->readOwnedAddresses($policy);
         if (app()->runningInConsole() && MachineFailoverAcceptedReports::reading() === null)
-            return MachineFailoverAcceptedReports::forDnsObservation($policy->id, fn () => $this->readOwnedAddresses($policy));
-        return $this->readOwnedAddresses($policy);
+            return MachineFailoverAcceptedReports::forDnsObservation($policy->id, $read);
+        return MachineFailoverAcceptedReports::forMonitoring($policy->id, $read);
     }
 
     private function readOwnedAddresses(MachineFailoverPolicy $policy): array
