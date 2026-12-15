@@ -2242,6 +2242,53 @@ trait TestsHandoverDispatch
         return [$source, $seed, $peer, $peerTask, $service, $base];
     }
 
+    public function test_service_list_monitor_samples_are_independent_of_expansion_and_bound_to_each_installation(): void
+    {
+        [$source, $seed, $peer, $peerTask, $service, $base] = $this->sharedSamplingFixture();
+        app(\App\Services\ServerMachine\Cloud\MachineFailoverBudget::class)->shouldReceive('available')->andReturnTrue();
+        $rows = fn (?int $open = null) => collect(app(MachineFailoverServiceRegistry::class)->overview($open)['services'])
+            ->firstWhere('id', $service->id);
+        $samples = fn (array $row) => collect($row['members'])->pluck('monitor_sample', 'name')->all();
+        $observations = fn () => DB::table('v2_machine_failover_observation')->where('policy_id', $peer->policy_id);
+        try {
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($base));
+            $this->report($source, $seed, $source['sourceIp'], true, $base, true);
+            $this->report($source, $peerTask, $peer->ip, false, $base, true);
+            self::assertSame([], app(MachineFailoverSourceCollector::class)->tick()['errors']);
+            $collapsed = $rows();
+            $expanded = $rows($service->id);
+            self::assertSame([], array_column($collapsed['members'], 'check_evidence'));
+            self::assertCount(2, array_column($expanded['members'], 'check_evidence'));
+            $pair = $samples($collapsed);
+            self::assertSame($pair, $samples($expanded));
+            self::assertSame('healthy', $pair['123']['state']);
+            self::assertSame('failed', $pair['1231']['state']);
+            self::assertSame(['state','checked_at','valid_until'], array_keys($pair['123']));
+            self::assertSame($base, $pair['123']['checked_at']);
+            self::assertFalse($collapsed['collection_interrupted']);
+
+            $observations()->update(['threshold_reached' => true]);
+            self::assertSame('unreachable', $samples($rows())['1231']['state']);
+            $observations()->update(['reason' => \App\Services\ServerMachine\Cloud\MachineFailoverOffline::FAILED]);
+            self::assertSame('report_missing', $samples($rows())['1231']['state']);
+            $observations()->update(['installation_id' => $seed->installation_id]);
+            self::assertNull($samples($rows())['1231']);
+            $observations()->update(['installation_id' => $peer->installation_id, 'policy_revision' => $peer->policy_revision + 1]);
+            self::assertNull($samples($rows())['1231']);
+            $observations()->update(['policy_revision' => $peer->policy_revision, 'checked_at' => $base + 1]);
+            self::assertSame('unknown', $samples($rows())['1231']['state']);
+            $observations()->update(['checked_at' => $base, 'valid_until' => $base - 1]);
+            self::assertTrue($rows()['collection_interrupted']);
+            self::assertSame($pair['123'], $samples($rows())['123']);
+
+            $observations()->delete();
+            self::assertNull($samples($rows())['1231']);
+            DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $service->id)->update(['enabled' => false]);
+            self::assertSame([], array_column($rows()['members'], 'monitor_sample'));
+            Bus::assertNotDispatched(MachineFailoverServiceAutoCheckJob::class);
+        } finally { Carbon::setTestNow(); }
+    }
+
     public function test_123_and_1231_collect_staggered_probes_independently_of_the_sixty_second_scan(): void
     {
         [$source, $seed, $peer, $peerTask, $service, $base] = $this->sharedSamplingFixture();

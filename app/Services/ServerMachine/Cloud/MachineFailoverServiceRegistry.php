@@ -87,14 +87,23 @@ class MachineFailoverServiceRegistry
         $timing = $result['service_auto_available'] && app(MachineFailoverServiceAuto::class)->timingAvailable();
         $auto = $result['service_auto_available'] ? DB::table(MachineFailoverServiceAuto::TABLE)
             ->whereIn('service_id', $services->modelKeys())->get()->keyBy('service_id') : collect();
-        $alerts = $timing ? $this->collectionAlerts($auto->where('enabled', true)->keys()->all()) : [];
-        $result['services'] = $services->map(function ($service) use ($auto, $timing, $monitorService, $activity, $alerts, $managed, $slots) {
+        $now = now()->timestamp;
+        $samples = $timing ? $this->monitorSamples($auto->where('enabled', true)->keys()->all()) : [];
+        $result['services'] = $services->map(function ($service) use ($auto, $timing, $monitorService, $activity, $samples, $now, $managed, $slots) {
             $scan = $auto->get($service->id);
             $automatic = MachineFailoverServiceAuto::present($scan, $timing);
             $diagnose = $automatic['enabled'] && $scan->service_revision === $service->revision
                 && in_array($automatic['blocker'], ['credential_group_exhausted', 'waiting_for_credential'], true);
             $view = $this->present($service, $timing && $service->id === $monitorService, $diagnose, $managed->has($service->id));
+            $interrupted = false;
             foreach ($view['members'] as $i => $member) {
+                if ($timing && $automatic['enabled'] && $member['enabled'] && !isset($member['binding_state'])) {
+                    $last = $samples[$member['id']] ?? null;
+                    $sample = $member['policy_current'] && $last && $last->policy_id == $member['policy_id']
+                        && $last->policy_revision == $member['policy_revision'] ? $this->monitorSample($last, $now) : null;
+                    $view['members'][$i]['monitor_sample'] = $sample;
+                    if ($sample && ($sample['valid_until'] ?? 0) < $now) $interrupted = true;
+                }
                 if ($automatic['enabled'] || $scan?->scan_ticket || ($view['latest_run']['status'] ?? '') === 'running')
                     unset($view['members'][$i]['switch_template_available'], $view['members'][$i]['legacy_template_required']);
                 if (isset($member['auto_task_id']) || isset($member['credential_wait_task_id'])) $view['members'][$i]['rebind_blocker'] = 'task_active';
@@ -102,15 +111,15 @@ class MachineFailoverServiceRegistry
                     $view['members'][$i]['rebind_blocker'] = 'rebind_dns_bound';
             }
             return $view
-                + ['activity' => $activity[$service->id] ?? null, 'collection_interrupted' => isset($alerts[$service->id]),
+                + ['activity' => $activity[$service->id] ?? null, 'collection_interrupted' => $interrupted,
                     'automatic' => $automatic];
         })->all();
         $result['server_time'] = now()->timestamp;
         return $result;
     }
 
-    // Collapsed rows use persisted evidence only. Never read every machine's live cache on a list refresh.
-    private function collectionAlerts(array $ids): array
+    // Both collapsed and expanded rows use the same snapshot. Live diagnostics stay opt-in.
+    private function monitorSamples(array $ids): array
     {
         if (!$ids || !Schema::hasTable('v2_machine_failover_observation') || !Schema::hasTable('v2_machine_owned_instance')) return [];
         $last = DB::table('v2_machine_failover_member as m')
@@ -118,11 +127,29 @@ class MachineFailoverServiceRegistry
             ->join('v2_machine_failover_observation as o', 'o.policy_id', '=', 'm.policy_id')
             ->whereIn('m.service_id', $ids)->where('m.enabled', true)->where('i.status', 'active')
             ->whereColumn('i.policy_revision', 'm.policy_revision')->whereColumn('o.policy_revision', 'm.policy_revision')
-            ->whereColumn('o.installation_id', 'i.installation_id')->whereIn('o.state', ['healthy', 'failed'])
-            ->groupBy('m.service_id', 'm.id')->selectRaw('m.service_id, MAX(o.id) AS latest_id');
+            ->whereColumn('o.observed_at', '>=', 'i.created_at')
+            // An unattributed diagnostic can invalidate an old success, never establish a new one.
+            ->where(fn ($q) => $q->whereColumn('o.installation_id', 'i.installation_id')
+                ->orWhere(fn ($q) => $q->whereNull('o.installation_id')->where('o.state', 'unknown')))
+            ->groupBy('m.id')->selectRaw('m.id AS member_id, MAX(o.id) AS latest_id');
         return DB::query()->fromSub($last, 'samples')
-            ->join('v2_machine_failover_observation as last_sample', 'last_sample.id', '=', 'samples.latest_id')
-            ->where('last_sample.valid_until', '<', now()->timestamp)->pluck('samples.service_id')->flip()->all();
+            ->join('v2_machine_failover_observation as o', 'o.id', '=', 'samples.latest_id')
+            ->get(['samples.member_id', 'o.policy_id', 'o.policy_revision', 'o.state', 'o.reason', 'o.threshold_reached',
+                'o.observed_at', 'o.checked_at', 'o.valid_until'])->keyBy('member_id')->all();
+    }
+
+    private function monitorSample(object $row, int $now): array
+    {
+        if (!$row->checked_at || $row->checked_at > $now || $row->observed_at > $now
+            || !$row->valid_until || !in_array($row->state, ['healthy', 'failed'], true)) {
+            return ['state' => 'unknown', 'checked_at' => null, 'valid_until' => null];
+        }
+        $state = match (true) {
+            $row->reason === MachineFailoverOffline::FAILED => 'report_missing',
+            $row->state === 'failed' && $row->threshold_reached => 'unreachable',
+            default => $row->state,
+        };
+        return ['state' => $state, 'checked_at' => (int) $row->checked_at, 'valid_until' => (int) $row->valid_until];
     }
     public function present(Service $service, bool $monitor = false, bool $diagnoseCredentials = false, bool $managedDns = false): array
     {
