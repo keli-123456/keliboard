@@ -54,7 +54,8 @@ final class MachineFailoverManagedDns
             $rows = MachineFailoverMemberDns::anchorRows($scope['service_id'], $binding->payload['pin'], $rows);
         }
         $recordId = $binding?->payload['pin']['id'] ?? $scope['record_id'] ?? null;
-        if ($set['provider'] === 'cloudflare' && is_string($recordId)) $rows = $this->cloudflareAnchor($rows,$recordId);
+        if (($set['provider'] === 'cloudflare' || !empty($binding?->payload['pin']['entry_selected'])) && is_string($recordId))
+            $rows = $this->pinnedAnchor($rows,$recordId);
         $record = $this->singleRecord($rows);
         $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member];
         if ($record['ttl'] !== ($binding?->payload['publication_ttl'] ?? $set['ttl']) || $record['content'] !== $source['addresses']['A']
@@ -65,6 +66,7 @@ final class MachineFailoverManagedDns
             'credential_revision' => $set['credential_revision'], 'ttl' => $set['ttl'], 'remark_hash' => hash('sha256', $record['marker']),
             'slot_marker' => $set['slots'][0]['marker']];
         if ($set['provider'] === 'cloudflare') $pin += ['provider'=>'cloudflare','zone'=>$set['zone']];
+        if (!empty($binding?->payload['pin']['entry_selected'])) $pin['entry_selected'] = true;
         return ['pin' => $pin, 'baseline_sha256' => MachineFailoverHandoverEvidence::hash([$scope['context_hash'], $pin, $record['content']])];
     }
 
@@ -471,7 +473,7 @@ final class MachineFailoverManagedDns
         MachineManagedDnsTtl::assertSettled($set['id']);
         $pin = $binding->payload['pin'];
         $rows = MachineFailoverMemberDns::anchorRows($binding->service_id, $pin, $rows);
-        $record = $this->singleRecord($set['provider'] === 'cloudflare' ? $this->cloudflareAnchor($rows,$pin['id']) : $rows);
+        $record = $this->singleRecord(($set['provider'] === 'cloudflare' || !empty($pin['entry_selected'])) ? $this->pinnedAnchor($rows,$pin['id']) : $rows);
         if (!MachineFailoverMemberDns::matchesProvider($pin,$set['provider'],$set['zone']) || $set['id'] !== $pin['set_id'] || $set['revision'] !== $pin['set_revision']
             || $set['credential_id'] !== $pin['credential_id'] || $set['credential_revision'] !== $pin['credential_revision']
             || $record['hostname'] !== $pin['hostname'] || $record['ttl'] !== ($binding->payload['publication_ttl'] ?? $pin['ttl']) || $record['id'] !== $pin['id']
@@ -525,7 +527,7 @@ final class MachineFailoverManagedDns
     }
 
     // The primary slot may coexist with unrelated records. A hostname or matching IP is not ownership.
-    private function cloudflareAnchor(array $rows,string $id): array
+    private function pinnedAnchor(array $rows,string $id): array
     {
         $selected = array_values(array_filter($rows,fn ($row) => $row['id'] === $id));
         if (count($selected) !== 1) throw new CloudException('managed_dns_identity_changed');

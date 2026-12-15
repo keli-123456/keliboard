@@ -100,13 +100,14 @@ class DnsProviderClient
         \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $publisher): string
     {
         $publisher->consume($credential,$set,$action);
-        return $this->writeRecordSet($credential,$set,$action,$action['before']['id'] ?? null,verifiedWithdrawal:true);
+        return $this->writeRecordSet($credential,$set,$action,$action['before']['id'] ?? null,verifiedWithdrawal:true,adopt:$action['kind']==='update');
     }
 
-    private function writeRecordSet(MachineDnsCredential $credential, array $set, array $action, ?string $knownId, bool $verifiedWithdrawal = false): string
+    private function writeRecordSet(MachineDnsCredential $credential, array $set, array $action, ?string $knownId, bool $verifiedWithdrawal = false, bool $adopt = false): string
     {
         $this->recordSetScope($credential, $set);
         $contract = app(MachineDnsRecordSetProvider::class); $wire = $contract->mutation($set, $action, $knownId);
+        if ($adopt && $credential->provider === 'cloudflare') $wire['parameters']['comment'] = $action['after']['marker'];
         $json = $credential->provider === 'cloudflare'
             ? $this->cloudflareRequest($credential, $wire['method'], $wire['path'], $wire['parameters'])
             : $this->aliyun($credential, $wire['action'], $wire['parameters'], true);

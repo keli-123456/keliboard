@@ -3,6 +3,7 @@ namespace App\Http\Controllers\V2\Admin\Server;
 
 use App\Http\Controllers\Controller;
 use App\Services\ServerMachine\Cloud\CloudException;
+use App\Services\ServerMachine\Cloud\MachineEntryDomainChange;
 use App\Services\ServerMachine\Cloud\MachineFailoverDnsInspection;
 use App\Services\ServerMachine\Cloud\MachineFailoverDnsRegistry;
 use App\Services\ServerMachine\Cloud\MachineFailoverDnsSimulation;
@@ -52,13 +53,28 @@ class MachineFailoverDnsController extends Controller
         });
     }
 
-    public function entryStart(Request $r, \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $change)
+    public function entryPreview(Request $r, MachineEntryDomainChange $change)
     {
-        return $this->run($r,['service_id','service_revision','set_id','set_revision','hostname','zone','zone_name','withdraw','confirmed'],function ($admin) use ($r,$change) {
-            $r->validate(['service_id'=>'required|integer|min:1','service_revision'=>'required|integer|min:1','set_id'=>'required|integer|min:1',
-                'set_revision'=>'required|integer|min:1','hostname'=>'required|string|max:253','zone'=>'required|string|max:253','zone_name'=>'required|string|max:253','withdraw'=>'required|boolean','confirmed'=>'required|accepted']);
-            return $change->start($admin,$r->integer('service_id'),$r->integer('service_revision'),$r->integer('set_id'),$r->integer('set_revision'),$r->input('hostname'),$r->boolean('withdraw'),$r->input('zone'),$r->input('zone_name'));
-        });
+        return $this->entryRequest($r,$change,true);
+    }
+
+    public function entryStart(Request $r, MachineEntryDomainChange $change)
+    {
+        return $this->entryRequest($r,$change,false);
+    }
+
+    private function entryRequest(Request $r, MachineEntryDomainChange $change, bool $preview)
+    {
+        $rules = ['service_id'=>'required|integer|min:1','service_revision'=>'required|integer|min:1','set_id'=>'required|integer|min:1',
+            'set_revision'=>'required|integer|min:1','hostname'=>'required|string|max:253','zone'=>'required|string|max:253','zone_name'=>'required|string|max:253','withdraw'=>'required|boolean'];
+        if (!$preview) $rules += ['confirmed'=>'required|accepted','preview_token'=>'sometimes|required|string|max:2048','selection'=>'sometimes|array|max:20'];
+        return $this->run($r,array_keys($rules),function ($admin) use ($r,$change,$preview,$rules) {
+            $r->validate($rules + ['selection.*'=>'required|string|max:40']);
+            $args = [$admin,$r->integer('service_id'),$r->integer('service_revision'),$r->integer('set_id'),$r->integer('set_revision'),
+                $r->input('hostname'),$r->boolean('withdraw'),$r->input('zone'),$r->input('zone_name')];
+            if ($preview) return $change->preview(...$args);
+            return $change->start(...$args,previewToken:$r->input('preview_token'),selection:$r->input('selection',[]));
+        })->header('Cache-Control','private, no-store');
     }
 
     public function entryStatus(Request $r, \App\Services\ServerMachine\Cloud\MachineEntryDomainChange $change)

@@ -287,7 +287,7 @@ final class MachineFailoverMemberDns
             || $anchor[0]['hostname'] !== $set['hostname'] || $anchor[0]['ttl'] !== ($anchorTtl ?? $pin['ttl']) || $anchor[0]['locked'] || $anchor[0]['proxied']
             || !hash_equals($pin['remark_hash'],hash('sha256',$anchor[0]['marker']))) throw new CloudException('managed_dns_identity_changed');
         $rows = array_values(array_filter($rows,fn ($r) => $r['id'] !== $pin['id']));
-        if ($inherited || ($planned && $requiredRecordId !== null) || $set['provider'] === 'cloudflare') {
+        if ($inherited || ($planned && $requiredRecordId !== null) || $set['provider'] === 'cloudflare' || !empty($pin['entry_selected'])) {
             // Unrelated records are read back unchanged; never adopt a matching address without our own returned ID.
             $reserved = [$ip,$anchorIp,...$peers->pluck('published_ip')->all(),...$peers->pluck('desired_ip')->all()];
             foreach ($rows as $record) {

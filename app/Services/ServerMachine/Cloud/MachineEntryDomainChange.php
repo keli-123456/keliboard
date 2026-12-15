@@ -75,9 +75,21 @@ final class MachineEntryDomainChange
         return [$binding,$policy,$slots,$credential,$snapshot];
     }
 
-    public function start(int $admin,int $service,int $revision,int $id,int $setRevision,string $host,bool $withdraw,?string $zone=null,?string $zoneName=null): array
+    public function preview(int $admin,int $service,int $revision,int $id,int $setRevision,string $host,bool $withdraw,?string $zone=null,?string $zoneName=null): array
     {
-        return $this->services->locked(function () use ($admin,$service,$revision,$id,$setRevision,$host,$withdraw,$zone,$zoneName) {
+        return $this->prepare($admin,$service,$revision,$id,$setRevision,$host,$withdraw,$zone,$zoneName,true,null,[]);
+    }
+
+    public function start(int $admin,int $service,int $revision,int $id,int $setRevision,string $host,bool $withdraw,?string $zone=null,?string $zoneName=null,
+        ?string $previewToken=null,array $selection=[]): array
+    {
+        return $this->prepare($admin,$service,$revision,$id,$setRevision,$host,$withdraw,$zone,$zoneName,false,$previewToken,$selection);
+    }
+
+    private function prepare(int $admin,int $service,int $revision,int $id,int $setRevision,string $host,bool $withdraw,?string $zone,?string $zoneName,
+        bool $preview,?string $previewToken,array $selection): array
+    {
+        return $this->services->locked(function () use ($admin,$service,$revision,$id,$setRevision,$host,$withdraw,$zone,$zoneName,$preview,$previewToken,$selection) {
             $this->services->actor($admin);
             $set = DnsSet::where('service_id',$service)->findOrFail($id);
             if ($set->revision !== $setRevision) throw new CloudException('config_changed');
@@ -85,7 +97,8 @@ final class MachineEntryDomainChange
             $host = MachineEntryDomainInventory::hostname($host,$zoneName,$set->hostname);
             if ($prev = DB::table(self::TABLE)->where('pending_set',$id)->first()) {
                 $prevManifest = $this->manifest($prev);
-                if ((int)$prev->admin_id !== $admin || $prevManifest['host'] !== $host || $prevManifest['zone'] !== $zone || $prevManifest['withdraw'] !== $withdraw)
+                if ($preview || (int)$prev->admin_id !== $admin || $prevManifest['host'] !== $host || $prevManifest['zone'] !== $zone || $prevManifest['withdraw'] !== $withdraw
+                    || !MachineIntentJson::same($prevManifest['selection'] ?? [],$selection))
                     throw new CloudException('entry_change_pending');
                 return $this->view($prev);
             }
@@ -101,14 +114,52 @@ final class MachineEntryDomainChange
                     if ($minimum === null || $set->ttl < $minimum) throw new CloudException('dns_ttl_below_minimum');
                 }
             }
-            if ($this->provider->inspectRecordSet($c,array_replace($set->toArray(),['hostname'=>$host,'zone'=>$zone,'zone_name'=>$zoneName]))) throw new CloudException('dns_foreign_record');
+            $rows = $this->provider->inspectRecordSet($c,array_replace($set->toArray(),['hostname'=>$host,'zone'=>$zone,'zone_name'=>$zoneName]));
+            if (in_array('CNAME',array_column($rows,'type'),true)
+                || array_intersect(array_column($rows,'id'),array_column(array_column($slots,'old'),'id')))
+                throw new CloudException('dns_record_conflict');
+            if ($rows) {
+                foreach (DB::table(self::TABLE)->whereIn('state',['retained','withdrawing'])->cursor() as $retained)
+                    if ($this->manifest($retained)['old'] === $host) throw new CloudException('dns_record_conflict');
+            }
+            $proof = MachineFailoverHandoverEvidence::hash(['entry-preview-v1',$admin,$service,$revision,$setRevision,$id,$set->hostname,
+                $set->credential_id,$set->credential_revision,$binding->id,$host,$zone,$zoneName,$withdraw,$slots,MachineEntryDomainInventory::fingerprint($rows)]);
+            if ($preview) return $this->comparison($service,$host,$slots,$rows,$proof);
+            if ($previewToken !== null) {
+                try { $token = json_decode(Crypt::decryptString($previewToken),true); }
+                catch (\Illuminate\Contracts\Encryption\DecryptException) { throw new CloudException('entry_inventory_changed'); }
+                if (($token['proof'] ?? null) !== $proof || ($token['expires'] ?? 0) <= time())
+                    throw new CloudException('entry_inventory_changed');
+            } elseif ($rows || $selection) throw new CloudException('dns_foreign_record');
+
+            if (!$rows && $selection) throw new CloudException('entry_selection_invalid');
+            $untouched = $rows ? MachineEntryDomainInventory::select($slots,$rows,$selection) : null;
             $job = (string) Str::uuid();
             $manifest = ['operation'=>$job,'admin'=>$admin,'host'=>$host,'zone'=>$zone,'zone_name'=>$zoneName,'old'=>$set->hostname,'set_revision'=>$setRevision,'revision'=>$revision,'binding'=>$binding->id,
                 'wire'=>$set->toArray(),'withdraw'=>$withdraw,'slots'=>$slots];
+            if ($untouched !== null) $manifest += ['untouched'=>$untouched,'selection'=>$selection];
             DB::table(self::TABLE)->insert(['id'=>$job,'set_id'=>$id,'pending_set'=>$id,'pending_host'=>hash('sha256',$host),'service_id'=>$service,'admin_id'=>$admin,
                 'state'=>'preparing','manifest'=>$this->seal($manifest,'preparing'),'created_at'=>time()]);
             return $this->status($admin,$id);
         });
+    }
+
+    private function comparison(int $service,string $host,array $slots,array $rows,string $proof): array
+    {
+        $names = MachineFailoverMember::where('service_id',$service)->pluck('name','id');
+        $addresses = [];
+        foreach ($slots as $key=>$slot) {
+            $r = $slot['old'];
+            $addresses[] = ['key'=>$key,'name'=>$names[$slot['member']],'type'=>$r['type'],'line'=>$r['line'],'to'=>$r['content'],'ttl'=>$r['ttl']];
+        }
+        $options = [];
+        foreach ($rows as $record) {
+            if (!in_array($record['type'],['A','AAAA'],true)) continue;
+            $options[] = array_intersect_key($record,array_flip(['id','type','line','content','ttl']))
+                + ['reason'=>MachineEntryDomainInventory::reason($record)];
+        }
+        return ['hostname'=>$host,'slots'=>$addresses,'records'=>$options,'total'=>count($rows),
+            'token'=>Crypt::encryptString(json_encode(['proof'=>$proof,'expires'=>time()+300],JSON_THROW_ON_ERROR))];
     }
 
     private function view(object $row): array
@@ -122,7 +173,8 @@ final class MachineEntryDomainChange
     public function status(int $admin,int $set): ?array
     {
         $this->services->actor($admin);
-        $row = DB::table(self::TABLE)->where('set_id',$set)->orderByRaw('CASE WHEN pending_set IS NULL THEN 1 ELSE 0 END')->orderByDesc('sequence')->first();
+        $row = DB::table(self::TABLE)->where('set_id',$set)->where('state','!=','stale')
+            ->orderByRaw('CASE WHEN pending_set IS NULL THEN 1 ELSE 0 END')->orderByDesc('sequence')->first();
         return $row ? $this->view($row) : null;
     }
 
@@ -207,7 +259,24 @@ final class MachineEntryDomainChange
         if ($binding->id !== $m['binding'] || !MachineIntentJson::same($old,$slots)) throw new CloudException('entry_source_changed');
         $rows = $this->provider->inspectRecordSet($c,$target);
         if (isset($m['creating']) && !isset($m['slots'][$m['creating']]['new'])) throw new CloudException('entry_write_unconfirmed');
-        MachineEntryDomainInventory::target($m['slots'],$rows,false);
+        $untouched = $m['untouched'] ?? null;
+        if (isset($m['updating'])) {
+            // Unlike a lost create, a selected ID is known. Only a matching readback can settle it.
+            $key = $m['updating'];
+            try { MachineEntryDomainInventory::expect($rows,$m['slots'][$key]['new']); }
+            catch (CloudException) { throw new CloudException('entry_write_unconfirmed'); }
+            unset($m['updating']);
+        }
+        try {
+            MachineEntryDomainInventory::target($m['slots'],$rows,false,$untouched);
+        } catch (CloudException $error) {
+            // Release a stale confirmation only before any selected ID has been dispatched.
+            if ($untouched !== null && !array_column($m['slots'],'new')) {
+                $this->save($job,$m,'stale',true);
+                throw new CloudException('entry_inventory_changed');
+            }
+            throw $error;
+        }
         foreach ($m['slots'] as $k=>$s) if (isset($s['new'])) $m['slots'][$k]['checked'] = true;
         $pin = $binding->payload['pin'];
         $anchorKey = $pin['member_id'].':A';
@@ -222,19 +291,30 @@ final class MachineEntryDomainChange
                 default => MachineFailoverMemberDns::marker(MachineFailoverHandoverEvidence::hash(MachineFailoverMemberDns::scope($nextPin)),$slot['member']),
             };
             $after = array_replace($slot['old'],['hostname'=>$m['host'],'marker'=>$marker]); unset($after['id']);
-            $m['creating'] = $key;
-            $this->save($job,$m,'preparing');
-            $rid = $this->write($admin,$c,$target,['kind'=>'create','before'=>null,'after'=>$after]);
             $m['slots'][$key]['wire_marker'] = $marker;
-            $m['slots'][$key]['new'] = array_replace($after,['id'=>$rid,'marker'=>$set->provider === 'aliyun' ? '' : $marker]);
-            // Persist the provider receipt before readback. A lost create response is never redispatched.
-            $this->save($job,$m,'preparing');
-            MachineEntryDomainInventory::target($m['slots'],$this->provider->inspectRecordSet($c,$target),false);
+            $expected = array_replace($after,['marker'=>$set->provider === 'aliyun' ? '' : $marker]);
+            if ($before = $m['slots'][$key]['selected'] ?? null) {
+                $m['slots'][$key]['new'] = $expected + ['id'=>$before['id']];
+                if (!MachineIntentJson::same($before,$m['slots'][$key]['new'])) {
+                    $m['updating'] = $key;
+                    $this->save($job,$m,'preparing');
+                    $rid = $this->write($admin,$c,$target,['kind'=>'update','before'=>$before,'after'=>$after]);
+                    if ($rid !== $before['id']) throw new CloudException('dns_ownership_changed');
+                }
+            } else {
+                $m['creating'] = $key;
+                $this->save($job,$m,'preparing');
+                $rid = $this->write($admin,$c,$target,['kind'=>'create','before'=>null,'after'=>$after]);
+                $m['slots'][$key]['new'] = $expected + ['id'=>$rid];
+                // Persist the provider receipt before readback. A lost create response is never redispatched.
+                $this->save($job,$m,'preparing');
+            }
+            MachineEntryDomainInventory::target($m['slots'],$this->provider->inspectRecordSet($c,$target),false,$untouched);
             $m['slots'][$key]['checked'] = true;
-            unset($m['creating']);
+            unset($m['creating'],$m['updating']);
             return $this->save($job,$m,'preparing');
         }
-        MachineEntryDomainInventory::target($m['slots'],$rows,true);
+        MachineEntryDomainInventory::target($m['slots'],$rows,true,$untouched);
         return DB::transaction(function () use ($job,$set,$m,$binding,$policy,$snapshot,$anchorKey,$admin) {
             $this->services->actor($admin);
             if (!MachineIntentJson::same($this->services->snapshot($set->service_id,$m['revision']),$snapshot)) throw new CloudException('config_changed');
@@ -265,6 +345,8 @@ final class MachineEntryDomainChange
     {
         $pin = $binding->payload['pin']; $anchor = $m['slots'][$anchorKey]['new'];
         $nextPin = array_replace($pin,['hostname'=>$m['host'],'id'=>$anchor['id'],'remark_hash'=>hash('sha256',$anchor['marker'])]);
+        if (isset($m['selection'])) $nextPin['entry_selected'] = true;
+        else unset($nextPin['entry_selected']);
         if ($set->provider === 'cloudflare') $nextPin['zone'] = $m['zone'];
         $nextPolicy = array_replace($policy,['hostname'=>$m['host'],'record_id'=>$anchor['id'],'service_revision'=>$m['revision']]);
         if (!isset($binding->payload['release'])) unset($nextPolicy['release_id']);
