@@ -87,17 +87,8 @@ class MachineController extends Controller
         $sources = $instances->listSources($groupsByMachine, $instanceSummaries);
         foreach ($machines as $machine) {
             $rows = $sources[$machine->id] ?? [];
-            $machine->setAttribute('address_billing', $rows[0]['billing'] ?? null);
             if (isset($rows[0]['runtime'])) $machine->setAttribute('address_runtime', $rows[0]['runtime']);
             if (isset($rows[0]['change'])) $machine->setAttribute('address_change', $rows[0]['change']);
-            // Include further current reporters without expanding the two-source billing query.
-            $shown = array_column($rows, 'installation_id');
-            foreach ($groupsByMachine[$machine->id] as $g) {
-                if (!in_array($g['installation_id'], $shown, true)) $rows[] = [
-                    'installation_id' => $g['installation_id'], 'ips' => $g['ips'],
-                    'seen_until' => $g['last_seen_at'] + ($now - $freshSince),
-                ];
-            }
             if ($scopedSources[$machine->id]) {
                 if ($panelReleases && $machine->is_active && $machine->identity_conflict) {
                     $targets = app(MachineUpgradeQueue::class)->instanceTargets($addresses[$machine->id] ?? [], $now);

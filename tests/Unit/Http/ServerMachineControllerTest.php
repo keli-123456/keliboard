@@ -2317,10 +2317,15 @@ final class ServerMachineControllerTest extends TestCase
         $item = $fetch();
         $this->assertSame(3, $item['reporting_instances']);
         $this->assertEqualsCanonicalizing([$a, $b, null], array_column($item['address_sources'], 'installation_id'));
-        $inventory->record($machine, $c, ['panel_seen' => '192.0.2.12'], $now);
+        $inventory->record($machine, $c, ['panel_seen' => '192.0.2.12'], $now, net: [
+            'rx_rate' => 50, 'tx_rate' => 100, 'rx_bytes' => 2000, 'tx_bytes' => 4000,
+        ]);
         $returned = $fetch();
         $this->assertSame(4, $returned['reporting_instances']);
         $this->assertEqualsCanonicalizing([$a, $b, $c, null], array_column($returned['address_sources'], 'installation_id'));
+        $this->assertArrayNotHasKey('runtime', collect($returned['address_sources'])->firstWhere('installation_id', $c));
+        $this->assertSame(4000, $returned['address_rates'][$c]['tx_bytes']);
+        $this->assertSame(2000, $returned['address_rates'][$c]['rx_bytes']);
     }
 
     public function test_manual_upgrade_of_a_shared_machine_only_dispatches_to_the_selected_reporter(): void
@@ -2451,6 +2456,8 @@ final class ServerMachineControllerTest extends TestCase
         $admin = new \App\Http\Controllers\V2\Admin\Server\MachineController();
         $list = collect($admin->fetch(Request::create('/'))->getData(true)['data'])->firstWhere('id', $machine->id);
         $this->assertEquals(1200, $list['address_rates'][$a]['rx']);
+        $this->assertArrayNotHasKey('address_billing', $list);
+        foreach ($list['address_sources'] as $source) $this->assertArrayNotHasKey('billing', $source);
         $this->assertEquals(3000, $list['address_rates'][$b]['rx']);
         $this->assertSame(120000, $list['address_rates'][$a]['rx_bytes']);
         $this->assertSame(300000, $list['address_rates'][$b]['rx_bytes']);

@@ -173,7 +173,7 @@ final class NodeInstancesTest extends TestCase
         $machine->token = 'rotated';
         $this->assertSame([], $view->snapshots([$machine])[$machine->id]);
     }
-    public function test_machine_summary_deduplicates_reporters_and_keeps_ip_history_and_traffic_separate(): void
+    public function test_machine_list_and_insight_keep_agent_identities_and_ip_history_without_reading_billing(): void
     {
         (require base_path('database/migrations/2026_11_04_000002_add_traffic_batch_reporters.php'))->up();
         $machine = $this->machine('shared'); $replica = $this->machine('replica');
@@ -200,38 +200,41 @@ final class NodeInstancesTest extends TestCase
         $summaries = $view->listOverview([$machine->id, $replica->id])['reporters'];
         $this->assertCount(2, $summaries[$machine->id]);
         $this->assertCount(1, $summaries[$replica->id]);
+        DB::flushQueryLog();
+        DB::enableQueryLog();
         $data = app(\App\Services\ServerMachine\MachineInsightService::class)->snapshot($machine);
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+        $this->assertStringNotContainsString('v2_server_instance_traffic', implode(' ', array_column($queries, 'query')));
         $instances = collect($data['reporting_instances'])->keyBy('key');
         $this->assertCount(2, $instances);
-        $this->assertSame(400, $instances[$stableKey]['nodes'][0]['today_download']);
-        $this->assertSame(0, $instances[$stableKey]['nodes'][0]['today_upload']);
-        $this->assertNull($instances[$stableKey]['nodes'][1]['today_download']);
+        $this->assertCount(2, $instances[$stableKey]['nodes']);
+        foreach ($instances as $instance) foreach ($instance['nodes'] as $node) {
+            $this->assertArrayNotHasKey('today_upload', $node);
+            $this->assertArrayNotHasKey('today_download', $node);
+        }
         $changes = $instances[$stableKey]['nodes'][0]['ip_changes'];
         $this->assertCount(1, $changes);
         $this->assertSame('203.0.113.7', $changes[0]['from']);
         $this->assertSame('2001:db8::2', $changes[0]['to']);
         $this->assertSame([], $instances[NodeReportSource::from($legacy)['key']]['nodes'][0]['ip_changes']);
-        $this->assertNull($instances[NodeReportSource::from($legacy)['key']]['nodes'][0]['today_download']);
-        $reports = collect($summaries[$machine->id])->keyBy('key');
-        $this->assertSame([], $view->billedToday([$machine->id => $reports[NodeReportSource::from($legacy)['key']]]));
-        $this->assertSame([], $view->billedToday([$replica->id => $summaries[$replica->id][0]]));
-        $this->assertSame([0, 400, strtotime('tomorrow')], array_values($view->billedToday([$machine->id => $reports[$stableKey]])[$machine->id]));
-        DB::table('v2_server_instance_traffic')->insert(['server_id' => $two->id, 'reporter_key' => $stableKey,
-            'record_at' => strtotime(date('Y-m-d')), 'upload' => 20, 'download' => 60, 'updated_at' => time()]);
-        $this->assertSame([20, 460, strtotime('tomorrow')], array_values($view->billedToday([$machine->id => $reports[$stableKey]])[$machine->id]));
         $second = $this->request(str_repeat('c', 32), $machine->id);
         $registry->record($one, $second);
         $secondKey = NodeReportSource::from($second)['key'];
         DB::table('v2_server_instance_traffic')->insert(['server_id' => $one->id, 'reporter_key' => $secondKey,
             'record_at' => strtotime('today'), 'upload' => 12, 'download' => 34, 'updated_at' => time()]);
+        DB::flushQueryLog();
+        DB::enableQueryLog();
         $sources = $view->listSources([$machine->id => [
             ['installation_id' => str_repeat('a', 32), 'ips' => [['ip' => '2001:db8::2', 'observed' => true]], 'changes' => $changes],
             ['installation_id' => str_repeat('c', 32), 'ips' => [['ip' => '203.0.113.7', 'observed' => true]], 'changes' => []],
             ['installation_id' => null, 'ips' => [['ip' => '2001:db8::1', 'observed' => true]], 'changes' => []],
         ]], $view->listOverview([$machine->id])['reporters'])[$machine->id];
-        $this->assertCount(2, $sources);
-        $this->assertSame([20, 460, strtotime('tomorrow')], array_values($sources[0]['billing']));
-        $this->assertSame([12, 34, strtotime('tomorrow')], array_values($sources[1]['billing']));
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+        $this->assertStringNotContainsString('v2_server_instance_traffic', implode(' ', array_column($queries, 'query')));
+        $this->assertSame([str_repeat('a', 32), str_repeat('c', 32), null], array_column($sources, 'installation_id'));
+        foreach ($sources as $source) $this->assertArrayNotHasKey('billing', $source);
         $this->assertSame('2001:db8::2', $sources[0]['change']['to']);
         $this->assertArrayNotHasKey('change', $sources[1]);
     }
