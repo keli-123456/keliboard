@@ -164,7 +164,7 @@ class MachineFailoverServiceRegistry
             ];
         }
         if ($building) $view['pending_members'] = array_values(array_filter($view['pending_members'], fn($e) => !isset($e['rebind']))) ?: null;
-        $idleBatch = $building && !$view['pending_members'] && $paused->isEmpty()
+        $idleBatch = $building && !$firstIds && !array_column($service->pending_members, 'retry_after_task') && $paused->isEmpty()
             && !in_array(false,array_column($building,'first_template_editable'),true);
         return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => $dnsCount ?? 0,
@@ -236,13 +236,15 @@ class MachineFailoverServiceRegistry
             ->whereBetween('observed_at', [$source->created_at ?? 0, $now])
             ->where(fn ($q) => $q->where('installation_id', $id)->orWhereNull('installation_id'))
             ->latest('id')->limit(128)->get(['installation_id','context_key','state','reason','checked_at','observed_at'])->all() : [];
+        $diagnostic = MachineSamplingDiagnostics::present($summary, $id ?? '', $recent, $interval, $now);
+        $awaitingWrite = $pending || (!$last && $live) || $diagnostic['state'] === 'pending';
         return [
-            'diagnostic' => MachineSamplingDiagnostics::present($summary, $id ?? '', $recent, $interval, $now),
+            'diagnostic' => $diagnostic,
             // Preserve the legacy last-seen timestamp, but never a validity window for historical evidence.
             'probe_at' => $live ? $probe['checked_at'] : $last?->checked_at, 'valid_until' => $live ? $probe['valid_until'] : null,
             'reachable' => $targets->filter(fn ($group) => $group->contains('status', 'reachable'))->count(),
             'targets' => $targets->count(), 'last_probe_at' => $last?->checked_at, 'collected_at' => $last?->observed_at,
-            'collection' => !$summary['collecting'] ? 'disabled' : ($current || $offline ? 'current' : ($pending || !$last && $live ? 'pending'
+            'collection' => !$summary['collecting'] ? 'disabled' : ($current || $offline ? 'current' : ($awaitingWrite ? 'pending'
                 : ($last ? 'interrupted' : 'waiting'))),
             'failures' => $current || $offline ? $summary['observed_failures'] : null, 'threshold' => $policy->failure_threshold,
             'previous_failures' => $pending ? $last->consecutive_failures : null,
@@ -544,7 +546,7 @@ class MachineFailoverServiceRegistry
             $service = Service::query()->lockForUpdate()->findOrFail($input['service_id']);
             if ($service->revision !== $input['expected_revision']) throw new CloudException('config_changed');
             $rows = $service->pending_members ?? [];
-            if (MachineTemplateRebind::entry($service)) throw new CloudException('binding_incomplete');
+            MachineTemplateRebind::assertPeerEditAllowed($service, $admin);
             $pos = isset($input['pending_id']) ? $this->pendingPosition($rows, $input) : null;
             if ($pos !== null && isset($rows[$pos]['first_task_id']) && !\App\Models\MachineProvisionTask::query()
                 ->whereKey($rows[$pos]['first_task_id'])->whereNull('dispatched_at')->whereIn('status', ['failed','cancelled'])->exists())
@@ -564,7 +566,8 @@ class MachineFailoverServiceRegistry
                     if ($pos === null && $row['policy'] == $template) return $this->present($service);
                     throw new CloudException('duplicate_member');
                 }
-                if ($pos === null && count($rows) + $members->count() >= 10) throw new CloudException('invalid_members');
+                if ($pos === null && count(MachineTemplateRebind::pendingPeers($service)) + $members->count() >= 10)
+                    throw new CloudException('invalid_members');
                 $rows[$pos ?? count($rows)] = ['id' => $input['pending_id'] ?? (string) \Illuminate\Support\Str::uuid(),
                     'revision' => ($input['pending_revision'] ?? 0) + 1, 'policy' => $template];
             }

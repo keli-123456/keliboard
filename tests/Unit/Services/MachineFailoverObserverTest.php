@@ -621,6 +621,24 @@ class MachineFailoverObserverTest extends TestCase
         $this->assertSame(0, Plan::query()->count());
     }
 
+    public function test_fast_sampling_does_not_prune_the_open_episode_before_a_slow_service_scan(): void
+    {
+        config(['machine_failover.sample_history_limit' => 50]);
+        $this->trigger();
+        $plan = Plan::query()->sole();
+        for ($i = 0; $i < 52; ++$i) {
+            $this->tick(); $this->report(); $this->observe();
+        }
+        self::assertSame($plan->id, Plan::query()->sole()->id);
+        self::assertTrue(Observation::query()->findOrFail($plan->observation_id)->threshold_reached);
+        self::assertSame(54, Observation::query()->latest('id')->first()->consecutive_failures);
+        $this->tick(); $this->report(true); $this->observe();
+        self::assertSame('superseded', $plan->fresh()->status);
+        self::assertNull(Observation::query()->find($plan->observation_id));
+        self::assertSame(50, Observation::query()->count());
+        Http::assertNothingSent(); Bus::assertNothingDispatched();
+    }
+
     public function test_schema_rollback_does_not_touch_policies_cloud_resources_or_dns(): void
     {
         (require base_path('database/migrations/2026_11_06_040000_create_machine_failover_observations.php'))->down();

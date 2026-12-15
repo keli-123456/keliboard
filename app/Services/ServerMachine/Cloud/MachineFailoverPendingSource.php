@@ -248,6 +248,9 @@ final class MachineFailoverPendingSource
         if (isset($row['rebind'])) {
             [, $target] = MachineTemplateRebind::resolve($svc,$row,$auto);
             if (!isset($row['first_task_id'])) app(MachineInstanceOwnership::class)->assertExclusive($target);
+        } elseif (MachineTemplateRebind::entry($svc) || MachineTemplateRebind::pendingDns($svc->id)) {
+            // A saved peer may not jump ahead of a rebind, even via an old task or a delayed callback.
+            throw new CloudException('binding_incomplete');
         }
         return [$svc, $row];
     }

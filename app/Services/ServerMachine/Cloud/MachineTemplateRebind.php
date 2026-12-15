@@ -37,15 +37,32 @@ final class MachineTemplateRebind
     // signed, detached source; never interpret an absent binding as permission.
     private static function reviewStandalone(Service $service, array $entry, Policy $next, Instance $prior): void
     {
-        if (count($service->pending_members ?? []) !== 1 || !isset($entry['rebind']['plan_hash'])
+        $peers = self::pendingPeers($service);
+        if (count($service->pending_members ?? []) !== 1 + count($peers) || !isset($entry['rebind']['plan_hash'])
             || $entry['dns'] !== null || Member::where('service_id',$service->id)->count() !== 1
             || \App\Models\MachineFailoverDnsSet::where('service_id',$service->id)->exists()
             || \App\Models\MachineFailoverHandoverGrant::where('service_id',$service->id)->whereNotNull('writer_slot')->exists())
             throw new CloudException('handover_not_authorized');
+        foreach ($peers as $peer) {
+            if (!self::templateOnly($peer) || ($peer['policy']['machine_id'] ?? null) !== $next->machine_id)
+                throw new CloudException('initial_source_scope_changed');
+        }
         $old = Policy::findOrFail($prior->policy_id);
         if (!self::legacySource($old) || $old->machine_id === $next->machine_id
             || !$next->credential_group_id || $next->account_id || $next->dns_scope || $next->dns_credential_id || $next->dns_hostname)
             throw new CloudException('initial_source_scope_changed');
+    }
+
+    // Rebind reservations already have a member. Only ordinary templates count as additional members.
+    public static function pendingPeers(Service $service): array
+    {
+        return array_values(array_filter($service->pending_members ?? [], static fn ($row) => !isset($row['rebind'])));
+    }
+
+    private static function templateOnly(array $row): bool
+    {
+        return isset($row['id'], $row['revision'], $row['policy']) && !array_diff(array_keys($row), ['id','revision','policy'])
+            && empty($row['policy']['dns_hostname']) && empty($row['policy']['dns_credential_id']);
     }
 
     public static function entry(Service $service): ?array
@@ -60,13 +77,42 @@ final class MachineTemplateRebind
         return $first;
     }
 
+    public static function assertPeerEditAllowed(Service $service, int $admin): void
+    {
+        $entry = self::entry($service);
+        if (!$entry) return;
+        $binding = app(MachineFailoverManagedDns::class)->find($service->id);
+        $proof = $entry['rebind'];
+        if (empty($proof['standalone_first']) || $binding || !\App\Models\MachineFailoverDnsSet::where('service_id',$service->id)->exists()) {
+            self::idleBatch($service, $admin, $binding?->id);
+            return;
+        }
+
+        // A DNS set added after staging invalidates execution, not the storage of a separate, inert template.
+        // Verify the original reservation without refreshing its signature or granting DNS authority.
+        $auto = DB::table('v2_machine_failover_service_auto')->where('service_id',$service->id)->lockForUpdate()->first();
+        if (!empty($auto->enabled) || isset($auto->scan_ticket) || isset($entry['first_task_id']) || isset($entry['retry_after_task'])
+            || Task::where('slot',MachineFailoverPendingSource::slot($entry))->exists()
+            || \App\Models\MachineFailoverHandoverGrant::where('service_id',$service->id)->whereNotNull('writer_slot')->exists())
+            throw new CloudException('task_active');
+        self::verify($proof, $admin, $proof['context'], null);
+        $peers = self::pendingPeers($service);
+        if ($entry['id'] !== $proof['id'] || $entry['dns'] !== null || count($service->pending_members) !== count($peers)+1
+            || !hash_equals($proof['plan_hash'] ?? '', MachineFailoverHandoverEvidence::hash([null,$entry['policy']]))
+            || !Member::where('service_id',$service->id)->whereKey($proof['member'])->where('policy_id',$proof['policy'])
+                ->where('policy_revision',$entry['revision'])->where('machine_id',$entry['policy']['machine_id'])->where('enabled',true)->exists())
+            throw new CloudException('config_changed');
+        foreach ($peers as $peer) if (!self::templateOnly($peer)) throw new CloudException('task_active');
+    }
+
     /** Capture only untouched, verified reservations before changing the service fingerprint or DNS receipt. */
     public static function idleBatch(Service $service, int $admin, ?string $binding): array
     {
         $batch = [];
         foreach ($service->pending_members ?? [] as $entry) {
-            if (!isset($entry['rebind'])) throw new CloudException('initial_source_scope_changed');
             if (isset($entry['first_task_id']) || isset($entry['retry_after_task'])) throw new CloudException('task_active');
+            if (self::templateOnly($entry)) continue;
+            if (!isset($entry['rebind'])) throw new CloudException('initial_source_scope_changed');
             [$member,$policy,$prior] = self::review($service,$entry,$admin,$binding);
             if (isset($batch[$member->id])) throw new CloudException('config_changed');
             if (Task::where('slot',$policy->slot)->exists()) throw new CloudException('task_active');
@@ -82,7 +128,8 @@ final class MachineTemplateRebind
         foreach ($batch as [$id,$member,$policy,$prior,$dns]) {
             $entries[] = self::stage($id,$member,$policy,$prior,$dns,$context,$admin);
         }
-        $service->pending_members = $entries;
+        // Never re-sign a peer template as a rebind or lose it when advancing the anchor's DNS receipt.
+        $service->pending_members = [...$entries, ...self::pendingPeers($service)];
         $service->save();
     }
 

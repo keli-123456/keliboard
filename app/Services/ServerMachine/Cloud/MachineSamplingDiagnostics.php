@@ -44,7 +44,7 @@ final class MachineSamplingDiagnostics
             ARRAY_FILTER_USE_BOTH);
     }
 
-    public static function present(array $summary, string $installation, array $rows, ?int $interval, int $now): array
+    public static function present(array $summary, string $installation, array $rows, ?int $serviceInterval, int $now): array
     {
         $probe = $summary['probe'] ?? [];
         $trace = $summary['diagnostic_trace'] ?? [];
@@ -64,25 +64,28 @@ final class MachineSamplingDiagnostics
         $state = 'unknown'; $samples = [];
         $times = $own && $valid ? ($trace['times'] ?? []) : [];
         $at = $valid ? $probe['checked_at'] : null;
+        $interval = $serviceInterval && $own ? ($trace['probe_interval'] ?? null) : null;
+        $next = $valid && $interval && $latestProbe !== null ? $latestProbe + $interval : null;
         $firstPending = null;
         foreach ($times as $checked => $received) {
             if ($checked > $at) continue;
             $samples[] = ['probe_at' => $checked, 'received_at' => $received, 'stored_at' => $saved[$checked] ?? null];
-            if ($latestProbe !== null && $checked >= $latestProbe + $trace['probe_interval']) $firstPending ??= $received;
+            if ($next !== null && $checked >= $next) $firstPending ??= $received;
         }
         $reportAt = $trace['reported_at'] ?? null;
         if ($offline && !empty($summary['evidence_current'])) $state = 'report_missing';
         if ($interval && $valid && isset($times[$at]) && $reportAt && ($summary['collecting'] ?? false)) {
             $current = ($summary['evidence_current'] ?? false) && isset($saved[$at]);
             if ($current && $probe['state'] === 'failed' && $summary['threshold_reached']) $state = 'unreachable';
-            elseif ($current && $probe['state'] === 'healthy') $state = $now >= $saved[$at] + $interval ? 'waiting_sample' : 'current';
+            elseif ($current && $probe['state'] === 'healthy') $state = $now >= $next ? 'waiting_sample' : 'current';
             elseif (!$current && $latestProbe !== null && $firstPending !== null
                 && ($last->state !== 'unknown' || $last->observed_at < $firstPending)) {
-                $due = max($firstPending, $saved[$latestProbe] + $interval);
+                $due = max($firstPending, $next);
                 $state = $now > $due + 1 ? 'delayed' : 'pending';
             }
         }
         return ['state' => $state, 'reported_at' => $reportAt, 'probe_at' => $at ?? $historical,
+            'probe_interval_seconds' => $interval, 'next_sample_at' => $next,
             'stored_at' => $last?->observed_at, 'valid_until' => $valid || $state === 'report_missing' ? $probe['valid_until'] : null, 'samples' => $samples];
     }
 }

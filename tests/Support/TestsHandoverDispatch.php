@@ -2190,14 +2190,14 @@ trait TestsHandoverDispatch
             $prefs->update(['check_interval_seconds' => 60]);
             $publish($base + 60);
             $collector->tick();
-            self::assertSame(24, $samples()->count());
+            self::assertSame(26, $samples()->count());
             $publish($base + 115);
             $collector->tick();
-            self::assertSame(26, $samples()->count());
+            self::assertSame(28, $samples()->count());
             $prefs->update(['enabled' => false, 'generation' => 2]);
             $publish($base + 175);
             $collector->tick();
-            self::assertSame(26, $samples()->count());
+            self::assertSame(28, $samples()->count());
             self::assertNull(MachineFailoverAcceptedReports::reading());
             self::assertCount(1, $this->posts);
             self::assertSame(0, $this->candidateDeletes);
@@ -2222,7 +2222,7 @@ trait TestsHandoverDispatch
         }
     }
 
-    public function test_123_and_1231_diagnostics_join_reports_to_only_their_own_observations(): void
+    private function sharedSamplingFixture(): array
     {
         [$source, , , $run] = $this->plannedOverlapFixture();
         $peer = $this->addOverlapPeer($source, $run);
@@ -2238,7 +2238,61 @@ trait TestsHandoverDispatch
         }
         DB::table(MachineFailoverServiceAuto::TABLE)->insert(['service_id' => $service->id, 'enabled' => true,
             'generation' => 1, 'service_revision' => $run->service_revision, 'admin_id' => $this->admin->id,
-            'changed_at' => $base-60, 'check_interval_seconds' => 5]);
+            'changed_at' => $base-60, 'check_interval_seconds' => 60, 'next_check_at' => $base+60]);
+        return [$source, $seed, $peer, $peerTask, $service, $base];
+    }
+
+    public function test_123_and_1231_collect_staggered_probes_independently_of_the_sixty_second_scan(): void
+    {
+        [$source, $seed, $peer, $peerTask, $service, $base] = $this->sharedSamplingFixture();
+        $collector = app(MachineFailoverSourceCollector::class);
+        $observer = app(MachineFailoverObserver::class);
+        $original = $source['policy']->id;
+        $prefs = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $service->id);
+        $history = fn ($policy) => DB::table('v2_machine_failover_observation')->where('policy_id', $policy)
+            ->where('observed_at', '>=', $base)->orderBy('id')->get();
+        app(\App\Services\ServerMachine\Cloud\MachineFailoverBudget::class)->shouldReceive('available')->andReturnTrue();
+        $alert = fn () => collect(app(MachineFailoverServiceRegistry::class)->overview()['services'])
+            ->firstWhere('id', $service->id)['collection_interrupted'];
+        try {
+            for ($s = 0; $s <= 65; ++$s) {
+                Carbon::setTestNow(Carbon::createFromTimestampUTC($base+$s));
+                if ($s % 5 === 0) $this->report($source, $seed, $source['sourceIp'], !in_array($s, [55,60], true), $base+$s, true);
+                // The peer's first report arrived three seconds late. Its next probe is still due at +2.
+                if ($s === 0 || $s % 5 === 2) $this->report($source, $peerTask, $peer->ip, true, $s === 0 ? $base-3 : $base+$s, true);
+                self::assertSame([], $collector->tick()['errors']);
+                if ($s === 47 || $s === 59) self::assertFalse($alert());
+                if ($s === 60) {
+                    self::assertSame([], app(MachineFailoverSourceCollector::class)->tick()['errors']);
+                    self::assertTrue($observer->latestRegistered($original)['threshold_reached']);
+                    self::assertFalse($observer->latestRegistered($peer->policy_id)['threshold_reached']);
+                    $view = collect(app(MachineFailoverServiceRegistry::class)->present($service, true)['members'])
+                        ->pluck('check_evidence', 'name');
+                    self::assertSame(2, $view['123']['failures']);
+                    self::assertSame('unreachable', $view['123']['diagnostic']['state']);
+                    self::assertSame(0, $view['1231']['failures']);
+                    self::assertSame('current', $view['1231']['diagnostic']['state']);
+                    self::assertSame($base+62, $view['1231']['diagnostic']['next_sample_at']);
+                }
+            }
+            self::assertSame(range($base, $base+65, 5), $history($original)->pluck('observed_at')->all());
+            self::assertSame([$base, ...range($base+2, $base+62, 5)], $history($peer->policy_id)->pluck('observed_at')->all());
+            self::assertSame([0,1,2,0], $history($original)->slice(-4)->pluck('consecutive_failures')->all());
+            self::assertSame([0], $history($peer->policy_id)->pluck('consecutive_failures')->unique()->all());
+            self::assertSame($base+60, (clone $prefs)->value('next_check_at'));
+            self::assertNull((clone $prefs)->value('last_checked_at'));
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($base+106));
+            self::assertTrue($alert());
+            Bus::assertNotDispatched(MachineFailoverServiceAutoCheckJob::class);
+            self::assertCount(1, $this->posts);
+            self::assertSame(0, $this->candidateDeletes);
+            self::assertSame(0, $this->dnsWrites);
+        } finally { Carbon::setTestNow(); }
+    }
+
+    public function test_123_and_1231_diagnostics_join_reports_to_only_their_own_observations(): void
+    {
+        [$source, $seed, $peer, $peerTask, $service, $base] = $this->sharedSamplingFixture();
         $at = fn ($s) => Carbon::setTestNow(Carbon::createFromTimestampUTC($base+$s));
         $view = fn () => collect(app(MachineFailoverServiceRegistry::class)->present($service, true)['members'])
             ->pluck('check_evidence.diagnostic', 'name')->all();
@@ -2256,6 +2310,8 @@ trait TestsHandoverDispatch
             $at(9);
             $both = $view();
             self::assertSame('delayed', $both['123']['state']);
+            self::assertSame(5, $both['123']['probe_interval_seconds']);
+            self::assertSame($base+5, $both['123']['next_sample_at']);
             self::assertSame([$base+6,$base+6,$base], array_values(array_intersect_key($both['123'],
                 array_flip(['reported_at','probe_at','stored_at']))));
             self::assertSame('waiting_sample', $both['1231']['state']);
@@ -2282,6 +2338,15 @@ trait TestsHandoverDispatch
             self::assertSame([], $both['123']['samples']);
             self::assertSame($base+16, $both['123']['probe_at']);
             self::assertSame($base+300, $both['123']['stored_at']);
+            $at(301);
+            $this->report($source, $seed, $source['sourceIp'], true, $base+301, true);
+            $recovering = collect(app(MachineFailoverServiceRegistry::class)->present($service, true)['members'])
+                ->firstWhere('name', '123')['check_evidence'];
+            self::assertSame('pending', $recovering['collection']);
+            self::assertNull($recovering['previous_failures']);
+            self::assertSame('pending', $recovering['diagnostic']['state']);
+            $tick();
+            self::assertSame('current', $view()['123']['state']);
         } finally { Carbon::setTestNow(); }
     }
 
@@ -2350,6 +2415,11 @@ trait TestsHandoverDispatch
             self::assertSame([],$read()); // Revoke the missed-report proof even before another probe is available.
             try { $admission(); self::fail('Heartbeat recovery did not revoke the dispatch proof'); }
             catch (\App\Services\ServerMachine\Cloud\CloudException $e) { self::assertSame('replacement_evidence_changed',$e->getMessage()); }
+            $at(377);
+            $this->report($source,Task::findOrFail($peer->task_id),$peer->ip,true,now()->timestamp,true);
+            $tick();
+            self::assertSame('healthy', $read()['state'] ?? null);
+            self::assertSame(0, $read()['consecutive_failures']);
             $at(700); $sibling(); $tick(); self::assertSame(1,$read()['consecutive_failures']);
             $at(820); $sibling(); $tick(); self::assertSame(1,$read()['consecutive_failures']);
             $at(880); $prefs->update(['enabled'=>false]); $tick();
@@ -2597,7 +2667,7 @@ trait TestsHandoverDispatch
                 // The probe completed at +5, but wasn't visible until +6. A too-close report at +12 is not another failure.
                 $probe = [0 => 0, 6 => 5, 12 => 9, 13 => 10][$second] ?? null;
                 if ($probe !== null) $this->report($source, $seed, $source['sourceIp'], $probe === 0, $base + $probe, true);
-                $expected = (int) ($second % 5 === 0) + (int) in_array($second, [0, 5, 6, 11, 12, 13], true);
+                $expected = (int) ($second % 5 === 0) + (int) in_array($second, [0, 5, 6, 10, 11, 12, 13, 15], true);
                 self::assertSame(['checked' => $expected, 'errors' => []], $collector->tick(), "second $second");
                 self::assertSame(0, $collector->tick()['checked']);
                 if ($second === 12) self::assertSame([0, 1], $history($original)->pluck('consecutive_failures')->all());

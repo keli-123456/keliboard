@@ -9,6 +9,7 @@ use App\Models\MachineFailoverExecutionMember as RunMember;
 use App\Models\MachineFailoverMember as Member;
 use App\Models\MachineFailoverObservation as Observation;
 use App\Models\MachineFailoverPolicy as Policy;
+use App\Services\ServerMachine\MachineEntryProbe;
 use Illuminate\Support\Facades\DB;
 use App\Services\RiskCenter\Ipv4Observation;
 
@@ -26,6 +27,7 @@ final class MachineFailoverSourceCollector
         MachineFailoverOperatorPermit::requireEnabled();
         $next = $errors = [];
         $checked = 0;
+        $probeInterval = null;
         $services = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()
             ->where('enabled', true)->orWhereIn('service_id', Execution::query()->select('service_id')->where('status', 'running'))
             ->orderBy('service_id')->get();
@@ -46,20 +48,21 @@ final class MachineFailoverSourceCollector
                 $interval = (int) ($service->check_interval_seconds ?? MachineFailoverServiceAuto::LEGACY_INTERVAL);
                 if ($interval < MachineFailoverServiceAuto::LEGACY_INTERVAL || $interval > 86400)
                     throw new CloudException('invalid_check_interval');
+                $probeInterval ??= app(MachineEntryProbe::class)->configuration()['interval_seconds'];
                 $roster = $members->orderBy('id')->get();
             } catch (\Throwable $e) {
                 $errors["service:$id"] = $e::class;
                 continue;
             }
             foreach ($roster as $member) {
-                $key = implode(':', [$id, $service->generation, $member->id, $member->policy_id, $member->policy_revision, $interval]);
+                $key = implode(':', [$id, $service->generation, $member->id, $member->policy_id, $member->policy_revision, $interval, $probeInterval]);
                 $now = now()->timestamp;
                 if (($this->next[$key] ?? 0) > $now) {
                     $next[$key] = $this->next[$key];
                     continue;
                 }
                 try {
-                    $next[$key] = $this->sample($member, $service, $run, $interval);
+                    $next[$key] = $this->sample($member, $service, $run, $probeInterval);
                     $checked++;
                 } catch (\Throwable $e) {
                     // Do not consume this member's interval or delay its siblings on a busy lock.
@@ -87,9 +90,9 @@ final class MachineFailoverSourceCollector
         return ['checked' => $checked, 'errors' => $errors];
     }
 
-    private function sample(Member $member, object $service, ?Execution $run, int $interval): int
+    private function sample(Member $member, object $service, ?Execution $run, int $probeInterval): int
     {
-        return DB::transaction(function () use ($member, $service, $run, $interval) {
+        return DB::transaction(function () use ($member, $service, $run, $probeInterval) {
             // MySQL 5.7 lacks NOWAIT. The collector CLI bounds its own session's row waits.
             $lock = DB::getDriverName() === 'pgsql' ? 'for update nowait' : true;
             $policy = Policy::query()->whereKey($member->policy_id)->lock($lock)->firstOrFail();
@@ -105,18 +108,28 @@ final class MachineFailoverSourceCollector
 
             // Recheck after serialization, including on restart or overlapping collector processes.
             $last = Observation::query()->where('policy_id', $policy->id)->where('policy_revision', $policy->revision)
-                ->latest('id')->first(['id', 'observed_at', 'state']);
+                ->latest('id')->first(['id', 'observed_at', 'checked_at', 'valid_until', 'state', 'reason']);
             $now = now()->timestamp;
-            if ($last && in_array($last->state, self::SAMPLE_STATES, true) && $last->observed_at + $interval > $now)
-                return $last->observed_at + $interval;
+            // Probe time, not the database write or the next automatic scan, anchors the next sample.
+            $serviceInterval = $service->check_interval_seconds ?? MachineFailoverServiceAuto::LEGACY_INTERVAL;
+            $due = static fn (array $row): int => $row['reason'] === MachineFailoverOffline::FAILED
+                ? $row['observed_at'] + min($serviceInterval, $probeInterval)
+                : min($row['checked_at'] + $probeInterval, $row['valid_until'] + 1);
+            if ($last && in_array($last->state, self::SAMPLE_STATES, true)) {
+                $at = $due($last->toArray());
+                if ($at > $now) return $at;
+            }
             $read = fn () => $this->observer->collectLocked($policy);
             $observe = fn () => $member->auto_joined_at !== null
                 ? MachineFailoverAcceptedReports::forObservation($policy->id, $read) : $read();
             $row = class_exists(MachineFailoverDomainState::class)
                 ? MachineFailoverDomainState::withEvidence($observe) : $observe();
+            // Look for recovery at probe cadence without advancing the service's missing-report clock.
+            if (($row['reason'] ?? null) === MachineFailoverOffline::FAILED && $row['id'] === $last?->id)
+                return max($now + 1, min($now + $probeInterval, $row['observed_at'] + $serviceInterval));
             // A deduplicated report or a diagnostic row must not consume another full interval.
             if (!in_array($row['state'] ?? null, self::SAMPLE_STATES, true) || $row['id'] === $last?->id) return $now + 1;
-            return $row['observed_at'] + $interval;
+            return max($now + 1, $due($row));
         });
     }
 }

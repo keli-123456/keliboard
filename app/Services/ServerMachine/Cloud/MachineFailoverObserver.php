@@ -430,6 +430,11 @@ class MachineFailoverObserver
             $old = (clone $history)->latest('id')->skip($limit)->take(100)->pluck('id');
             $expired = (clone $history)->where($time, '<', $now - max(1, min(30, (int) config('machine_failover.history_days', 7))) * 86400)
                 ->where('id', '!=', (clone $history)->max('id'))->limit(100)->pluck('id');
+            if ($old->isEmpty() && $expired->isEmpty()) continue;
+            // A slow service scan can still need the start of an open failure episode after history rolls over.
+            if ($model === Observation::class) {
+                $history->whereNotIn('id', Plan::query()->where('policy_id', $id)->where('status', 'blocked')->select('observation_id'));
+            }
             $history->whereIn('id', $old->merge($expired))->delete();
         }
     }

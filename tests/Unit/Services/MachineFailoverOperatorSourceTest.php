@@ -647,6 +647,52 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         try { $auto->configure($sid,$service->revision,0,true,$admin); self::fail('Tampered initial plan'); }
         catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
         $service->update(['pending_members'=>[$entry]]);
+        $peer = null;
+        if (!$prior->release_id) {
+            $sg2 = ['mode'=>'template','service_id'=>$sid,'expected_revision'=>$service->revision,
+                'policy'=>['machine_id'=>22,'name'=>'sg2','size'=>'g6-standard-4','region'=>'ap-south',
+                    'isolation_confirmed'=>false,'failure_threshold'=>2,'daily_limit'=>1,'cooldown_seconds'=>300,
+                    'stale_after_seconds'=>300]+$template];
+            $add = fn (array $patch=[]) => $registry->addSourceMember($patch+$sg2,$admin,true);
+            $set = \App\Models\MachineFailoverDnsSet::create(['service_id'=>$sid,'revision'=>1,'credential_id'=>99,'credential_revision'=>1,
+                'provider'=>'aliyun','zone'=>'example.test','zone_name'=>'example.test','hostname'=>'sg.example.test',
+                'ttl'=>1,'scope'=>str_repeat('a',64),'updated_by'=>$admin]);
+            DB::table('v2_machine_failover_dns_slot')->insert(['set_id'=>$set->id,'member_id'=>$entry['rebind']['member'],
+                'type'=>'A','line'=>'default','marker'=>'keli-set-'.str_repeat('a',48),'created_at'=>time(),'updated_at'=>time()]);
+            $service->update(['pending_members'=>[$bad]]);
+            try { $add(); self::fail('Changed reservation'); }
+            catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
+            $service->update(['pending_members'=>[$entry+['first_task_id'=>'busy']]]);
+            try { $add(); self::fail('Cannot edit during first build'); }
+            catch (CloudException $e) { self::assertSame('task_active',$e->getMessage()); }
+            $service->update(['pending_members'=>[$entry]]);
+            $view = $add();
+            self::assertSame($service->revision,$view['revision']);
+            self::assertTrue($view['members'][0]['first_template_editable']);
+            self::assertCount(1,$view['pending_members']);
+            $peer = $view['pending_members'][0];
+            self::assertSame('sg2',$peer['policy']['name']);
+            self::assertSame([$peer],$add()['pending_members']);
+            $edit = ['pending_id'=>$peer['id'],'pending_revision'=>$peer['revision']];
+            $updated = $add($edit + ['policy'=>['size'=>'g6-standard-2']+$sg2['policy']]);
+            self::assertSame('g6-standard-2',$updated['pending_members'][0]['policy']['size']);
+            try { $add($edit); self::fail('Stale peer edit'); }
+            catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
+            $discarded = $add(['mode'=>'discard','pending_revision'=>2]+$edit);
+            self::assertEmpty($discarded['pending_members']);
+            self::assertSame([$entry],$service->refresh()->pending_members);
+            $add();
+            try { $auto->configure($sid,$service->revision,0,true,$admin); self::fail('New DNS scope cannot inherit old approval'); }
+            catch (CloudException $e) { self::assertContains($e->getMessage(),['config_changed','handover_not_authorized','binding_incomplete']); }
+            self::assertSame($entry,$service->refresh()->pending_members[0]);
+            self::assertSame(1,DB::table('v2_machine_failover_dns_slot')->where('set_id',$set->id)->delete());
+            $set->delete();
+            $peer = $add()['pending_members'][0];
+            self::assertSame([$entry,$peer],$service->refresh()->pending_members);
+            self::assertSame($tasks,MachineProvisionTask::count());
+            self::assertSame(0,DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->count());
+            Bus::assertNothingDispatched();
+        }
         $auto->configure($sid,$service->revision,0,true,$admin);
         $automation=DB::table('v2_machine_failover_service_auto')->where('service_id',$sid)->sole();
         $reports->pin=22;
@@ -670,7 +716,21 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         $task=$this->acceptTemplateSource($source,$entry,$automation,$next,$target);
         self::assertSame($tasks+1,MachineProvisionTask::count());
         self::assertSame($task->id,MachineOwnedInstance::where('active_policy_id',$next->id)->sole()->task_id);
-        self::assertEmpty($service->refresh()->pending_members);
+        if ($peer) {
+            self::assertSame([$peer],$service->refresh()->pending_members);
+            $nextQueue=$this->createMock(\App\Services\ServerMachine\Cloud\MachineProvisionService::class);
+            $nextQueue->expects(self::once())->method('queuePendingSource')->willReturnCallback(
+                function ($plan,$pin) use ($peer,$pool) {
+                    self::assertSame($peer['id'],$pin['id']);
+                    self::assertSame(22,$plan['machine_id']);
+                    self::assertSame($pool->id,$plan['credential_pool']['group_id']);
+                    self::assertSame('ap-south',$plan['region']);
+                    self::assertSame('g6-standard-4',$plan['size']);
+                    throw new CloudException('test_peer_reached');
+                });
+            app()->instance(\App\Services\ServerMachine\Cloud\MachineProvisionService::class,$nextQueue);
+            self::assertSame('test_peer_reached',app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class)->advance($automation));
+        } else self::assertEmpty($service->refresh()->pending_members);
         self::assertSame(0,MachineFailoverHandoverGrant::count());
         self::assertSame(0,DB::table('v2_machine_dns_log')->count());
     }
@@ -889,11 +949,18 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 self::assertSame('detached',$peer->fresh()->status);
                 try { $apply($move); self::fail('Repeated switch'); }
                 catch (CloudException $e) { self::assertSame('config_changed',$e->getMessage()); }
+                $extra = $registry->addSourceMember(['mode'=>'template','service_id'=>$sid,'expected_revision'=>$rev+1,
+                    'policy'=>['machine_id'=>$machine->id,'name'=>'sg2','isolation_confirmed'=>false,
+                        'failure_threshold'=>2,'daily_limit'=>1,'cooldown_seconds'=>300,'stale_after_seconds'=>300]+$choice],$admin,true);
+                self::assertCount(1,$extra['pending_members']);
+                $sg2 = $extra['pending_members'][0];
+                self::assertSame([true,true],array_column($extra['members'],'first_template_editable'));
                 $editRight=['mode'=>'edit_rebind_template','expected_revision'=>$rev+1,'policy_revision'=>$right['revision'],
                     'policy_id'=>$right['rebind']['policy'],'template'=>['size'=>'g6-standard-2']+$otherChoice]+$move;
                 $apply($editRight);
                 $rev++;
                 [$left2,$right2]=$pairService->refresh()->pending_members;
+                self::assertSame([$sg2],$registry->present($pairService)['pending_members']);
                 self::assertSame($left['policy'],$left2['policy']);
                 self::assertSame('g6-standard-2',$right2['policy']['size']);
             }
@@ -923,7 +990,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             catch (CloudException $e) { self::assertSame('rebind_auto_enabled',$e->getMessage()); }
             $task=$this->acceptTemplateSource($source,$entry,$automation,$next,$machine);
             self::assertSame([],$writes);
-            self::assertCount($pair ? 1 : 0,$service->refresh()->pending_members ?? []);
+            self::assertCount($pair ? 2 : 0,$service->refresh()->pending_members ?? []);
             $owner=MachineTemplateRebind::pendingDns($sid);
             self::assertSame($task->id,$owner->task_id);
             if ($pair) {
@@ -1003,12 +1070,20 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 self::assertSame($task->account_id, $choice['account_id']);
                 $otherTask=$this->acceptTemplateSource($peerTask,$otherEntry,$automation,$otherPolicy,$machine,true);
                 self::assertSame($before,$rows);
+                self::assertSame([$sg2],$service->refresh()->pending_members);
+                $pin=['service'=>$sid,'service_revision'=>$service->revision,'generation'=>$automation->generation,
+                    'admin'=>$admin,'id'=>$sg2['id'],'revision'=>$sg2['revision'],
+                    'template'=>hash('sha256',\App\Services\ServerMachine\Cloud\MachineIntentJson::encode($sg2['policy']))];
+                try {
+                    app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class)->assertTask($otherTask,$pin);
+                    self::fail('A pending peer must wait for the DNS receipt');
+                } catch (CloudException $e) { self::assertSame('binding_incomplete',$e->getMessage()); }
                 self::assertNull($scan->invoke($auto,$automation));
                 self::assertSame(['500','501','502','503'],$writes);
                 $before[2]['content']=$otherTask->public_ips[0];$before[3]['content']=$otherTask->public_ips[1];
                 self::assertSame($before,$rows);
                 self::assertNull(MachineTemplateRebind::pendingDns($sid));
-                self::assertEmpty($service->refresh()->pending_members);
+                self::assertSame([$sg2],$service->refresh()->pending_members);
                 self::assertSame('active',$owner->fresh()->status);
                 $this->verifySharedTemplateReports($machine,$otherTask,$otherPolicy->id);
             }
