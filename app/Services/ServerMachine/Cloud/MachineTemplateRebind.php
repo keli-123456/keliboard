@@ -13,6 +13,7 @@ use App\Models\MachineFailoverService as Service;
 use App\Models\MachineOwnedInstance as Instance;
 use App\Models\MachineProvisionTask as Task;
 use App\Models\ServerMachine;
+use App\Services\ServerMachine\MachineEntryProbe;
 use App\Services\ServerMachine\MachineFailoverSourceReports;
 use Illuminate\Support\Facades\DB;
 
@@ -346,13 +347,55 @@ final class MachineTemplateRebind
 
     public static function ready(Member $member,Instance $owner,Task $task,array $proof): bool
     {
+        return $proof['member'] === $member->id && $proof['policy'] === $owner->policy_id
+            && ($task->payload['pending_source']['id'] ?? null) === $proof['id']
+            && self::acceptedFirst($member,$owner,$task);
+    }
+
+    private static function acceptedFirst(Member $member, Instance $owner, Task $task): bool
+    {
         $pin = $task->payload['pending_source'] ?? [];
-        return $proof['member'] === $member->id && $proof['policy'] === $owner->policy_id && $owner->task_id === $task->id
-            && ($pin['id'] ?? null) === $proof['id'] && ($pin['service'] ?? null) === $member->service_id
+        return $owner->task_id === $task->id && is_string($pin['id'] ?? null) && $pin['id'] !== ''
+            && ($pin['service'] ?? null) === $member->service_id
             && $task->slot === MachineFailoverPendingSource::slot($pin) && $task->machine_id === $member->machine_id
             && $task->installation_id === $owner->installation_id && $task->status === 'accepted' && $task->dispatched_at
             && $task->bootstrap_state === 'succeeded' && $owner->resource_id === ($task->evidence['first_resource_id'] ?? null)
             && MachineFailoverMemberDns::accepted($task->evidence ?? [],(int)$task->dispatched_at,(int)$task->finished_at);
+    }
+
+    /** A first build may be a new member or the original member moving to an empty machine. */
+    public static function firstReportSince(Member $member, Instance $owner, Task $task): ?int
+    {
+        $pin = $task->payload['pending_source'] ?? [];
+        if (array_key_exists('binding_dns',$owner->verification ?? []) || !is_array($pin)
+            || array_key_exists('operation',$pin) || array_key_exists('member',$pin)) return null;
+        // A missing managed receipt must not fall through to ordinary auto-enrollment.
+        $prior = Instance::query()->useWritePdo()->where('status','detached')->whereNull('active_policy_id')
+            ->where('verification->rebind->to_policy_id',$member->policy_id)->limit(2)->get(['policy_id','verification']);
+        if ($prior->isEmpty()) return $member->auto_joined_at;
+        if ($prior->count() !== 1 || !$member->enabled || $member->auto_joined_at !== null || $owner->status !== 'active'
+            || $owner->active_policy_id !== $member->policy_id || $owner->policy_id !== $member->policy_id
+            || $owner->policy_revision !== $member->policy_revision || !$owner->resource_id
+            || ($pin['revision'] ?? null) !== $owner->policy_revision
+            || !self::acceptedFirst($member,$owner,$task) || $task->bootstrap_at < $task->dispatched_at
+            || $task->bootstrap_at > $task->finished_at) return null;
+
+        $ipv4 = array_filter($task->public_ips ?? [], static fn ($ip) =>
+            is_string($ip) && !str_contains($ip,':') && MachineEntryProbe::publicIp($ip) === $ip);
+        if (array_values($ipv4) !== [$owner->ip]) return null;
+
+        $policy = Policy::query()->useWritePdo()->find($member->policy_id);
+        if (!$policy || $policy->machine_id !== $member->machine_id || $policy->revision !== $member->policy_revision
+            || $policy->slot !== $task->slot || $policy->machine_authority !== $task->machine_authority
+            || !$policy->credential_group_id || $policy->account_id || $policy->dns_scope || $policy->dns_credential_id || $policy->dns_hostname
+            || ($pin['template'] ?? null) !== hash('sha256', MachineIntentJson::encode(self::template($policy)))) return null;
+
+        // Verify the exact switch, without needing the former machine to still exist.
+        $receipt = $prior->first()->verification['rebind'] ?? [];
+        if (($receipt['to_policy_id'] ?? null) !== $policy->id || ($receipt['service_id'] ?? null) !== $member->service_id
+            || ($receipt['member_id'] ?? null) !== $member->id) return null;
+        $old = Policy::query()->useWritePdo()->find($prior->first()->policy_id);
+        return $old && $old->machine_id !== $policy->machine_id && self::legacySource($old) ? $task->finished_at : null;
     }
 
     public static function reportSince(Member $member, Instance $owner, Task $task): ?int

@@ -172,12 +172,16 @@ final class MachineFailoverAcceptedReports
         } elseif ($rebound) {
             $since = $task->finished_at;
             if (!$since) return [];
-        } elseif (!$since) {
+        } elseif (!$since && !isset($task->payload['pending_source'])) {
             if ($publisher === null && !self::$dnsRead && !app()->bound(self::MONITOR)) return [];
             $since = app(MachineNativeDnsAdmission::class)->acceptedReportSince($member,$i,$task);
             if (!$since) return [];
-        } elseif (($pin['service'] ?? null) !== $service || !is_string($pin['id'] ?? null)
-            || $task->slot !== MachineFailoverPendingSource::slot($pin) || ($task->evidence['first_resource_id'] ?? null) !== $i->resource_id) return [];
+        } else {
+            if (($pin['service'] ?? null) !== $service || !is_string($pin['id'] ?? null)
+                || $task->slot !== MachineFailoverPendingSource::slot($pin) || ($task->evidence['first_resource_id'] ?? null) !== $i->resource_id) return [];
+            if (!MachineFailoverChildReplacement::is($pin)) $since = MachineTemplateRebind::firstReportSince($member,$i,$task);
+            if (!$since) return [];
+        }
         $id = $i->installation_id; $row = $read()[$id] ?? [];
         if (($row['installation_id'] ?? null) !== $id || !is_int($row['at'] ?? null) || $row['at'] < $since
             || $row['at'] > time() + 3 || ($row['runtime']['version'] ?? null) !== $i->version

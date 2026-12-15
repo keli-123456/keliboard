@@ -809,6 +809,18 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
                 });
             app()->instance(\App\Services\ServerMachine\Cloud\MachineProvisionService::class,$nextQueue);
             self::assertSame('test_peer_reached',app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class)->advance($automation));
+            // linsg11: the old member keeps its role after rebinding to #22.
+            // Once sg2 reports, both installations require the shared-machine reader.
+            $sg2 = new \App\Models\MachineFailoverPolicy($peer['policy'] + [
+                'slot'=>\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::slot($peer),
+                'machine_authority'=>$next->machine_authority,
+            ]);
+            $other = $this->acceptTemplateSource($source,$peer,$automation,$sg2,$target,true);
+            self::assertEmpty($service->refresh()->pending_members);
+            self::assertNull(DB::table('v2_machine_failover_member')->where('policy_id',$next->id)->sole()->auto_joined_at);
+            $this->verifySharedTemplateReports($target,$task,$next->id);
+            self::assertSame('accepted',$other->fresh()->status);
+            self::assertSame($tasks+2,MachineProvisionTask::count());
         } else self::assertEmpty($service->refresh()->pending_members);
         self::assertSame(0,MachineFailoverHandoverGrant::count());
         self::assertSame(0,DB::table('v2_machine_dns_log')->count());
@@ -1265,6 +1277,8 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         $pin = $task->payload['pending_source'];
         $publish($row($ids[1],$peer->ip));
         $publish(['runtime'=>['binary_sha256'=>str_repeat('c',64),'version'=>'v0.1.388']]+$candidate);
+        $publish(['runtime'=>['binary_sha256'=>str_repeat('b',64),'version'=>'v0.1.387']]+$candidate);
+        if ($task->status === 'accepted') $publish(['at'=>$task->finished_at-1]+$candidate);
         self::assertSame([], $rows);
         $publish($candidate);
         $publish($original);
@@ -1295,7 +1309,14 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             $tampered['binding_dns']['rebind']['seal'] = str_repeat('0',64);
             $current->update(['verification'=>$tampered]);
             self::assertSame([], MachineFailoverAcceptedReports::forDnsObservation($policy,$read));
+            if (isset($verification['binding_dns']) && $current->status === 'active') {
+                $current->update(['verification'=>[]]);
+                self::assertSame([],MachineFailoverAcceptedReports::forMonitoring($policy,$read));
+            }
             $current->update(['verification'=>$verification]);
+            if (!isset($verification['binding_dns'])) {
+                $this->verifyStandaloneSampling($task,$current,$peer,$read,$publish,$original,$candidate);
+            }
         }
         self::assertSame($candidate,$rows[$ids[1]]);
         self::assertSame([], $read());
@@ -1304,6 +1325,66 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         self::assertSame([], MachineFailoverAcceptedReports::forMonitoring($peer->policy_id,$read));
         self::assertSame([], MachineFailoverOperatorPermit::pending($pin,$read));
         self::assertSame([], MachineFailoverAcceptedReports::forDnsObservation($policy,$read));
+    }
+
+    private function verifyStandaloneSampling(MachineProvisionTask $task, MachineOwnedInstance $current, MachineOwnedInstance $peer,
+        callable $read, callable $publish, array $original, array &$candidate): void
+    {
+        $monitor = fn () => MachineFailoverAcceptedReports::forMonitoring($current->policy_id,$read);
+        $payload = $task->payload;
+        $evidence = $task->evidence;
+        $pin = $payload['pending_source'];
+        $bad = fn ($fields) => ['payload'=>['pending_source'=>$fields+$pin]+$payload];
+        foreach ([$bad(['service'=>$pin['service']+1]),$bad(['template'=>str_repeat('0',64)]),
+            $bad(['operation'=>'rotation']),['bootstrap_state'=>'failed'],['bootstrap_at'=>$task->finished_at+1],
+            ['public_ips'=>[$peer->ip]],['public_ips'=>[$current->ip,$peer->ip]],
+            ['evidence'=>['first_report_times'=>array_slice($evidence['first_report_times'],1)]+$evidence],
+            ['evidence'=>['first_resource_id'=>$peer->resource_id]+$evidence],
+            ['evidence'=>['ipv4_probe'=>'unreachable']+$evidence]] as $change) {
+            DB::beginTransaction();
+            try {
+                $task->fresh()->update($change);
+                self::assertSame([], $monitor());
+                self::assertSame([$peer->installation_id=>$original],MachineFailoverAcceptedReports::forMonitoring($peer->policy_id,$read));
+            } finally { DB::rollBack(); }
+        }
+        $prior = MachineOwnedInstance::where('status','detached')->sole();
+        $verification = $prior->verification;
+        $verification['rebind']['member_id']++;
+        DB::beginTransaction();
+        try {
+            $prior->update(['verification'=>$verification]);
+            self::assertSame([], $monitor());
+        } finally { DB::rollBack(); }
+        self::assertSame([$current->installation_id=>$candidate],$monitor());
+
+        $probe = app(MachineEntryProbe::class);
+        $config = $probe->configuration();
+        $now = time()+1;
+        foreach ([$original,$candidate] as $packet) {
+            $packet['at'] = $packet['entry_probe_updated_at'] = $now;
+            $packet['runtime']['observation_session'] = str_repeat('c',32);
+            $packet['entry_probe'] = ['schema'=>1,'state'=>'ready','revision'=>$config['revision'],'checked_at'=>$now,
+                'targets'=>array_map(fn ($t)=>['id'=>$t['id'],'status'=>'reachable','source_ip'=>$packet['ips'][0]['ip']],$config['targets'])];
+            $publish($packet);
+            if ($packet['installation_id']===$current->installation_id) $candidate=$packet;
+        }
+        $inventory = $this->createStub(MachineAddressInventory::class);
+        $inventory->method('snapshots')->willReturnCallback(fn () => [$task->machine_id=>$read()]);
+        $observer = new MachineFailoverObserver($inventory,$probe);
+        $collector = new \App\Services\ServerMachine\Cloud\MachineFailoverSourceCollector($observer,app(MachineFailoverServiceRegistry::class));
+        \Illuminate\Support\Carbon::withTestNow(now()->setTimestamp($now), function () use ($collector,$observer,$current,$peer) {
+            $summary=$collector->tick();
+            self::assertSame([],$summary['errors']);
+            foreach ([$current,$peer] as $instance) {
+                $latest=$observer->latestRegistered($instance->policy_id);
+                self::assertSame('healthy',$latest['state'] ?? null);
+                self::assertSame($instance->installation_id,MachineFailoverObservation::where('policy_id',$instance->policy_id)->sole()->installation_id);
+                self::assertSame(0,$latest['consecutive_failures']);
+            }
+            self::assertSame(0,$collector->tick()['checked']);
+        });
+        self::assertNull(MachineFailoverAcceptedReports::reading());
     }
 
     private function boundNodeReport(array $row, string $ip): array
@@ -1365,7 +1446,8 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         $task=$source->replicate()->fill(['id'=>(string)\Illuminate\Support\Str::uuid(),'request_key'=>hash('sha256',$marker),
             'payload'=>['pending_source'=>$pin,'plan'=>$plan,'request'=>$request],'marker'=>$marker,'status'=>'queued',
             'installation_id'=>str_repeat($second ? '8' : '5',32),'machine_id'=>$machine->id,'machine_authority'=>$next->machine_authority,'slot'=>$next->slot,
-            'created_at'=>time()-41,'deadline_at'=>time()+1800,'evidence'=>[],'dispatched_at'=>null,'external_id'=>null,'provider_created_at'=>null,'public_ips'=>null]);
+            'created_at'=>time()-41,'deadline_at'=>time()+1800,'evidence'=>[],'dispatched_at'=>null,'finished_at'=>null,
+            'external_id'=>null,'provider_created_at'=>null,'public_ips'=>null]);
         $task->save();
         $pending=app(\App\Services\ServerMachine\Cloud\MachineFailoverPendingSource::class);
         DB::transaction(fn()=>$pending->assertTask($task,$pin,true,true));
@@ -1380,7 +1462,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             $console->setValue(app(),false);
             self::assertTrue($pending->assertCallback($task));
         } finally { $console->setValue(app(),$wasConsole); }
-        if ($second) {
+        if ($second && isset($entry['rebind'])) {
             $task->update(['status'=>'waiting_agent']);
             $this->verifySharedTemplateReports($machine,$task,$next->id);
             $task->update(['status'=>'awaiting_acceptance']);
@@ -1399,12 +1481,14 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
         app()->instance(\App\Services\ServerMachine\Cloud\MachineAcceptanceEvidence::class,$evidence);
         $auto=app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceAuto::class);
         $scan=new \ReflectionMethod($auto,'scan');
-        self::assertSame('candidate_not_ready',$scan->invoke($auto,$automation));
-        self::assertNull(MachineTemplateRebind::pendingDns($automation->service_id));
+        if (isset($entry['rebind'])) {
+            self::assertSame('candidate_not_ready',$scan->invoke($auto,$automation));
+            self::assertNull(MachineTemplateRebind::pendingDns($automation->service_id));
+        }
         $reports[]=time()-2;
-        self::assertNull($scan->invoke($auto,$automation));
+        self::assertNull(isset($entry['rebind']) ? $scan->invoke($auto,$automation) : $pending->advance($automation));
         self::assertSame('accepted',$task->refresh()->status);
-        if ($second) $this->verifySharedTemplateReports($machine,$task,$next->id);
+        if ($second && isset($entry['rebind'])) $this->verifySharedTemplateReports($machine,$task,$next->id);
         return $task;
     }
 }
