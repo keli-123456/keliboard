@@ -577,6 +577,51 @@ trait TestsHandoverDispatch
         return [$key, $original];
     }
 
+    public function test_record_set_enrollment_binds_existing_automation_once_without_allow_lists_or_replacement(): void
+    {
+        [$service, , $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        foreach (['2026_12_01_000000_create_machine_failover_managed_records','2026_12_03_000001_create_machine_failover_service_auto',
+            '2026_12_04_120000_create_failover_member_a_publications','2026_12_04_233000_track_inherited_member_a'] as $name)
+            (require base_path("database/migrations/$name.php"))->up();
+        $id = $service['id']; $rev = $service['revision']; $admin = $this->admin->id;
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $snapshot = $registry->snapshot($id,$rev);
+        $set = $snapshot['dns_sets'][0];
+        $auto = DB::table(MachineFailoverServiceAuto::TABLE);
+        $auto->insert(['service_id'=>$id,'service_revision'=>$rev,'generation'=>7,'admin_id'=>$admin,'enabled'=>true,
+            'context_hash'=>$registry->fingerprint($snapshot),'changed_at'=>time(),'blocker'=>'automatic_dns_not_authorized']);
+        $key = array_key_first(array_filter($this->records,fn ($row)=>isset($row['DomainName'])));
+        $this->records[$key]['Remark'] = 'administrator';
+        $original = $this->records;
+        $preview = fn () => $operator->reviewEnrollment($id,$rev,$set['id'],$set['revision'],$admin);
+        $review = $preview();
+        self::assertSame($member,$review['member_id']);
+        self::assertTrue($review['automatic']);
+        self::assertSame($original[$key]['RecordId'],$review['record_id']);
+        self::assertNull(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::memberAllowance($id));
+        $token = $review['confirmation'];
+        $confirm = fn () => $operator->enroll($id,$token,$admin);
+        $this->code('operator_confirmation_invalid',fn () => $operator->enroll($id,$token,$admin+1));
+        $this->records[$key]['Remark'] = 'changed';
+        $this->code('managed_dns_scope_changed',$confirm);
+        $this->records = $original;
+        $auto->update(['generation'=>8]);
+        $this->code('managed_dns_scope_changed',$confirm);
+        $auto->update(['generation'=>7]);
+        self::assertSame(0, ManagedRecord::query()->count());
+        self::assertSame(['managed'=>true],$confirm());
+        self::assertSame(['managed'=>true],$confirm());
+        $binding = ManagedRecord::query()->sole();
+        self::assertSame([$binding->id,7,1],[(clone $auto)->value('binding_id'),(clone $auto)->value('generation'),(int)$auto->value('enabled')]);
+        self::assertSame($review['record_id'],\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::memberAllowance($id)['id']);
+        app(MachineFailoverServiceAuto::class)->replacementAuthority($snapshot,$admin,$binding->id,true);
+        self::assertSame($original,$this->records);
+        self::assertSame(0,$this->dnsWrites);
+        self::assertCount(0,$this->posts);
+        self::assertSame(0,Execution::query()->count());
+    }
+
     public static function plannedDnsCases(): array
     {
         return [[false, false], [true, false], [false, true], [false, false, true], [false, false, true, true],
@@ -854,10 +899,9 @@ trait TestsHandoverDispatch
             $managed = app(\App\Services\ServerMachine\Cloud\MachineFailoverManagedDns::class);
             $active = $managed->find($service['id']);
             $pin = $active->payload['pin'];
-            config(['machine_failover.manual_record_enrollment_scopes'=>[], 'machine_failover.member_a_sets'=>[]]);
+            config(['machine_failover.manual_record_enrollment_scopes'=>[]]);
             $review = fn ($generation) => $managed->reviewSettingsChange($active, $snap, $this->admin->id, $member, $generation);
-            $this->code('managed_dns_scope_changed', fn () => $review(3));
-            config(['machine_failover.member_a_sets'=>[$service['id']=>\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::scope($pin)]]);
+            self::assertSame($pin,$review(3)['pin']);
             $this->code('managed_dns_scope_changed', fn () => $review(null));
             $this->code('managed_dns_scope_changed', fn () => $review(2));
             $prefs->update(['enabled'=>false]);

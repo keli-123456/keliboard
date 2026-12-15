@@ -541,7 +541,7 @@ final class MachineFailoverPendingSource
             DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $row->id, 'state' => 'accepted', 'reason' => '', 'created_at' => time()]);
         });
         // Do not change the active instance under an in-flight child DNS publication.
-        if (isset(config('machine_failover.member_a_sets')[$pin['service']])) {
+        if (MachineFailoverManagedDns::memberAllowance($pin['service'])) {
             try { app(MachineFailoverServiceRegistry::class)->locked($promote); }
             catch (\Illuminate\Contracts\Cache\LockTimeoutException) { throw new CloudException('dns_writer_busy'); }
         } else $promote();

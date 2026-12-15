@@ -410,7 +410,8 @@ final class MachineFailoverServiceAuto
         $binding = $dns->find($id);
         if ((bool) $binding !== (bool) $claim->binding_id) throw new CloudException('handover_scope_changed');
         $review = null;
-        $continuation = isset($snapshot['member_dns_scope']) ? (int)$claim->generation : null;
+        $continuation = $binding && isset($binding->payload['stop_receipt']['manual_attestation_sha256'])
+            ? (int)$claim->generation : null;
         if ($binding && ($binding->service_revision !== $revision || !hash_equals($binding->context_hash, $hash))) {
             if ($binding->id !== $claim->binding_id) throw new CloudException('managed_dns_scope_changed');
             // Same-record settings continuity requires provider readback outside the transaction.

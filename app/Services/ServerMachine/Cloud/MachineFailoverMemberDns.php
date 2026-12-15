@@ -92,7 +92,7 @@ final class MachineFailoverMemberDns
     {
         $service = (int)$scan->service_id;
         $saved = $snapshot['member_dns_scope']['saved_set'] ?? null;
-        if (!$saved || !isset(config('machine_failover.member_a_sets')[$service])
+        if (!$saved || !MachineFailoverManagedDns::memberAllowance($service)
             || !Schema::hasTable(MachineManagedDnsTtl::PENDING)) return;
         $managed = app(MachineFailoverManagedDns::class);
         $binding = $managed->find($service);

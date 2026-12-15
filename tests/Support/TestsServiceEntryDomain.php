@@ -49,7 +49,6 @@ trait TestsServiceEntryDomain
             (require base_path("database/migrations/$name.php"))->up();
         $sid=$service['id']; $admin=$this->admin->id;
         $pin=app(MachineFailoverManagedDns::class)->find($sid)->payload['pin'];
-        config(['machine_failover.member_a_sets'=>[$sid=>MachineFailoverMemberDns::scope($pin)]]);
         $set=MachineFailoverDnsSet::findOrFail($pin['set_id']);
         $this->mode='entry_domain';
         $change=app(MachineEntryDomainChange::class);
@@ -98,7 +97,6 @@ trait TestsServiceEntryDomain
         $this->handoverSchema();
         $this->enrollManualRecord($service,$operator,$member);
         $pin=app(MachineFailoverManagedDns::class)->find($sid)->payload['pin'];
-        config(['machine_failover.member_a_sets'=>[$sid=>MachineFailoverMemberDns::scope($pin)]]);
         $this->addPublishedDualStackPeer($service,$source,$member,'9.9.9.11');
         foreach (['2026_12_03_000001_create_machine_failover_service_auto','2026_12_04_233000_track_inherited_member_a',
             '2026_12_05_010000_track_managed_dns_ttl','2026_12_11_180000_create_failover_entry_domains'] as $name)

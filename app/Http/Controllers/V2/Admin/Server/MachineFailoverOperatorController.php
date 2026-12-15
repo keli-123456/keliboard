@@ -49,6 +49,13 @@ final class MachineFailoverOperatorController extends Controller
             fn ($input, $admin) => $operator->receipt((int) $input['service_id'], $input['request_id'], $admin));
     }
 
+    public function reviewEnrollment(Request $request, MachineFailoverOperator $operator)
+    {
+        return $this->run($request, array_fill_keys(['service_id','service_revision','set_id','set_revision'],'required|integer|min:1'),
+            fn ($input, $admin) => $operator->reviewEnrollment((int)$input['service_id'], (int)$input['service_revision'],
+                (int)$input['set_id'], (int)$input['set_revision'], $admin));
+    }
+
     public function enroll(Request $request, MachineFailoverOperator $operator)
     {
         return $this->run($request, ['service_id' => 'required|integer|min:1', 'confirmation' => 'required|string|max:4096', 'confirmed' => 'required|accepted'],

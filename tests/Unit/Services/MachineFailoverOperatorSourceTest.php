@@ -848,7 +848,7 @@ final class MachineFailoverOperatorSourceTest extends MachineFailoverShadowTest
             'credential_revision'=>1,'ttl'=>600,'remark_hash'=>hash('sha256','original'),'slot_marker'=>$mark(1)];
         $scope=\App\Services\ServerMachine\Cloud\MachineFailoverMemberDns::scope($pin);
         $authority=['admin_id'=>$admin,'service_revision'=>$rev,'member_id'=>$first->id,'record_id'=>'500','hostname'=>$host];
-        config(['machine_failover.member_a_sets'=>[$sid=>$scope],'machine_failover.manual_record_enrollment_scopes'=>[$sid=>$authority],
+        config(['machine_failover.manual_record_enrollment_scopes'=>[$sid=>$authority],
             'machine_failover.operator_enabled'=>true,'queue.connections.redis_failover_operator'=>['driver'=>'redis','retry_after'=>9999]]);
         $rows = [];
         foreach ([[$first->id,'A',$anchor->ip],[$first->id,'AAAA','2606:4700::1110'],[$child,'A',$peer->ip],[$child,'AAAA','2606:4700::1111']] as $n=>[$mid,$family,$ip]) {

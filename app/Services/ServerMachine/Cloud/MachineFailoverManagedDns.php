@@ -5,6 +5,7 @@ namespace App\Services\ServerMachine\Cloud;
 use App\Models\MachineDnsBinding;
 use App\Models\MachineDnsCredential;
 use App\Models\MachineFailoverDnsRun as DnsRun;
+use App\Models\MachineFailoverDnsSet as DnsSet;
 use App\Models\MachineFailoverExecution as Execution;
 use App\Models\MachineFailoverHandoverGrant as Grant;
 use App\Models\MachineFailoverManagedRecord as Binding;
@@ -45,7 +46,7 @@ final class MachineFailoverManagedDns
         return $this->reviewInventory($scope,$member,$snapshot,$set,$rows);
     }
 
-    private function reviewInventory(array $scope,int $member,array $snapshot,array $set,array $rows): array
+    private function reviewInventory(array $scope,int $member,array $snapshot,array $set,array $rows,?array $source=null): array
     {
         $binding = $this->find($scope['service_id']);
         if ($binding) {
@@ -54,10 +55,10 @@ final class MachineFailoverManagedDns
             $rows = MachineFailoverMemberDns::anchorRows($scope['service_id'], $binding->payload['pin'], $rows);
         }
         $recordId = $binding?->payload['pin']['id'] ?? $scope['record_id'] ?? null;
-        if (($set['provider'] === 'cloudflare' || !empty($binding?->payload['pin']['entry_selected'])) && is_string($recordId))
+        if (($set['provider'] === 'cloudflare' || !empty($binding?->payload['pin']['entry_selected']) || !empty($scope['entry_selected'])) && is_string($recordId))
             $rows = $this->pinnedAnchor($rows,$recordId);
         $record = $this->singleRecord($rows);
-        $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member];
+        $source ??= app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member];
         if ($record['ttl'] !== ($binding?->payload['publication_ttl'] ?? $set['ttl']) || $record['content'] !== $source['addresses']['A']
             || (str_starts_with($record['marker'], 'keli-') && $record['marker'] !== $set['slots'][0]['marker']))
             throw new CloudException('managed_dns_identity_changed');
@@ -66,7 +67,7 @@ final class MachineFailoverManagedDns
             'credential_revision' => $set['credential_revision'], 'ttl' => $set['ttl'], 'remark_hash' => hash('sha256', $record['marker']),
             'slot_marker' => $set['slots'][0]['marker']];
         if ($set['provider'] === 'cloudflare') $pin += ['provider'=>'cloudflare','zone'=>$set['zone']];
-        if (!empty($binding?->payload['pin']['entry_selected'])) $pin['entry_selected'] = true;
+        if (!empty($binding?->payload['pin']['entry_selected']) || !empty($scope['entry_selected'])) $pin['entry_selected'] = true;
         return ['pin' => $pin, 'baseline_sha256' => MachineFailoverHandoverEvidence::hash([$scope['context_hash'], $pin, $record['content']])];
     }
 
@@ -123,11 +124,68 @@ final class MachineFailoverManagedDns
         return $scope + $review + ['authority_sha256' => MachineFailoverHandoverEvidence::hash($policy)];
     }
 
-    public function enrollManual(int $service, int $revision, int $member, int $admin, string $reviewHash, string $requestHash, int $expires): void
+    // Review is deliberately independent of a replacement, a failed probe, or a cloud token.
+    public function reviewSet(array $snapshot, int $setId, int $setRevision, int $admin): array
     {
         MachineFailoverOperatorPermit::requireEnabled();
         $this->registry->actor($admin);
-        $this->registry->locked(function () use ($service, $revision, $member, $admin, $reviewHash, $requestHash, $expires) {
+        $service = $snapshot['service']['id'];
+        $previousHash = $this->registry->fingerprint($snapshot);
+        $snapshot = MachineMemberDnsExecutionScope::forEnrollment($snapshot);
+        $member = $snapshot['members'][0]['id'] ?? throw new CloudException('native_source_identity_changed');
+        $set = $this->oneA($snapshot,$member);
+        if ($set['id'] !== $setId || $set['revision'] !== $setRevision) throw new CloudException('config_changed');
+        if (!Schema::hasTable(Binding::TABLE) || !Schema::hasTable(MachineFailoverServiceAuto::TABLE)
+            || !Schema::hasColumns(MachineFailoverMemberDns::TABLE,['inherited','publication_ttl']))
+            throw new CloudException('managed_dns_migration_required');
+        if ($this->find($service)) throw new CloudException('managed_dns_already_enrolled');
+        $this->assertIdle($service);
+        $this->assertNoLegacyWriter($set['hostname']);
+        app(MachineFailoverDnsRegistry::class)->conflict($set['hostname'],$setId);
+        if (DB::table(MachineFailoverMemberDns::TABLE)->where('service_id',$service)->exists()
+            || MachineFailoverPool::conflicts($service,$set['hostname'])) throw new CloudException('dns_writer_busy');
+        $credential = MachineDnsCredential::query()->useWritePdo()->find($set['credential_id']);
+        if (!$credential || $credential->revision !== $set['credential_revision'] || $credential->provider !== $set['provider'])
+            throw new CloudException('dns_credential_changed');
+        $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$member];
+        $ip = $source['addresses']['A'] ?? null;
+        if (!is_string($ip) || !MachineOwnedInstance::query()->whereKey($source['instance']['id'])->where('status','active')->where('ip',$ip)->exists())
+            throw new CloudException('native_source_identity_changed');
+        try { $rows = $this->provider->inspectRecordSet($credential,$set); }
+        catch (DnsException) { throw new CloudException('dns_inventory_unconfirmed'); }
+        $matches = array_values(array_filter($rows,fn ($r) => $r['hostname'] === $set['hostname'] && $r['type'] === 'A'
+            && $r['line'] === 'default' && $r['content'] === $ip));
+        if (count($matches) !== 1 || !is_string($matches[0]['id']) || $matches[0]['id'] === '')
+            throw new CloudException('managed_dns_identity_changed');
+        $scope = ['service_id'=>$service,'service_revision'=>$snapshot['service']['revision'],'context_hash'=>$this->registry->fingerprint($snapshot),
+            'entry_selected'=>true,'record_id'=>$matches[0]['id']];
+        $review = $this->reviewInventory($scope,$member,$snapshot,$set,$rows,$source);
+        $policy = ['admin_id'=>$admin,'member_id'=>$member,'service_revision'=>$scope['service_revision'],
+            'hostname'=>$set['hostname'],'record_id'=>$review['pin']['id']];
+        $ipv6 = Schema::hasTable(MachineMemberIpv6Sync::SETTINGS)
+            ? DB::table(MachineMemberIpv6Sync::SETTINGS)->useWritePdo()->where('set_id',$setId)->first(['enabled','generation','scope_hash'])
+            : null;
+        return $scope + $review + ['record_set_policy'=>$policy,'authority_sha256'=>MachineFailoverHandoverEvidence::hash($policy),
+            'source'=>MachineFailoverHandoverEvidence::hash($source),'address'=>$ip,
+            'ipv6'=>[(bool)($ipv6->enabled ?? false),(int)($ipv6->generation ?? 0),$ipv6->scope_hash ?? null],
+            'previous_hash'=>$previousHash,'automation'=>$this->automationScope($service,$admin,$scope['service_revision'],$previousHash)];
+    }
+
+    private function automationScope(int $service,int $admin,int $revision,string $hash): array
+    {
+        $row = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()->where('service_id',$service)
+            ->when(DB::transactionLevel() > 0,fn ($q) => $q->lockForUpdate())->first();
+        if ($row && ($row->binding_id || ($row->enabled && ((int)$row->admin_id !== $admin
+            || (int)$row->service_revision !== $revision || !hash_equals($hash,(string)$row->context_hash)))))
+            throw new CloudException('managed_dns_scope_changed');
+        return [(bool)($row->enabled ?? false),(int)($row->generation ?? 0)];
+    }
+
+    public function enrollManual(int $service, int $revision, int $member, int $admin, string $reviewHash, string $requestHash, int $expires, ?array $set = null): void
+    {
+        MachineFailoverOperatorPermit::requireEnabled();
+        $this->registry->actor($admin);
+        $work = function () use ($service, $revision, $member, $admin, $reviewHash, $requestHash, $expires, $set) {
             $this->registry->actor($admin);
             $snapshot = $this->registry->snapshot($service, $revision);
             if ($current = $this->find($service)) {
@@ -135,26 +193,48 @@ final class MachineFailoverManagedDns
                 $this->assertCurrent($current, $snapshot, $admin, $member, initiating: true);
                 return;
             }
-            $review = $this->manualReview($snapshot, $member, $admin);
+            $review = $set ? $this->reviewSet($snapshot,$set[0],$set[1],$admin) : $this->manualReview($snapshot, $member, $admin);
             if (!$review || !hash_equals($reviewHash, MachineFailoverHandoverEvidence::hash($review)))
                 throw new CloudException('managed_dns_scope_changed');
             DB::transaction(function () use ($service, $revision, $admin, $review, $requestHash, $expires) {
                 $this->registry->actor($admin);
                 $snapshot = $this->registry->snapshot($service, $revision);
+                if (isset($review['record_set_policy'])) {
+                    if (!hash_equals($review['previous_hash'],$this->registry->fingerprint($snapshot)))
+                        throw new CloudException('config_changed');
+                    $snapshot = MachineMemberDnsExecutionScope::forEnrollment($snapshot);
+                    $source = app(MachineNativeDnsAdmission::class)->pinSources($snapshot)[$review['pin']['member_id']];
+                    if (!hash_equals($review['source'], MachineFailoverHandoverEvidence::hash($source))
+                        || !MachineOwnedInstance::query()->whereKey($source['instance']['id'])->where('status','active')
+                            ->where('ip',$review['address'])->lockForUpdate()->first()) throw new CloudException('native_source_identity_changed');
+                }
                 if (!hash_equals($review['context_hash'], $this->registry->fingerprint($snapshot)))
                     throw new CloudException('managed_dns_scope_changed');
                 $this->assertNoLegacyWriter($review['pin']['hostname']);
                 $this->assertIdle($service);
                 if ($expires <= now()->getTimestamp()) throw new CloudException('operator_confirmation_expired');
-                Binding::query()->create(['id' => (string) Str::uuid(), 'service_id' => $service, 'active_service_id' => $service,
+                $binding = Binding::query()->create(['id' => (string) Str::uuid(), 'service_id' => $service, 'active_service_id' => $service,
                     'service_revision' => $revision, 'admin_id' => $admin, 'context_hash' => $review['context_hash'],
                     'proof_hash' => $requestHash, 'enrolled_at' => time(),
                     'payload' => ['pin' => $review['pin'], 'authority_sha256' => $review['authority_sha256'],
                         'settings_scope' => $this->settingsScope($snapshot, $review['pin']['member_id']),
                         'stop_receipt' => ['manual_attestation_sha256' => $requestHash, 'baseline_sha256' => $review['baseline_sha256'],
-                            'observed_at' => time()]]]);
+                            'observed_at' => time()]] + array_intersect_key($review,['record_set_policy'=>true])]);
+                if (isset($review['automation'])) {
+                    if ($review['automation'] !== $this->automationScope($service,$admin,$revision,$review['previous_hash']))
+                        throw new CloudException('config_changed');
+                    if ($review['automation'][0]) {
+                        $changed = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)
+                            ->whereNull('scan_ticket')->whereNull('binding_id')->update(['binding_id'=>$binding->id,'context_hash'=>$review['context_hash']]);
+                        if ($changed !== 1) throw new CloudException('dns_writer_busy');
+                    }
+                }
             });
-        });
+        };
+        if (!$set) { $this->registry->locked($work); return; }
+        $model = DnsSet::where('service_id',$service)->where('revision',$set[1])->find($set[0]);
+        if (!$model) throw new CloudException('config_changed');
+        app(MachineMemberIpv6Sync::class)->locked($model,$work);
     }
 
     private function assertIdle(int $service): void
@@ -167,12 +247,15 @@ final class MachineFailoverManagedDns
 
     private function manualPolicy(int $service): ?array
     {
+        $binding = $this->find($service);
+        if (isset($binding?->payload['record_set_policy'])) {
+            return $binding->payload['entry_authority']['policy'] ?? $binding->payload['record_set_policy'];
+        }
         // The Web container's scope may be supplied independently of the shared configuration cache.
         $env = env('MACHINE_FAILOVER_MANUAL_RECORD_ENROLLMENT');
         $scopes = is_string($env) ? json_decode($env, true) : config('machine_failover.manual_record_enrollment_scopes');
         $policy = is_array($scopes) ? ($scopes[$service] ?? null) : null;
         if (!is_array($policy)) return null;
-        $binding = $this->find($service);
         $continuity = $binding?->payload['entry_authority'] ?? null;
         if (!$continuity || !MachineIntentJson::same($policy,$continuity['original_policy'])) return $policy;
         return $continuity['policy'];
@@ -180,12 +263,14 @@ final class MachineFailoverManagedDns
 
     public static function memberAllowance(int $service): ?array
     {
-        $allowed = config('machine_failover.member_a_sets')[$service] ?? null;
-        if (!$allowed) return null;
         $binding = app(self::class)->find($service);
-        $continuity = $binding?->payload['entry_authority'] ?? null;
-        if (!$continuity || !MachineIntentJson::same($allowed,$continuity['original_scope'])) return $allowed;
-        return MachineFailoverMemberDns::scope($binding->payload['pin']);
+        if (!$binding) return null;
+        // The active enrollment, never an environment entry or an IP match, owns this set.
+        $pin = $binding->payload['pin'] ?? [];
+        if ($binding->service_id !== $service || !isset($pin['set_id'],$pin['set_revision'],$pin['member_id'],
+            $pin['credential_id'],$pin['credential_revision'],$pin['hostname'],$pin['ttl'],$pin['slot_marker'],$pin['remark_hash'])
+            || !is_string($pin['id'] ?? null) || $pin['id'] === '') throw new CloudException('managed_dns_scope_changed');
+        return MachineFailoverMemberDns::scope($pin);
     }
 
     public function entryPolicy(Binding $binding,int $admin,array $snapshot): array
@@ -245,11 +330,16 @@ final class MachineFailoverManagedDns
             : !$this->exactContext($binding, $snapshot))
             throw new CloudException('managed_dns_scope_changed');
         $set = $this->oneA($snapshot, $member);
-        if (!MachineFailoverMemberDns::matchesProvider($binding->payload['pin'],$set['provider'],$set['zone']))
+        $pin = $binding->payload['pin'];
+        if (!MachineFailoverMemberDns::matchesProvider($pin,$set['provider'],$set['zone'])
+            || $pin['set_id'] !== $set['id'] || $pin['set_revision'] !== $set['revision']
+            || $pin['credential_id'] !== $set['credential_id'] || $pin['credential_revision'] !== $set['credential_revision']
+            || $pin['hostname'] !== $set['hostname'] || $pin['ttl'] !== $set['ttl'] || $pin['slot_marker'] !== $set['slots'][0]['marker'])
             throw new CloudException('managed_dns_scope_changed');
+        if (isset($binding->payload['record_set_policy'])) $this->assertManualPolicy($binding);
         $this->assertNoLegacyWriter($set['hostname']);
         if ($automaticGeneration !== null) {
-            if (!$anchored || !isset($snapshot['member_dns_scope']) || !app()->runningInConsole()) throw new CloudException('managed_dns_scope_changed');
+            if (!$anchored || !app()->runningInConsole()) throw new CloudException('managed_dns_scope_changed');
             $this->assertAutomationOwnsBinding($binding, $admin, $automaticGeneration);
         } elseif ($initiating && isset($binding->payload['stop_receipt']['manual_attestation_sha256'])) {
             if ($settingsOnly && app()->runningInConsole() && MachineFailoverOperator::checkingBinding(self::bindingDigest($binding))
@@ -299,8 +389,8 @@ final class MachineFailoverManagedDns
         $digest = MachineFailoverHandoverEvidence::hash($authority);
         if (($origin->payload['authority_sha256'] ?? null) !== $digest || ($binding->payload['authority_sha256'] ?? null) !== $digest)
             throw new CloudException('managed_dns_scope_changed');
-        if (env('MACHINE_FAILOVER_MANUAL_RECORD_ENROLLMENT') !== null || config('machine_failover.manual_record_enrollment_scopes', []) !== []) {
-            if (!MachineIntentJson::same($this->manualPolicy($binding->service_id), $authority)) throw new CloudException('managed_dns_scope_changed');
+        if (isset($binding->payload['record_set_policy']) || $this->manualPolicy($binding->service_id) !== null) {
+            $this->assertManualPolicy($binding);
         }
     }
 

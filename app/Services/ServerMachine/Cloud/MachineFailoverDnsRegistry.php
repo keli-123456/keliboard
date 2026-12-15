@@ -51,14 +51,16 @@ class MachineFailoverDnsRegistry
         if (!$this->available()) return self::CLOSED + ['available' => false, 'service_id' => $service, 'service_revision' => $revision,
             'members' => [], 'credentials' => [], 'sets' => [], 'scenarios' => MachineFailoverDnsSimulation::SCENARIOS];
         $row = $this->service($service, $revision);
+        $managed = app(MachineFailoverManagedDns::class)->find($service);
         return self::CLOSED + ['available' => true, 'service_id' => $row->id, 'service_revision' => $row->revision,
             'members' => Member::query()->where('service_id', $service)->orderBy('priority')->orderBy('id')->get()->toArray(),
             'credentials' => MachineDnsCredential::query()->whereIn('provider', ['cloudflare', 'aliyun'])->orderBy('id')
                 ->limit(100)->get(['id', 'name', 'provider', 'revision'])->toArray(),
-            'sets' => DnsSet::query()->where('service_id', $service)->orderBy('id')->get()->map(function ($set) {
+            'sets' => DnsSet::query()->where('service_id', $service)->orderBy('id')->get()->map(function ($set) use ($managed) {
                 $view = $this->present($set);
                 $extra = array_diff(MachineMemberAInspection::memberIds($set), array_column($view['slots'], 'member_id'));
-                return $view + ['publication_member_ids' => array_values($extra), 'ipv6_sync' => MachineMemberIpv6Sync::view($set)];
+                return $view + ['managed' => ($managed?->payload['pin']['set_id'] ?? null) === $set->id,
+                    'publication_member_ids' => array_values($extra), 'ipv6_sync' => MachineMemberIpv6Sync::view($set)];
             })->all(),
             'inspection_available' => true, 'ttl_policy_available' => true, 'propagation_available' => true, 'scenarios' => MachineFailoverDnsSimulation::SCENARIOS];
     }

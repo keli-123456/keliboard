@@ -25,7 +25,8 @@ final class MachineMemberAInspection
         if (($pin['set_id'] ?? null) !== $set->id) return null;
         if (!MachineFailoverMemberDns::matchesProvider($pin,$set->provider,$set->zone)) throw new CloudException('member_dns_scope_changed');
         $rows = DB::table(MachineFailoverMemberDns::TABLE)->where('service_id', $set->service_id)->orderBy('member_id')->limit(11)->get();
-        if ($rows->isEmpty() && !MachineMemberIpv6Sync::independentOfA($pin) && !MachineMemberIpv6Sync::ownsSavedScope($set)) return null;
+        $enrolled = isset($binding->payload['record_set_policy']);
+        if (!$enrolled && $rows->isEmpty() && !MachineMemberIpv6Sync::independentOfA($pin) && !MachineMemberIpv6Sync::ownsSavedScope($set)) return null;
         if ($rows->count() > 9 || $pin['credential_id'] !== $set->credential_id
             || $pin['credential_revision'] !== $set->credential_revision || $pin['hostname'] !== $set->hostname)
             throw new CloudException('member_dns_scope_changed');
@@ -47,6 +48,9 @@ final class MachineMemberAInspection
                 ->map(fn ($slot) => $slot->only($fields))->all();
             $explicit = self::savedSlots($set,$pin,$peers,$slots);
             if (!$explicit) throw new CloudException('member_dns_scope_changed');
+        } elseif ($enrolled) {
+            $slots = MachineFailoverDnsSlot::where('set_id',$set->id)->orderBy('id')->limit(21)->get(['id','member_id','type','line'])->toArray();
+            if (count($slots) > 1) $explicit = MachineMemberDnsExecutionScope::declaredSlots($slots,$pin['member_id']);
         }
         return ['pin' => $pin, 'peers' => $peers,'anchor_ttl'=>$binding->payload['publication_ttl'] ?? $pin['ttl']] + ($explicit ? ['explicit'=>$explicit] : []);
     }
@@ -92,6 +96,7 @@ final class MachineMemberAInspection
         if ($slot['member_id'] !== $anchor || $slot['type'] !== 'A' || $slot['line'] !== 'default' || $slot['marker'] !== $pin['slot_marker'])
             throw new CloudException('member_dns_scope_changed');
         $owners = [$anchor => ['id' => $pin['id'],'ttl'=>$scope['anchor_ttl'] ?? $pin['ttl']]] + $scope['peers'];
+        foreach ($scope['explicit'] ?? [] as $member => $_) $owners[$member] ??= ['id'=>null];
         $ids = array_count_values(array_filter(array_column($owners, 'id'), 'is_string'));
         $alias = in_array('CNAME', array_column($records, 'type'), true);
         $ips = array_count_values(array_column(array_filter($records, fn ($r) => $r['type'] === 'A' && $r['line'] === 'default'), 'content'));

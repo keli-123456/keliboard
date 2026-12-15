@@ -23,7 +23,7 @@ final class MachineChildRetirement
     // cleanup entitlement from historical retained rows or a newly added DNS record.
     public static function stage(Member $member, Policy $policy, Instance $old, Task $task): void
     {
-        if (!isset(config('machine_failover.member_a_sets')[$member->service_id])) return;
+        if (!MachineFailoverManagedDns::memberAllowance($member->service_id)) return;
         $peer = self::peer($member);
         if (!$peer || !$peer->verified_at || !$peer->record_id || $peer->task_id !== $old->task_id
             || $peer->published_ip !== $old->ip || $peer->desired_ip !== $old->ip) return;

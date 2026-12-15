@@ -209,6 +209,20 @@ final class MachineFailoverOperator
             ->first(['id', 'status']);
     }
 
+    public function reviewEnrollment(int $service, int $revision, int $set, int $setRevision, int $admin): array
+    {
+        $this->registry->actor($admin);
+        $snapshot = $this->registry->snapshot($service,$revision);
+        $review = app(MachineFailoverManagedDns::class)->reviewSet($snapshot,$set,$setRevision,$admin);
+        $pin = $review['pin'];
+        $token = ['purpose'=>self::ENROLL,'admin'=>$admin,'service'=>$service,'revision'=>$revision,
+            'set'=>[$set,$setRevision],'member'=>$pin['member_id'],'expires_at'=>now()->timestamp+120,
+            'review'=>MachineFailoverHandoverEvidence::hash($review)];
+        return ['set_id'=>$set,'hostname'=>$pin['hostname'],'address'=>$review['address'],'member_id'=>$pin['member_id'],
+            'record_id'=>$pin['id'],'ttl'=>$pin['ttl'],'line'=>'default','automatic'=>$review['automation'][0],
+            'confirmation'=>Crypt::encryptString(json_encode($token,JSON_THROW_ON_ERROR))];
+    }
+
     public function enroll(int $service, string $confirmation, int $admin): array
     {
         try {
@@ -219,7 +233,7 @@ final class MachineFailoverOperator
         if (($token['purpose'] ?? null) !== self::ENROLL || ($token['admin'] ?? null) !== $admin
             || ($token['service'] ?? null) !== $service) throw new CloudException('operator_confirmation_invalid');
         app(MachineFailoverManagedDns::class)->enrollManual($service, $token['revision'], $token['member'], $admin,
-            $token['review'], hash('sha256', $confirmation), $token['expires_at']);
+            $token['review'], hash('sha256', $confirmation), $token['expires_at'], $token['set'] ?? null);
         return ['managed' => true];
     }
 
