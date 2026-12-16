@@ -252,7 +252,7 @@ class MachineRiskEventService
         $subscriptionUntil = $renderScope !== null && $failureAt !== null ? $failureAt - 1 : $episode['detected_at'];
         uasort($candidates, fn ($a, $b) => !empty($b['failure_window_by_node']) <=> !empty($a['failure_window_by_node']) ?: $b['last_at'] <=> $a['last_at']);
         $users = [];
-        $accounts = User::query()->whereIn('id', array_slice(array_keys($candidates), 0, 128))
+        $accounts = User::query()->whereIntegerInRaw('id', array_keys($candidates))
             ->get(['id', 'site_id', 'group_id', 'is_admin', 'is_staff', 'token', 'uuid'])->keyBy('id');
         $eligible = 0;
         foreach ($candidates as $id => $row) {

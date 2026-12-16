@@ -10,25 +10,33 @@ use App\Services\Node\NodeReportSource;
 final class MachineRiskNodeSync
 {
     public const MAX_SAMPLE_AGE = 120;
+    public const MAX_ONLINE_USERS = 4096;
 
     /** Capture only the proof carried by this authenticated online request. */
     public function capture(ServerMachine $machine, string $installation, int $node, mixed $header, int $now): ?array
     {
         if (!$machine->is_active || !config('app.key') || !NodeReportSource::installation($installation)
             || !is_string($header) || strlen($header) > 850
-            || !preg_match('/^v1\.([a-f0-9]{32})\.([1-9][0-9]{0,10})\.([1-9][0-9]{0,18})\.([1-9][0-9]{0,9})\.([0-9,]+)$/D', $header, $parts)) {
+            || !preg_match('/^v[12]\.([a-f0-9]{32})\.([1-9][0-9]{0,10})\.([1-9][0-9]{0,18})\.([1-9][0-9]{0,9})\.(.+)$/D', $header, $parts)) {
             return null;
         }
         $at = (int) $parts[2]; $revision = (int) $parts[3];
         if ((string) $revision !== $parts[3] || (int) $parts[4] !== $node || $at > $now + 5 || $at < $now - self::MAX_SAMPLE_AGE) return null;
+        $receipt = ['run_id' => $parts[1], 'sampled_at' => $at, 'revision' => $revision,
+            'node_id' => $node, 'source' => 'machine:' . $machine->id . ':' . $installation,
+            'authority' => app(MachineRiskEventService::class)->authority($machine)];
+        if (str_starts_with($header, 'v2.')) {
+            if (!preg_match('/^([1-9][0-9]{1,3})\.([A-Za-z0-9_-]{1,683})\.([a-f0-9]{64})$/D', $parts[5], $fields)) return null;
+            $count = (int) $fields[1];
+            if ($count <= MachineRiskActivity::USERS || $count > self::MAX_ONLINE_USERS) return null;
+            return $receipt + ['count' => $count, 'bitmap' => $fields[2], 'digest' => $fields[3]];
+        }
         $users = explode(',', $parts[5]);
         if (count($users) > MachineRiskActivity::USERS || count(array_unique($users)) !== count($users)) return null;
         foreach ($users as $id) {
             if (!preg_match('/^[1-9][0-9]{0,9}$/D', $id) || (int) $id > 4294967295) return null;
         }
-        return ['run_id' => $parts[1], 'sampled_at' => $at, 'revision' => $revision, 'users' => array_map('intval', $users),
-            'node_id' => $node, 'source' => 'machine:' . $machine->id . ':' . $installation,
-            'authority' => app(MachineRiskEventService::class)->authority($machine)];
+        return $receipt + ['users' => array_map('intval', $users)];
     }
 
     public function installation(?string $source, int $machine): ?string
@@ -47,17 +55,44 @@ final class MachineRiskNodeSync
             && is_array($nodes) && $nodes !== [] && ($node === null || in_array($node, array_column($nodes, 'id'), true));
     }
 
-    public function forActivity(int $machine, string $source, int $node, int $at, mixed $proof, bool $shared = false): ?array
+    public function forActivity(int $machine, string $source, int $node, int $at, mixed $proof, bool $shared = false, array $onlineIds = []): ?array
     {
         $installation = $this->installation($source, $machine);
         if (!is_array($proof) || ($proof['source'] ?? null) !== $source || ($proof['node_id'] ?? null) !== $node
-            || $installation === null || !self::validReceipt($proof, $at)
-            || !is_array($proof['users'] ?? null) || count($proof['users']) > MachineRiskActivity::USERS) return null;
+            || $installation === null || !self::validReceipt($proof, $at)) return null;
         $owner = ServerMachine::query()->find($machine, ['id', 'token', 'is_active']);
         if (!$owner || !$owner->is_active || !config('app.key')
             || !hash_equals((string) ($proof['authority'] ?? ''), app(MachineRiskEventService::class)->authority($owner))) return null;
-        if ($shared && !$this->currentRuntime($owner, $installation, $node)) return null;
+        if (($shared || isset($proof['bitmap'])) && !$this->currentRuntime($owner, $installation, $node)) return null;
+        if (isset($proof['bitmap'])) {
+            $proof['users'] = $this->bitmapUsers($machine, $installation, $proof, $onlineIds);
+            if (!$proof['users']) return null;
+        } elseif (!is_array($proof['users'] ?? null) || count($proof['users']) > MachineRiskActivity::USERS) {
+            return null;
+        }
         return array_intersect_key($proof, array_flip(['revision', 'sampled_at', 'run_id', 'users']));
+    }
+
+    // The digest binds bit positions to this authenticated request, not to a prior online list.
+    private function bitmapUsers(int $machine, string $installation, array $proof, array $ids): ?array
+    {
+        $count = count($ids);
+        if ($count !== ($proof['count'] ?? null) || $count <= MachineRiskActivity::USERS || $count > self::MAX_ONLINE_USERS) return null;
+        $bits = base64_decode(strtr($proof['bitmap'], '-_', '+/'), true);
+        if ($bits === false || strlen($bits) !== intdiv($count + 7, 8)
+            || rtrim(strtr(base64_encode($bits), '+/', '-_'), '=') !== $proof['bitmap']
+            || ($count % 8 && (ord($bits[-1]) >> ($count % 8)) !== 0)) return null;
+        sort($ids, SORT_NUMERIC);
+        $previous = 0;
+        $users = [];
+        foreach ($ids as $i => $id) {
+            if (!is_int($id) || $id <= $previous || $id > 4294967295) return null;
+            $previous = $id;
+            if (ord($bits[intdiv($i, 8)]) & (1 << ($i % 8))) $users[] = $id;
+        }
+        $prefix = implode('.', ['v2', $proof['run_id'], $proof['sampled_at'], $proof['revision'], $proof['node_id'], $count, $proof['bitmap']]);
+        $digest = hash('sha256', "$machine:$installation:$prefix:" . pack('N*', ...$ids));
+        return hash_equals($digest, $proof['digest'] ?? '') ? $users : null;
     }
 
     public static function validReceipt(array $proof, int $receivedAt): bool

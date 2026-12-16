@@ -31,21 +31,32 @@ class MachineRiskActivity
             ? app(MachineIdentityGuard::class)->knownInstallations($machineId) : null;
         $shared = count($known ?? []) > 1;
         $verified = $known !== null && (!$known || in_array($installation, $known, true));
-        $applied = $verified ? $nodeSync->forActivity($machineId, $sourceKey, $nodeId, $at, $sample['core_online_proof'] ?? null, $shared) : null;
+        $proof = $sample['core_online_proof'] ?? null;
+        $applied = $verified ? $nodeSync->forActivity($machineId, $sourceKey, $nodeId, $at, $proof, $shared,
+            isset($proof['bitmap']) ? array_keys($sample['users'] ?? []) : []) : null;
+        $wide = isset($proof['bitmap']) && $applied !== null;
+        $limit = $wide ? MachineRiskNodeSync::MAX_ONLINE_USERS : self::USERS;
         $users = [];
-        foreach (array_slice((array) ($sample['users'] ?? []), 0, self::USERS, true) as $id => $count) {
+        foreach (array_slice((array) ($sample['users'] ?? []), 0, $limit, true) as $id => $count) {
             if ((int) $id > 0 && is_numeric($count) && (int) $count > 0) $users[(int) $id] = min(1000000, (int) $count);
         }
+        $sample['total_users'] = max((int) ($sample['total_users'] ?? 0), count($sample['users'] ?? []));
+        if (isset($proof['bitmap'])) {
+            $sample['sampling'] = 'online_bitmap_v2';
+            $sample['incomplete_proof'] = !$wide || count($applied['users']) !== count($users);
+            $verified = $wide;
+        }
         if ($applied !== null) {
-            $applied['users'] = array_values(array_intersect($applied['users'], array_keys($users)));
+            $applied['users'] = array_values(array_filter($applied['users'], static fn ($id) => isset($users[$id])));
             if ($applied['users'] === []) $applied = null;
         }
         $key = $this->key($machineId, $nodeId);
         // A shared rollup can coalesce simultaneous samples. Only the scoped row can prove activity.
-        $this->append($key, $users, $sample, $at, $now, $verified && !$shared, $shared ? null : $applied);
+        $summary = $shared ? array_slice($users, 0, self::USERS, true) : $users;
+        $this->append($key, $summary, $sample, $at, $now, $verified && !$shared, $shared ? null : $applied);
         if ($installation !== null) {
             if ($shared) $verified = $applied !== null;
-            $sample['incomplete_proof'] = $shared && $verified && count($applied['users']) !== count($users);
+            if ($shared && $verified && count($applied['users']) !== count($users)) $sample['incomplete_proof'] = true;
             $this->append($key . ':' . self::installationRef($machineId, $installation), $users, $sample, $at, $now, $verified, $applied);
             if ($applied !== null && $node->show === false) {
                 \App\Services\RiskCenter\ObservationDelivery::online($machineId,$nodeId,$installation,$applied,$now);
@@ -65,26 +76,67 @@ class MachineRiskActivity
             if ($at <= (int) ($state['latest_at'] ?? 0)) return;
             $rows = $state['samples'] ?? [];
             $through = $this->truncatedThrough($state);
-            $rows[] = ['at' => $at, 'received_at' => $now, 'users' => $users,
+            $row = ['at' => $at, 'received_at' => $now, 'users' => $users,
                 'total_users' => max(count($users), (int) ($sample['total_users'] ?? 0)),
-                'sampling' => ($sample['sampling'] ?? null) === 'rotating_offset_v1' ? 'rotating_offset_v1' : 'bounded_report_order',
+                'sampling' => in_array($sample['sampling'] ?? null, ['rotating_offset_v1', 'online_bitmap_v2'], true)
+                    ? $sample['sampling'] : 'bounded_report_order',
                 'capped' => (bool) ($sample['capped'] ?? false) || (int) ($sample['total_users'] ?? 0) > count($users),
                 'verified_source' => $verified, 'node_sync' => $applied] + (!empty($sample['incomplete_proof']) ? ['incomplete_proof' => true] : []);
+            if (count($users) > self::USERS) {
+                // Keep the 128 KiB window index small. A missing payload (or an old reader)
+                // sees an explicitly incomplete sample, never a successful empty one.
+                $payload = json_encode($row, JSON_THROW_ON_ERROR);
+                $digest = hash('sha256', $key . ':' . $payload);
+                $row = ['at' => $at, 'received_at' => $now, 'capped' => true, 'verified_source' => false,
+                    'sampling' => 'online_bitmap_v2', 'users' => [], 'node_sync' => null, 'total_users' => $row['total_users']];
+                if (Cache::put($key . ':online:' . $digest, $payload, self::RETENTION)) $row['online_digest'] = $digest;
+            }
+            $rows[] = $row;
+            $expired = [];
             while (count($rows) > self::SAMPLES || $rows[0]['at'] < $now - 1800) {
-                $through = max($through, (int) array_shift($rows)['at']);
+                $removed = array_shift($rows);
+                $through = max($through, (int) $removed['at']);
+                if (isset($removed['online_digest'])) $expired[] = $removed['online_digest'];
             }
             $value = ['latest_at' => $at, 'samples' => $rows, 'truncated' => $through > 0, 'truncated_through' => $through];
             while (strlen(json_encode($value, JSON_THROW_ON_ERROR)) > 131072 && count($value['samples']) > 1) {
-                $value['truncated_through'] = (int) array_shift($value['samples'])['at'];
+                $removed = array_shift($value['samples']);
+                $value['truncated_through'] = (int) $removed['at'];
+                if (isset($removed['online_digest'])) $expired[] = $removed['online_digest'];
                 $value['truncated'] = true;
             }
-            Cache::put($key, json_encode($value, JSON_THROW_ON_ERROR), self::RETENTION);
+            if (Cache::put($key, json_encode($value, JSON_THROW_ON_ERROR), self::RETENTION)) {
+                foreach ($expired as $digest) Cache::forget($key . ':online:' . $digest);
+            }
         });
     }
 
     public function key(int $machineId, int $nodeId): string
     {
         return 'machine_risk:activity:' . $machineId . ':' . $nodeId;
+    }
+
+    private function windowRows(string $key, array $state, int $from, int $until): \Generator
+    {
+        $rows = []; $keys = [];
+        foreach (array_reverse((array) ($state['samples'] ?? [])) as $row) {
+            $at = (int) ($row['at'] ?? 0);
+            if ($at < $from || $at > $until) continue;
+            if (isset($row['online_digest'])) $keys[count($rows)] = $key . ':online:' . $row['online_digest'];
+            $rows[] = $row;
+        }
+        // Keep only one decoded large snapshot at a time, newest first.
+        $payloads = $keys ? Cache::many(array_values($keys)) : [];
+        foreach ($rows as $i => $row) {
+            $payload = isset($keys[$i]) ? ($payloads[$keys[$i]] ?? null) : null;
+            if (is_string($payload) && hash_equals($row['online_digest'], hash('sha256', $key . ':' . $payload))) {
+                $full = json_decode($payload, true);
+                if (($full['at'] ?? null) === $row['at'] && ($full['received_at'] ?? null) === $row['received_at']) {
+                    $row = $full;
+                }
+            }
+            yield $row;
+        }
     }
 
     private function truncatedThrough(array $state): int
@@ -108,9 +160,8 @@ class MachineRiskActivity
             $key = $this->key($machineId, (int) $node->id) . ($installationRef === null ? '' : ':' . $installationRef);
             $state = json_decode((string) Cache::get($key, '{}'), true) ?: [];
             $capped = $capped || $this->truncatedThrough($state) >= $from;
-            foreach (array_reverse((array) ($state['samples'] ?? [])) as $row) {
+            foreach ($this->windowRows($key, $state, $from, $until) as $row) {
                 $at = (int) ($row['at'] ?? 0);
-                if ($at < $from || $at > $until) continue;
                 $samples++; $times[] = $at; $capped = $capped || (bool) ($row['capped'] ?? false);
                 $methods[$row['sampling'] ?? 'bounded_report_order'] = true;
                 if ($failureAt !== null) {
@@ -130,8 +181,10 @@ class MachineRiskActivity
                     $confirmedUsers = array_fill_keys((array) ($proof['users'] ?? []), true);
                     unset($proof['users']);
                 }
+                if ($failureAt !== null && ($row['sampling'] ?? null) === 'online_bitmap_v2'
+                    && (!$confirmedUsers || array_diff_key($row['users'], $confirmedUsers))) $actionCoverage = false;
                 foreach ((array) ($row['users'] ?? []) as $id => $count) {
-                    if (!isset($users[$id]) && count($users) >= 128) { $capped = true; continue; }
+                    if (!isset($users[$id]) && count($users) >= MachineRiskNodeSync::MAX_ONLINE_USERS) { $capped = true; continue; }
                     $old = $users[$id] ?? ['first_at' => $at, 'last_at' => $at, 'samples' => 0, 'network_endpoint_peak' => 0, 'node_ids' => []];
                     $old['first_at'] = min($old['first_at'], $at); $old['last_at'] = max($old['last_at'], $at);
                     $old['samples']++; $old['network_endpoint_peak'] = max($old['network_endpoint_peak'], (int) $count);

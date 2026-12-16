@@ -110,7 +110,7 @@ class MachineRiskComparison
         $activity = app(MachineRiskActivity::class)->forMachine((int) $machine->id, $at, 120, installationRef: $ref);
         if ($activity['sample_count'] < 1) return false;
         $epochs = []; $eligible = 0;
-        $accounts = User::query()->whereIn('id', array_keys($activity['users']))
+        $accounts = User::query()->whereIntegerInRaw('id', array_keys($activity['users']))
             ->get(['id', 'site_id', 'group_id', 'is_admin', 'is_staff', 'banned', 'token', 'uuid'])->keyBy('id');
         foreach (array_keys($activity['users']) as $id) {
             $user = $accounts->get($id);

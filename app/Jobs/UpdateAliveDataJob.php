@@ -175,6 +175,11 @@ class UpdateAliveDataJob implements ShouldQueue
     $riskUsers = [];
     $total = count($currentNodeUserIds);
     $limit = \App\Services\ServerMachine\MachineRiskActivity::USERS;
+    if (isset($this->coreOnlineProof['bitmap']) && $total > $limit
+        && $total <= \App\Services\ServerMachine\MachineRiskNodeSync::MAX_ONLINE_USERS) {
+      // Verification happens after releasing the shared online-snapshot lock.
+      return ['users' => array_map('count', $currentOnlineIps), 'total_users' => $total, 'sampling' => 'online_bitmap_v2'];
+    }
     // Rotate the bounded slice; report order must not permanently select the same accounts.
     $offset = $total > $limit ? (intdiv((int) ($this->reportedAt ?? time()), 60) * $limit) % $total : 0;
     for ($i = 0; $i < min($total, $limit); $i++) {
