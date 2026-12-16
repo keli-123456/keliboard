@@ -27,8 +27,11 @@ class MachineRiskActivity
         if (!$machineId || !in_array($machineId, $owners, true)) return;
         $nodeSync = app(MachineRiskNodeSync::class);
         $installation = $sourceMachineId === $machineId ? $nodeSync->installation($sourceKey, $machineId) : null;
-        $verified = $installation !== null && count($owners) === 1 && !app(MachineIdentityGuard::class)->conflicted($machineId);
-        $applied = $verified ? $nodeSync->forActivity($machineId, $sourceKey, $nodeId, $at, $sample['core_online_proof'] ?? null) : null;
+        $known = $installation !== null && $identified && count($owners) === 1
+            ? app(MachineIdentityGuard::class)->knownInstallations($machineId) : null;
+        $shared = count($known ?? []) > 1;
+        $verified = $known !== null && (!$known || in_array($installation, $known, true));
+        $applied = $verified ? $nodeSync->forActivity($machineId, $sourceKey, $nodeId, $at, $sample['core_online_proof'] ?? null, $shared) : null;
         $users = [];
         foreach (array_slice((array) ($sample['users'] ?? []), 0, self::USERS, true) as $id => $count) {
             if ((int) $id > 0 && is_numeric($count) && (int) $count > 0) $users[(int) $id] = min(1000000, (int) $count);
@@ -38,8 +41,11 @@ class MachineRiskActivity
             if ($applied['users'] === []) $applied = null;
         }
         $key = $this->key($machineId, $nodeId);
-        $this->append($key, $users, $sample, $at, $now, $verified, $applied);
+        // A shared rollup can coalesce simultaneous samples. Only the scoped row can prove activity.
+        $this->append($key, $users, $sample, $at, $now, $verified && !$shared, $shared ? null : $applied);
         if ($installation !== null) {
+            if ($shared) $verified = $applied !== null;
+            $sample['incomplete_proof'] = $shared && $verified && count($applied['users']) !== count($users);
             $this->append($key . ':' . self::installationRef($machineId, $installation), $users, $sample, $at, $now, $verified, $applied);
             if ($applied !== null && $node->show === false) {
                 \App\Services\RiskCenter\ObservationDelivery::online($machineId,$nodeId,$installation,$applied,$now);
@@ -63,7 +69,7 @@ class MachineRiskActivity
                 'total_users' => max(count($users), (int) ($sample['total_users'] ?? 0)),
                 'sampling' => ($sample['sampling'] ?? null) === 'rotating_offset_v1' ? 'rotating_offset_v1' : 'bounded_report_order',
                 'capped' => (bool) ($sample['capped'] ?? false) || (int) ($sample['total_users'] ?? 0) > count($users),
-                'verified_source' => $verified, 'node_sync' => $applied];
+                'verified_source' => $verified, 'node_sync' => $applied] + (!empty($sample['incomplete_proof']) ? ['incomplete_proof' => true] : []);
             while (count($rows) > self::SAMPLES || $rows[0]['at'] < $now - 1800) {
                 $through = max($through, (int) array_shift($rows)['at']);
             }
@@ -108,7 +114,8 @@ class MachineRiskActivity
                 $samples++; $times[] = $at; $capped = $capped || (bool) ($row['capped'] ?? false);
                 $methods[$row['sampling'] ?? 'bounded_report_order'] = true;
                 if ($failureAt !== null) {
-                    if (($row['verified_source'] ?? false) !== true || ($row['capped'] ?? true) || ($row['received_at'] ?? PHP_INT_MAX) >= $failureAt) {
+                    if (($row['verified_source'] ?? false) !== true || !empty($row['incomplete_proof'])
+                        || ($row['capped'] ?? true) || ($row['received_at'] ?? PHP_INT_MAX) >= $failureAt) {
                         $actionCoverage = false;
                     } else {
                         if ($nextVerified - $at > self::MAX_ACTION_SAMPLE_AGE) $actionCoverage = false;

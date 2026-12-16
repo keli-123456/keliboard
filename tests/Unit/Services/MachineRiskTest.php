@@ -13,7 +13,9 @@ use App\Models\Server;
 use App\Models\ServerMachine;
 use App\Models\SubscriptionControlCaseReview;
 use App\Models\User;
+use App\Services\ServerMachine\MachineAddressInventory;
 use App\Services\ServerMachine\MachineEntryProbe;
+use App\Services\ServerMachine\MachineIdentityGuard;
 use App\Services\ServerMachine\MachineRiskActivity;
 use App\Services\ServerMachine\MachineRiskAnalysis;
 use App\Services\ServerMachine\MachineRiskComparison;
@@ -217,6 +219,149 @@ final class MachineRiskTest extends TestCase
             $rows = $activity->forMachine($m, $at, installationRef: MachineRiskActivity::installationRef($m, $id));
             $this->assertSame([$user], array_keys($rows['users']));
         }
+    }
+
+    private function sharedReporters(int $machineId, int $nodeId): array
+    {
+        $this->enable();
+        $this->machine->forceFill(['id' => $machineId])->save();
+        $this->node->forceFill(['id' => $nodeId, 'machine_id' => $machineId])->save();
+        $ids = [str_repeat('a', 32), str_repeat('b', 32)];
+        foreach ($ids as $id) {
+            app(MachineIdentityGuard::class)->observeInstallation($machineId, $id);
+            $this->runtimeFor($id, $nodeId);
+        }
+        self::assertTrue(app(MachineIdentityGuard::class)->conflicted($machineId));
+        return $ids;
+    }
+
+    private function runtimeFor(string $id, int $nodeId, int $ttl = 90): void
+    {
+        app(MachineAddressInventory::class)->record($this->machine, $id, [], time(), [
+            'valid_until' => time() + $ttl, 'configured_nodes' => [['id' => $nodeId, 'protocol' => 'hysteria', 'port' => 443]],
+        ]);
+    }
+
+    private function recordProof(string $id, int $at, int $user, int $revision, ?string $proofId = null): void
+    {
+        $node = (int) $this->node->id;
+        $machine = (int) $this->machine->id;
+        $proof = app(MachineRiskNodeSync::class)->capture($this->machine, $proofId ?? $id, $node,
+            'v1.' . str_repeat('c', 32) . ".$at.$revision.$node.$user", time());
+        self::assertNotNull($proof);
+        app(MachineRiskActivity::class)->record('hysteria', $node, ['users' => [$user => 1], 'core_online_proof' => $proof],
+            $at, $machine, true, "machine:$machine:$id");
+    }
+
+    public function test_shared_21_only_accepts_each_installations_own_online_proof_and_not_the_machine_rollup(): void
+    {
+        [$a, $b] = $this->sharedReporters(21, 56);
+        $at = time() - 2;
+        $activity = app(MachineRiskActivity::class);
+        foreach ([$at - 95, $at] as $when) {
+            $this->recordProof($a, $when, 11, 42);
+            $this->recordProof($b, $when, 22, 43);
+        }
+        $this->recordProof($a, $at, 33, 99);
+        foreach ([[$a, 11, 42], [$b, 22, 43]] as [$id, $user, $revision]) {
+            $sample = $activity->forMachine(21, $at + 10, failureAt: $at + 6, failureWindow: 180,
+                installationRef: MachineRiskActivity::installationRef(21, $id));
+            self::assertSame([$user], array_keys($sample['users']));
+            self::assertSame(2, $sample['sample_count']);
+            self::assertSame($revision, $sample['users'][$user]['failure_window_by_node'][56]['node_sync']['revision']);
+            self::assertTrue($sample['action_coverage']);
+        }
+        $all = $activity->forMachine(21, $at + 10, failureAt: $at + 6, failureWindow: 180);
+        self::assertFalse($all['action_coverage']);
+        self::assertNull($all['users'][11]['failure_window_by_node'][56]['node_sync']);
+        self::assertTrue(app(MachineIdentityGuard::class)->conflicted(21));
+    }
+
+    public function test_shared_21_partial_or_absent_core_proof_never_authorizes_the_whole_sample(): void
+    {
+        [$a, $b] = $this->sharedReporters(21, 56);
+        $activity = app(MachineRiskActivity::class);
+        $at = time() - 3;
+        $proof = app(MachineRiskNodeSync::class)->capture($this->machine, $a, 56,
+            'v1.' . str_repeat('c', 32) . ".$at.42.56.11", time());
+        foreach ([$a, $b] as $id) {
+            $activity->record('hysteria', 56, ['users' => [11 => 1, 12 => 1], 'core_online_proof' => $id === $a ? $proof : null],
+                $at, 21, true, "machine:21:$id");
+            $rows = $activity->forMachine(21, $at + 12, failureAt: $at + 10, failureWindow: 60,
+                installationRef: MachineRiskActivity::installationRef(21, $id));
+            self::assertFalse($rows['action_coverage']);
+            self::assertSame($id === $a ? 42 : null, $rows['users'][11]['failure_window_by_node'][56]['node_sync']['revision'] ?? null);
+            self::assertNull($rows['users'][12]['failure_window_by_node'][56]['node_sync']);
+        }
+    }
+
+    public function test_shared_22_rejects_mismatched_unknown_expired_and_ambiguous_evidence(): void
+    {
+        [$a, $b] = $this->sharedReporters(22, 55);
+        $at = time() - 20;
+        $bad = function (string $id, int $when, ?string $proofId = null): void {
+            $this->recordProof($id, $when, 11, 42, $proofId);
+            $sample = app(MachineRiskActivity::class)->forMachine(22, $when + 2, failureAt: $when + 1,
+                failureWindow: 2, installationRef: MachineRiskActivity::installationRef(22, $id));
+            self::assertNull($sample['users'][11]['failure_window_by_node'][55]['node_sync']);
+            self::assertFalse($sample['action_coverage']);
+        };
+        $bad($a, $at, $b);
+        $bad(str_repeat('d', 32), $at + 2);
+        $this->runtimeFor($a, 56);
+        $bad($a, $at + 4);
+        $this->runtimeFor($a, 55, -1);
+        $bad($a, $at + 6);
+        $this->runtimeFor($a, 55);
+        Cache::put('machine_report_overlap:22', true, 180);
+        $bad($a, $at + 8);
+    }
+
+    public function test_shared_22_controls_and_incident_recheck_use_only_the_reporting_installation(): void
+    {
+        [$a, $b] = $this->sharedReporters(22, 55);
+        $first = $this->user();
+        $second = $this->user(['email' => 'another@example.test', 'token' => 'different']);
+        $at = time() - 17;
+        $this->recordProof($a, $at, $first->id, 42);
+        $this->recordProof($b, $at, $second->id, 43);
+        $risk = app(MachineRiskEventService::class);
+        $comparison = app(MachineRiskComparison::class);
+        $revision = app(MachineRiskSettings::class)->snapshot()['revision'];
+        $ok = ['reachable', 'reachable'];
+        $bad = ['unreachable', 'unreachable'];
+        $this->report($at + 2, $ok, 0, installation: $a);
+        $this->report($at + 2, $ok, 0, installation: $b);
+        self::assertTrue($comparison->collectHealthy($this->machine, $revision));
+        self::assertFalse($comparison->collectHealthy($this->machine, $revision));
+        $controls = Cache::store('redis')->get($comparison->key($this->machine, $revision));
+        self::assertCount(2, $controls['samples']);
+        $byId = array_column($controls['samples'], 'users', 'installation_ref');
+        self::assertSame([$comparison->identity($first)], array_keys($byId[MachineRiskActivity::installationRef(22, $a)]));
+        self::assertSame([$comparison->identity($second)], array_keys($byId[MachineRiskActivity::installationRef(22, $b)]));
+
+        $this->report($at + 6, $bad, 1, installation: $a);
+        $this->report($at + 11, $bad, 2, installation: $a);
+        $this->report($at + 14, $ok, 0, installation: $b);
+        $episode = Bus::dispatched(RecordMachineRiskEventJob::class)->sole()->episode;
+        $event = $risk->persist($episode);
+        self::assertSame([$first->id], array_column($event->evidence['users'], 'user_id'));
+        self::assertSame(42, $event->evidence['users'][0]['failure_window_node_sync']['revision']);
+        $recheck = fn () => $risk->snapshotForEvent($this->machine, $event, forAction: true)['entry_probe']['status'];
+        self::assertSame('suspected_blocked', $recheck());
+        $this->runtimeFor($a, 55, -1);
+        self::assertSame('unknown', $recheck());
+        $this->runtimeFor($a, 55);
+        $key = 'machine_risk:edge:v2:' . $episode['authority_hash'] . ':' . $episode['probe_revision'] . ':' . $episode['installation_ref'];
+        $state = Cache::get($key);
+        Cache::put($key, array_replace_recursive($state, ['episode' => ['episode_key' => 'another-event']]), 180);
+        self::assertSame('unknown', $recheck());
+        Cache::put($key, $state, 180);
+        Cache::put('machine_report_overlap:22', true, 180);
+        self::assertSame('unknown', $recheck());
+        Cache::forget('machine_report_overlap:22');
+        Cache::put('machine_installations:22', [$b => time()], 180);
+        self::assertSame('unknown', $recheck());
     }
 
     public function test_installation_incident_links_only_its_observed_accounts_to_matching_subscription_receipts(): void

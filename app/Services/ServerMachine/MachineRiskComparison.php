@@ -71,17 +71,43 @@ class MachineRiskComparison
     {
         $policy = app(MachineRiskSettings::class)->snapshot();
         if (!$policy['settings']['enabled'] || $policy['revision'] !== $revision || !$machine->is_active || !config('app.key')) return false;
-        $now = time();
         $probeRevision = app(MachineEntryProbe::class)->configuration()['revision'];
-        $probe = app(MachineTelemetryService::class)->snapshot($machine)['entry_probe'];
+        $known = app(MachineIdentityGuard::class)->knownInstallations((int) $machine->id);
+        if ($known === null) return false;
+        if (!$known) {
+            $snapshot = app(MachineTelemetryService::class)->snapshot($machine);
+            return !isset($snapshot['load_status']['entry_probe_installation_id'])
+                && $this->collectProbe($machine, $revision, $probeRevision, $snapshot['entry_probe'], null);
+        }
+        $events = app(MachineRiskEventService::class);
+        $authority = $events->authority($machine);
+        $collected = false;
+        foreach ($known as $id) {
+            $ref = MachineRiskActivity::installationRef((int) $machine->id, $id);
+            $probe = $events->installationState($authority, $probeRevision, $ref)['probe'] ?? [];
+            if (count($known) > 1 && !app(MachineRiskNodeSync::class)->currentRuntime($machine, $id)) continue;
+            if ($this->collectProbe($machine, $revision, $probeRevision, $probe, $ref)) $collected = true;
+        }
+        return $collected;
+    }
+
+    private function collectProbe(ServerMachine $machine, int $revision, string $probeRevision, array $probe, ?string $ref): bool
+    {
+        $now = time();
         $at = $probe['checked_at'] ?? null;
         if (($probe['status'] ?? null) !== 'reachable' || !is_int($at) || $at > $now || $at < $now - 120
             || ($probe['valid_until'] ?? 0) < $now || ($probe['reachable_targets'] ?? 0) < 1
             || $probeRevision !== app(MachineEntryProbe::class)->configuration()['revision']) return false;
         $key = $this->key($machine, $revision, $probeRevision);
         $state = (array) Cache::store('redis')->get($key, []);
-        if ($at < (int) ($state['last_probe_at'] ?? 0) + self::CONTROL_INTERVAL) return false;
-        $activity = app(MachineRiskActivity::class)->forMachine((int) $machine->id, $at, 120);
+        $last = $ref === null ? ($state['last_probe_at'] ?? 0) : 0;
+        if ($ref !== null) {
+            foreach ($state['samples'] ?? [] as $row) {
+                if (($row['installation_ref'] ?? null) === $ref) $last = max($last, $row['probe_checked_at']);
+            }
+        }
+        if ($at < (int) $last + self::CONTROL_INTERVAL) return false;
+        $activity = app(MachineRiskActivity::class)->forMachine((int) $machine->id, $at, 120, installationRef: $ref);
         if ($activity['sample_count'] < 1) return false;
         $epochs = []; $eligible = 0;
         $accounts = User::query()->whereIn('id', array_keys($activity['users']))
@@ -97,7 +123,7 @@ class MachineRiskComparison
             if (count($epochs) < self::CONTROL_USERS) $epochs[$this->identity($user)] = true;
         }
         $rows = array_values(array_filter((array) ($state['samples'] ?? []), fn($r) => ($r['collected_at'] ?? 0) >= $now - self::CONTROL_SECONDS));
-        $rows[] = ['probe_checked_at' => $at, 'collected_at' => $now, 'first_sample_at' => $activity['first_sample_at'],
+        $rows[] = ['installation_ref' => $ref, 'probe_checked_at' => $at, 'collected_at' => $now, 'first_sample_at' => $activity['first_sample_at'],
             'last_sample_at' => $activity['last_sample_at'], 'sample_count' => $activity['sample_count'], 'users' => $epochs,
             'capped' => $activity['capped'] || $eligible > count($epochs)];
         $rows = array_slice($rows, -self::CONTROL_SAMPLES);
@@ -132,6 +158,7 @@ class MachineRiskComparison
                 if (($row['collected_at'] ?? PHP_INT_MAX) > $at || ($row['probe_checked_at'] ?? 0) > $at
                     || ($row['probe_checked_at'] ?? 0) < $at - self::CONTROL_SECONDS) continue;
                 if ((int) $control->id === (int) $machine->id) {
+                    if (($row['installation_ref'] ?? null) !== ($episode['installation_ref'] ?? null)) continue;
                     if ($row['probe_checked_at'] > $at - 300) continue;
                     $same[] = $row;
                 } elseif ($row['probe_checked_at'] >= $at - 300) {

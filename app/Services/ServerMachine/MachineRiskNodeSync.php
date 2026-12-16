@@ -37,14 +37,26 @@ final class MachineRiskNodeSync
         return $source !== null && str_starts_with($source, $prefix) ? NodeReportSource::installation(substr($source, strlen($prefix))) : null;
     }
 
-    public function forActivity(int $machine, string $source, int $node, int $at, mixed $proof): ?array
+    /** The inventory is scoped to the current machine credential, unlike the machine-wide status. */
+    public function currentRuntime(ServerMachine $machine, string $installation, ?int $node = null): bool
     {
+        $row = app(MachineAddressInventory::class)->snapshots([$machine])[$machine->id][$installation] ?? null;
+        $runtime = $row['runtime'] ?? [];
+        $nodes = $runtime['configured_nodes'] ?? [];
+        return ($row['installation_id'] ?? null) === $installation && ($runtime['valid_until'] ?? 0) >= time()
+            && is_array($nodes) && $nodes !== [] && ($node === null || in_array($node, array_column($nodes, 'id'), true));
+    }
+
+    public function forActivity(int $machine, string $source, int $node, int $at, mixed $proof, bool $shared = false): ?array
+    {
+        $installation = $this->installation($source, $machine);
         if (!is_array($proof) || ($proof['source'] ?? null) !== $source || ($proof['node_id'] ?? null) !== $node
-            || $this->installation($source, $machine) === null || !self::validReceipt($proof, $at)
+            || $installation === null || !self::validReceipt($proof, $at)
             || !is_array($proof['users'] ?? null) || count($proof['users']) > MachineRiskActivity::USERS) return null;
         $owner = ServerMachine::query()->find($machine, ['id', 'token', 'is_active']);
         if (!$owner || !$owner->is_active || !config('app.key')
             || !hash_equals((string) ($proof['authority'] ?? ''), app(MachineRiskEventService::class)->authority($owner))) return null;
+        if ($shared && !$this->currentRuntime($owner, $installation, $node)) return null;
         return array_intersect_key($proof, array_flip(['revision', 'sampled_at', 'run_id', 'users']));
     }
 

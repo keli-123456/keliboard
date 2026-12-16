@@ -346,10 +346,8 @@ final class MachineRiskCredentialActions
         $now = time();
         if (!$this->withinFreshWindow($event)) return false;
         $machine = ServerMachine::query()->lockForUpdate()->find($event->machine_id);
-        if (!$machine || !$machine->is_active || !config('app.key') || app(MachineIdentityGuard::class)->conflicted((int) $machine->id)
-            || !hash_equals($event->authority_hash, app(MachineRiskEventService::class)->authority($machine))
-            || $event->probe_revision !== app(MachineEntryProbe::class)->configuration()['revision']) return false;
-        $probe = app(MachineRiskEventService::class)->snapshotForEvent($machine, $event)['entry_probe'];
+        if (!$machine || !config('app.key')) return false;
+        $probe = app(MachineRiskEventService::class)->snapshotForEvent($machine, $event, forAction: true)['entry_probe'];
         return $probe['status'] === 'suspected_blocked' && is_int($probe['checked_at']) && $probe['checked_at'] <= $now
             && $probe['checked_at'] >= $event->detected_at && ($probe['valid_until'] ?? 0) >= $now && $probe['unknown_targets'] === 0;
     }

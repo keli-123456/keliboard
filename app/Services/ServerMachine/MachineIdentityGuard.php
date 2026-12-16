@@ -80,6 +80,20 @@ class MachineIdentityGuard
             || Cache::has('machine_report_overlap:' . $machineId);
     }
 
+    /** A known set of distinct installations is not the same as an ambiguous overlap. */
+    public function knownInstallations(int $machineId): ?array
+    {
+        $key = 'machine_installations:' . $machineId;
+        $overlap = 'machine_report_overlap:' . $machineId;
+        $cache = Cache::many([$key, $overlap]);
+        if (isset($cache[$overlap])) return null;
+        $rows = $this->fresh((array) ($cache[$key] ?? []));
+        foreach ($rows as $id => $at) {
+            if (!NodeReportSource::installation($id) || !is_int($at) || $at > time()) return null;
+        }
+        return array_keys($rows);
+    }
+
     public function conflicts(array $machineIds): array
     {
         if (!$machineIds) return [];

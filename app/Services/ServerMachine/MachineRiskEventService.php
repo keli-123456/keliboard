@@ -150,7 +150,12 @@ class MachineRiskEventService
         return $result;
     }
 
-    public function snapshotForEvent(ServerMachine $machine, MachineRiskEvent $event): array
+    public function installationState(string $authority, string $revision, string $ref): array
+    {
+        return (array) Cache::get("machine_risk:edge:v2:$authority:$revision:$ref", []);
+    }
+
+    public function snapshotForEvent(ServerMachine $machine, MachineRiskEvent $event, bool $forAction = false): array
     {
         $unknown = ['entry_probe' => ['status' => 'unknown', 'checked_at' => null, 'valid_until' => null],
             'load_status' => [], 'telemetry' => ['received_at' => null, 'state' => 'never']];
@@ -163,8 +168,16 @@ class MachineRiskEventService
             return isset($snapshot['load_status']['entry_probe_installation_id']) ? $unknown : $snapshot;
         }
         if (!is_string($ref) || !preg_match('/^[a-f0-9]{64}$/D', $ref)) return $unknown;
-        $state = Cache::get('machine_risk:edge:v2:' . $event->authority_hash . ':' . $event->probe_revision . ':' . $ref);
+        $state = $this->installationState($event->authority_hash, $event->probe_revision, $ref);
         if (($state['probe']['valid_until'] ?? 0) < time()) return $unknown;
+        if ($forAction) {
+            if (($state['episode']['episode_key'] ?? null) !== $event->episode_key) return $unknown;
+            $known = app(MachineIdentityGuard::class)->knownInstallations((int) $machine->id);
+            if (!$known) return $unknown;
+            $matches = array_filter($known, fn ($id) => hash_equals($ref, MachineRiskActivity::installationRef((int) $machine->id, $id)));
+            if (count($matches) !== 1 || (count($known) > 1
+                && !app(MachineRiskNodeSync::class)->currentRuntime($machine, reset($matches)))) return $unknown;
+        }
         $age = time() - $state['received_at'];
         return ['entry_probe' => $state['probe'], 'load_status' => $state['resources'],
             'telemetry' => ['received_at' => $state['received_at'], 'state' => $age <= 90 ? 'fresh' : ($age <= 300 ? 'delayed' : 'stale')]];
