@@ -182,8 +182,13 @@ class MachineController extends Controller
             $probe->configuration((bool) $machine->is_active), $machine, $installation);
         if ($installation !== null && $machine->is_active) {
             $now = now()->timestamp;
+            $cores = data_get($payload, 'system.cpu_cores');
             $runtime = ['cpu' => isset($payload['cpu']) ? (float) $payload['cpu'] : null,
+                'cpu_cores' => is_int($cores) && $cores > 0 ? $cores : null,
                 'memory_used' => isset($payload['mem']['used']) ? (int) $payload['mem']['used'] : null,
+                'memory_total' => isset($payload['mem']['total']) ? (int) $payload['mem']['total'] : null,
+                'disk_used' => isset($payload['disk']['used']) ? (int) $payload['disk']['used'] : null,
+                'disk_total' => isset($payload['disk']['total']) ? (int) $payload['disk']['total'] : null,
                 'version' => $this->statusString($payload['version'] ?? null, 80) ?: null,
                 'valid_until' => $now + \App\Services\UserOnlineService::nodeDataExpirySeconds()]
                 + app(\App\Services\ServerMachine\MachineInstanceRuntime::class)->normalize($payload);

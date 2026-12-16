@@ -2444,6 +2444,9 @@ final class ServerMachineControllerTest extends TestCase
         $headers = fn ($id) => ['HTTP_X_KELI_INSTANCE_ID' => $id];
         $status = fn ($id, $cpu) => $controller->status(Request::create('/', 'POST', [
             'machine_id' => $machine->id, 'token' => $machine->token, 'status' => ['cpu' => $cpu,
+                'system' => $id === $a ? ['cpu_cores' => 4] : [],
+                'mem' => ['total' => $id === $a ? 8192 : 4096, 'used' => $id === $a ? 0 : 2048],
+                'disk' => ['total' => $id === $a ? 65536 : 32768, 'used' => 1024],
                 'net' => ['rx_rate' => $cpu * 100, 'tx_rate' => 0, 'rx_bytes' => $cpu * 10000, 'tx_bytes' => 0, 'not_a_rate' => 'discard'],
                 'version' => 'v0.1.384', 'ip' => ['public_ipv4' => $id === $a ? '1.1.1.1' : '8.8.8.8']],
         ], [], [], $headers($id)))->getData(true);
@@ -2455,6 +2458,15 @@ final class ServerMachineControllerTest extends TestCase
         $this->assertTrue($shared['entry_probe']['enabled']);
         $admin = new \App\Http\Controllers\V2\Admin\Server\MachineController();
         $list = collect($admin->fetch(Request::create('/'))->getData(true)['data'])->firstWhere('id', $machine->id);
+        $this->assertSame(4, $before['system']['cpu_cores']);
+        $instances = array_column($list['address_sources'], 'runtime', 'installation_id');
+        $this->assertSame(4, $instances[$a]['cpu_cores']);
+        $this->assertNull($instances[$b]['cpu_cores']);
+        $this->assertSame(0, $instances[$a]['memory_used']);
+        $this->assertSame(8192, $instances[$a]['memory_total']);
+        $this->assertSame(4096, $instances[$b]['memory_total']);
+        $this->assertSame(1024, $instances[$b]['disk_used']);
+        $this->assertSame(32768, $instances[$b]['disk_total']);
         $this->assertEquals(1200, $list['address_rates'][$a]['rx']);
         $this->assertArrayNotHasKey('address_billing', $list);
         foreach ($list['address_sources'] as $source) $this->assertArrayNotHasKey('billing', $source);

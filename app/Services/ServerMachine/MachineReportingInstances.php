@@ -68,11 +68,18 @@ class MachineReportingInstances
                 if ($id !== null && $reporter) {
                     if ($reporter['status_fresh']) $source['runtime'] = [
                         'cpu' => $reporter['cpu'] ?? null, 'memory_used' => $reporter['memory_used'] ?? null,
+                        'memory_total' => $reporter['memory_total'] ?? null,
                         'valid_until' => $reporter['last_status_at'] + $ttl,
                     ];
                 }
                 if (isset($group['runtime']['valid_until']) && $group['runtime']['valid_until'] >= ($source['runtime']['valid_until'] ?? 0)) {
                     $source['runtime'] = $group['runtime'];
+                } elseif ($id !== null && ($group['runtime']['valid_until'] ?? 0) > time()) {
+                    // A newer node sample only carries CPU load and memory, not the full Agent status.
+                    $source['runtime'] += array_intersect_key($group['runtime'], array_flip([
+                        'version', 'cpu_cores', 'disk_used', 'disk_total',
+                    ]));
+                    $source['runtime']['details_valid_until'] = $group['runtime']['valid_until'];
                 }
                 $ips = array_column($group['ips'], 'ip');
                 foreach (array_reverse($group['changes']) as $change) {

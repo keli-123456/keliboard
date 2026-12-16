@@ -173,6 +173,32 @@ final class NodeInstancesTest extends TestCase
         $machine->token = 'rotated';
         $this->assertSame([], $view->snapshots([$machine])[$machine->id]);
     }
+    public function test_newer_node_sample_preserves_only_fresh_details_of_the_same_installation(): void
+    {
+        $now = time();
+        $a = str_repeat('a', 32);
+        $b = str_repeat('b', 32);
+        $runtime = ['cpu' => 10, 'cpu_cores' => 4, 'memory_total' => 8192, 'memory_used' => 128,
+            'disk_total' => 65536, 'disk_used' => 2048, 'version' => 'v0.1.396', 'valid_until' => $now + 5];
+        $groups = [
+            ['installation_id' => $a, 'ips' => [], 'changes' => [], 'runtime' => $runtime],
+            ['installation_id' => $b, 'ips' => [], 'changes' => [], 'runtime' => ['valid_until' => $now - 1] + $runtime],
+        ];
+        $report = ['cpu' => 0, 'memory_used' => 512, 'memory_total' => 4096, 'last_status_at' => $now, 'status_fresh' => true];
+        $sources = app(\App\Services\ServerMachine\MachineReportingInstances::class)->listSources(
+            [21 => $groups], [21 => [['installation_id' => $a] + $report, ['installation_id' => $b] + $report]]
+        )[21];
+        $this->assertSame(0, $sources[0]['runtime']['cpu']);
+        $this->assertSame(512, $sources[0]['runtime']['memory_used']);
+        $this->assertSame(4096, $sources[0]['runtime']['memory_total']);
+        $this->assertSame(4, $sources[0]['runtime']['cpu_cores']);
+        $this->assertSame(65536, $sources[0]['runtime']['disk_total']);
+        $this->assertSame('v0.1.396', $sources[0]['runtime']['version']);
+        $this->assertSame($now + 5, $sources[0]['runtime']['details_valid_until']);
+        $this->assertArrayNotHasKey('cpu_cores', $sources[1]['runtime']);
+        $this->assertArrayNotHasKey('version', $sources[1]['runtime']);
+    }
+
     public function test_machine_list_and_insight_keep_agent_identities_and_ip_history_without_reading_billing(): void
     {
         (require base_path('database/migrations/2026_11_04_000002_add_traffic_batch_reporters.php'))->up();
