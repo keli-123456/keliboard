@@ -88,6 +88,72 @@ trait TestsProvisionLimits
         $this->assertSame(7, app(MachineProvisionLimits::class)->settings($account)['daily_limit']);
     }
 
+    public function test_capacity_review_of_confirmed_cleanup_does_not_consume_the_only_lane(): void
+    {
+        $run = $this->cleanupConfirmed($this->cleanupStarted());
+        $this->runtimeSchema(); $this->runner()->enroll($run['id']); $this->stopRuntime($run);
+        $attempt = MachineFailoverAttempt::sole();
+        $account = \App\Models\MachineCloudAccount::findOrFail($attempt->account_id);
+        $limits = app(MachineProvisionLimits::class);
+        $before = $limits->assertAvailable($account);
+        \App\Services\ServerMachine\Cloud\MachineFailoverBudget::releaseAttempt($attempt, $this->task());
+        self::assertSame('cleaned', $attempt->fresh()->status);
+        // Older reviews (e.g. 938cc756) changed cleaned to released, keeping the sealed journal.
+        $attempt->fill(['status' => 'released'])->save();
+        $service = \App\Models\MachineFailoverExecution::findOrFail($run['id'])->service_id;
+        $retry = app(\App\Services\ServerMachine\Cloud\MachineCandidateRetry::class);
+        $retry->assertCleanupClear($service);
+        self::assertSame('confirmed', $retry->originalDelete($attempt, $this->task())['state']);
+        $this->code('candidate_cleanup_unconfirmed', fn () => $retry->confirmed($attempt, $this->task()));
+        self::assertSame($before, $limits->assertAvailable($account));
+        self::assertSame(0, $before['active']);
+        self::assertNotContains($this->task()->external_id, $before['external_ids']);
+        self::assertSame(1, $this->candidateDeletes);
+        self::assertCount(1, $this->posts);
+        $payload = $attempt->payload;
+        array_pop($payload['candidate_retry']['absent_at']);
+        $attempt->fill(['payload' => $payload])->save();
+        $this->code('candidate_cleanup_unconfirmed', fn () => $retry->assertCleanupClear($service));
+        $this->expectExceptionMessage('candidate_cleanup_unconfirmed');
+        $limits->assertAvailable($account);
+    }
+
+    public function test_capacity_periodic_readiness_recovers_without_cloud_calls_or_reusing_a_stale_snapshot(): void
+    {
+        $f = $this->fixtures[0];
+        $read = fn () => app(\App\Services\ServerMachine\Cloud\MachineFailoverReadiness::class)->policy($f['policy']);
+        $account = $f['accounts'][0];
+        $account->fill(['provision_limits' => ['max_instances'=>1]])->save();
+        // The second credential is still usable.
+        self::assertNull($read());
+        $f['accounts'][1]->fill(['group_id' => null, 'group_revision'=>2])->save();
+        self::assertSame('credential_capacity_full', $read());
+        $account->fill(['provision_limits' => ['max_instances'=>2]])->save();
+        self::assertNull($read());
+        $run = $this->cleanupStarted();
+        self::assertSame('capacity_busy', $read());
+        $this->cleanupConfirmed($run);
+        self::assertNull($read());
+        self::assertCount(1, $this->posts);
+        self::assertSame(1, $this->candidateDeletes);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
+    public function test_capacity_counts_a_linked_task_and_reservation_once_until_both_finish(): void
+    {
+        $this->advance($this->start());
+        $attempt = MachineFailoverAttempt::sole();
+        $account = \App\Models\MachineCloudAccount::findOrFail($attempt->account_id);
+        $usage = fn () => app(MachineProvisionLimits::class)->usage($account);
+        self::assertSame(1, $usage()['active']);
+        $this->task()->fill(['status' => 'cancelled'])->save();
+        self::assertSame(1, $usage()['active']);
+        $attempt->fill(['status' => 'released'])->save();
+        self::assertSame(0, $usage()['active']);
+        // Releasing the lane does not prove a paid instance was removed.
+        self::assertContains($this->task()->external_id, $usage()['external_ids']);
+    }
+
     public function test_capacity_unconfirmed_cleanup_cannot_release_a_reservation(): void
     {
         $run = $this->cleanupStarted(); $run = $this->cleanupConfirmed($run);

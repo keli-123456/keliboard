@@ -219,6 +219,61 @@ class MachineFailoverServicesTest extends TestCase
         $this->untouched();
     }
 
+    public function test_lost_scan_enqueue_reply_releases_only_its_ticket_and_other_services_still_run(): void
+    {
+        (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+        (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
+        $auto = app(MachineFailoverServiceAuto::class);
+        $auto->initialize($this->service['id'], 1, $this->admin->id);
+        $other = $this->registry->save(['name' => 'Second service'], $this->admin->id);
+        $ids = [$this->service['id'], $other['id']];
+        $rows = fn () => DB::table($auto::TABLE)->whereIn('service_id', $ids);
+        $rows()->update(['enabled' => true, 'generation' => 3, 'next_check_at' => 1, 'last_checked_at' => 10,
+            'check_interval_seconds' => 60]);
+        $jobs = [];
+        $bus = Bus::getFacadeRoot();
+        $handler = \Mockery::mock(\Illuminate\Contracts\Debug\ExceptionHandler::class);
+        $handler->shouldReceive('report')->once()->with(\Mockery::type(\RuntimeException::class));
+        app()->instance(\Illuminate\Contracts\Debug\ExceptionHandler::class, $handler);
+        $dispatcher = \Mockery::mock(\Illuminate\Contracts\Bus\Dispatcher::class);
+        $dispatcher->shouldReceive('dispatch')->twice()->andReturnUsing(function ($job) use (&$jobs) {
+            $jobs[] = $job;
+            if (count($jobs) === 1) throw new \RuntimeException('simulated enqueue reply lost');
+        });
+        Bus::swap($dispatcher);
+        try { $auto->schedule(); } finally { Bus::swap($bus); }
+        $first = $rows()->where('service_id', $ids[0])->first();
+        self::assertSame('scan_enqueue_failed', $first->blocker);
+        self::assertNull($first->scan_ticket);
+        self::assertNull($first->scan_due_at);
+        self::assertSame(10, $first->last_checked_at);
+        self::assertLessThanOrEqual(now()->timestamp + 5, $first->next_check_at);
+        self::assertSame($jobs[1]->ticket, $rows()->where('service_id', $ids[1])->value('scan_ticket'));
+        $rows()->where('service_id', $ids[0])->update(['next_check_at' => 1]);
+        $auto->schedule();
+        $retry = Bus::dispatched(\App\Jobs\MachineFailoverServiceAutoCheckJob::class)->sole();
+        self::assertNotSame($jobs[0]->ticket, $retry->ticket);
+        $jobs[0]->handle($auto);
+        self::assertSame($retry->ticket, $rows()->where('service_id', $ids[0])->value('scan_ticket'));
+        $rows()->where('service_id', $ids[0])->update(['enabled' => false, 'generation' => 4, 'scan_ticket' => null]);
+        $retry->handle($auto);
+        self::assertSame(10, $rows()->where('service_id', $ids[0])->value('last_checked_at'));
+        Http::assertNothingSent();
+    }
+
+    public function test_readiness_distinguishes_capacity_contention_from_lost_heartbeat_and_unknown_cleanup(): void
+    {
+        $scan = ['enabled'=>true,'last_checked_at'=>55,'next_check_at'=>115,'blocker'=>'capacity_busy'];
+        $view = fn (array $attrs = [], bool $alive = true, int $now = 65) =>
+            MachineFailoverServiceAuto::readiness($attrs + $scan, $alive, $now);
+        self::assertSame('waiting', $view()['state']);
+        self::assertSame('runner_disabled', $view([],false)['reason']);
+        self::assertSame('scan_overdue', $view([],true,305)['reason']);
+        self::assertSame('attention', $view(['blocker'=>'candidate_cleanup_unconfirmed'])['state']);
+        self::assertSame('checked', $view(['blocker'=>null])['state']);
+        self::assertSame('off', $view(['enabled'=>false],false)['state']);
+    }
+
     public function test_dns_wait_never_hides_another_members_intervention_reason(): void
     {
         $display = new \ReflectionMethod(MachineFailoverServiceAuto::class, 'preferIssue');

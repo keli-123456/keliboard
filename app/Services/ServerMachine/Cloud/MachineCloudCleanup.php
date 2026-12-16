@@ -64,6 +64,29 @@ final class MachineCloudCleanup
             });
         }));
     }
+    // Only the second successful absence observation writes the terminal event.
+    // Reappearance clears missing_at and invalidates earlier events.
+    public static function confirmedMissing(\Illuminate\Support\Collection $resources): array
+    {
+        $missing = $resources->filter(fn ($row) => in_array($row->cleanup_state, ['missing', 'archived'], true)
+            && !$row->active_task_id && is_int($row->cleanup_meta['missing_at'] ?? null)
+            && is_int($row->cleanup_meta['missing_revision'] ?? null));
+        if ($missing->isEmpty() || !Schema::hasTable(self::EVENTS)) return [];
+        $closed = $first = [];
+        foreach (DB::table(self::EVENTS)->whereIn('resource_id', $missing->keys())
+            ->whereIn('action', ['first_absence','missing','archived'])->orderBy('id')->get() as $event) {
+            $r = $missing->get($event->resource_id);
+            if (!$r || (int) $event->account_id !== $r->account_id
+                || $event->provider !== $r->provider || $event->external_id !== $r->external_id) continue;
+            if ($event->action === 'first_absence' && (int) $event->created_at === $r->cleanup_meta['missing_at'])
+                $first[$r->id] = true;
+            if (isset($first[$r->id]) && $event->action === $r->cleanup_state
+                && $event->created_at >= $r->cleanup_meta['missing_at'] + 3600 && $event->created_at <= now()->timestamp)
+                $closed[$r->id] = $r;
+        }
+        return $closed;
+    }
+
 
     // Called under the inventory identity lock. A positive read invalidates absence, never a delete intent.
     public static function seen(Resource $r): void

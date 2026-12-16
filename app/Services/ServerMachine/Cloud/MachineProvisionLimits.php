@@ -6,13 +6,14 @@ use App\Models\MachineCloudResource as Resource;
 use App\Models\MachineCloudTask;
 use App\Models\MachineFailoverAttempt as Attempt;
 use App\Models\MachineFailoverPolicy as Policy;
+use App\Models\MachineFailoverExecution;
+use App\Models\MachineFailoverExecutionMember;
 use App\Models\MachineProvisionTask as Task;
 use Illuminate\Support\Facades\Schema;
 
 class MachineProvisionLimits
 {
     public const DEFAULTS = ['max_instances' => 0, 'max_parallel' => 1, 'daily_limit' => 0];
-    private const FINISHED = ['rejected', 'failed', 'cancelled', 'completed', 'retained', 'released', 'cleaned'];
 
     public static function normalize(mixed $input): array
     {
@@ -85,33 +86,67 @@ class MachineProvisionLimits
     {
         $ids = app(MachineCloudCredentialHealth::class)->sameAccountIds($account);
         $history = Task::query()->whereIn('account_id', $ids)->when($exceptTask, fn ($q) => $q->where('id', '!=', $exceptTask));
-        $resources = Resource::inventoryQuery()->whereIn('account_id', $ids)->pluck('external_id')->map(fn ($id) => (string) $id)->all();
+        $inventory = Resource::query()->whereIn('account_id', $ids)->get()->keyBy('id');
+        $absent = MachineCloudCleanup::confirmedMissing($inventory);
+        $resources = [];
         $active = 0; $reserved = 0; $tasks = (clone $history)->get();
         $attempts = Schema::hasTable('v2_machine_failover_attempt')
             ? Attempt::query()->whereIn('task_id', $tasks->pluck('id'))->get()->keyBy('task_id') : collect();
+        $cleared = [];
+        foreach ($absent as $resource) {
+            $cleared[$resource->account_id][$resource->external_id] = $resource;
+        }
+        $retry = app(MachineCandidateRetry::class);
         foreach ($tasks as $task) {
             $attempt = $attempts->get($task->id);
             if (!$attempt && $task->status === 'failed' && $task->reason === 'candidate_ipv4_unreachable') {
-                app(MachineCandidateRetry::class)->confirmedChild($task);
+                $retry->confirmedChild($task);
                 continue;
             }
-            if ($attempt?->status === 'cleaned') {
+            if ($attempt?->status === 'cleaned' || ($attempt?->status === 'released'
+                && ($retry->pending($attempt) || $task->reason === 'candidate_ipv4_unreachable'))) {
                 // A terminal status alone cannot release capacity: verify the sealed two-read cleanup proof.
-                app(MachineCandidateRetry::class)->confirmed($attempt, $task);
+                $retry->closedCleanup($attempt, $task);
                 continue;
             }
             $failure = $task->evidence['credential_failure'] ?? [];
             $rejected = $task->status === 'failed' && $task->bootstrap_state === null
                 && in_array($task->evidence['credential_failure_operation'] ?? null, ['create', 'preflight'], true)
                 && ($failure['outcome'] ?? null) === 'rejected' && ($failure['requires_review'] ?? true) === false;
+            if ($attempt?->status === 'released' && $task->reason === 'stopped_candidate_absent') {
+                $step = MachineFailoverExecutionMember::find($attempt->execution_member_id);
+                $run = $step ? MachineFailoverExecution::find($step->execution_id) : null;
+                if (!$run || !MachineFailoverStoppedCandidateCleanup::confirmedRelease($run, $step, $attempt, $task, now()->timestamp))
+                    throw new CloudException('candidate_cleanup_unconfirmed');
+                continue;
+            }
+            if ((isset($task->evidence['absent_grant']) || $task->reason === 'external_absence_confirmed')
+                && in_array($task->status, ['accepted','cancelled'], true)
+                && ($resourceId = MachineFailoverDeletedPair::absentResource($task, $attempt)) !== null) {
+                $absent[$resourceId] = true;
+                continue;
+            }
+            $missing = $cleared[$task->account_id][$task->external_id] ?? null;
+            if ($missing && in_array($task->status, ['accepted','failed','cancelled'], true)
+                && (!$attempt || (in_array($attempt->status, Attempt::TERMINAL, true) && !$retry->pending($attempt)))
+                && $missing->cleanup_meta['missing_revision'] === $task->account_revision
+                && $missing->provider_created_at && $missing->provider_created_at === $task->provider_created_at
+                && $missing->installation_id === $task->installation_id) continue;
             $uncertain = $task->dispatched_at && !$task->external_id && !$rejected;
-            if (!in_array($task->status, ['accepted', 'failed', 'cancelled'], true) || $uncertain
-                || ($attempt && app(MachineCandidateRetry::class)->pending($attempt))) $active++;
+            // A linked reservation and its task share one lane. Neither may
+            // silently free it while the other is still active.
+            $held = $attempt && (!in_array($attempt->status, Attempt::TERMINAL, true) || $retry->pending($attempt));
+            if (!in_array($task->status, ['accepted', 'failed', 'cancelled'], true) || $uncertain || $held) $active++;
             if ($task->external_id) $resources[] = (string) $task->external_id;
-            elseif (!in_array($task->status, ['failed', 'cancelled'], true) || $uncertain) $reserved++;
+            elseif (!in_array($task->status, ['failed', 'cancelled'], true) || $uncertain || $held) $reserved++;
+        }
+        foreach ($inventory as $resource) {
+            if (!$resource->cleanup_archived_at && !isset($absent[$resource->id])) $resources[] = (string) $resource->external_id;
         }
         if (Schema::hasTable('v2_machine_failover_attempt')) {
-            $unbound = Attempt::query()->whereIn('account_id', $ids)->whereNull('task_id')->whereNotIn('status', self::FINISHED)
+            $unbound = Attempt::query()->whereIn('account_id', $ids)->whereNotIn('status', Attempt::TERMINAL)
+                ->where(fn ($q) => $q->whereNull('task_id')->orWhereNotIn('task_id',
+                    Task::query()->whereIn('account_id', $ids)->select('id')))
                 ->when($exceptAttempt, fn ($q) => $q->where('id', '!=', $exceptAttempt))->count();
             $active += $unbound; $reserved += $unbound;
         }

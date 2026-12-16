@@ -113,11 +113,23 @@ class MachineFailoverServiceRegistry
             ->whereIn('service_id', $services->modelKeys())->get()->keyBy('service_id') : collect();
         $now = now()->timestamp;
         $samples = $timing ? $this->monitorSamples($auto->where('enabled', true)->keys()->all()) : [];
-        $result['services'] = $services->map(function ($service) use ($auto, $timing, $monitorService, $activity, $samples, $now, $managed, $slots, $reviews) {
+        $consumer = false;
+        if ($auto->contains(fn ($row) => $row->enabled)) {
+            try {
+                MachineFailoverOperatorPermit::requireEnabled();
+                MachineFailoverOperatorPermit::requireConsumer();
+                $consumer = true;
+            } catch (CloudException) {
+                // A missing heartbeat is independent of the last successful collection.
+            }
+        }
+        $result['services'] = $services->map(function ($service) use ($auto, $timing, $monitorService, $activity, $samples, $now, $consumer, $managed, $slots, $reviews) {
             $scan = $auto->get($service->id);
             $automatic = MachineFailoverServiceAuto::present($scan, $timing);
+            $automatic['readiness'] = MachineFailoverServiceAuto::readiness($automatic, $consumer, $now);
             $diagnose = $automatic['enabled'] && $scan->service_revision === $service->revision
-                && in_array($automatic['blocker'], ['credential_group_exhausted', 'waiting_for_credential'], true);
+                && in_array($automatic['blocker'], ['credential_group_exhausted', 'waiting_for_credential', 'credential_cooldown', 'capacity_busy',
+                    'credential_capacity_full', 'candidate_cleanup_unconfirmed', 'daily_budget', 'readiness_unconfirmed', 'template_unavailable'], true);
             $view = $this->present($service, $timing && $service->id === $monitorService, $diagnose, $managed->has($service->id));
             $interrupted = false;
             foreach ($view['members'] as $i => $member) {
@@ -218,9 +230,10 @@ class MachineFailoverServiceRegistry
         $idleBatch = ($building || ($managedDns && $dnsCount === 1)) && !$firstIds
             && !array_column($service->pending_members ?? [], 'retry_after_task') && $paused->isEmpty()
             && !in_array(false,array_column($building,'first_template_editable'),true);
+        $readiness = $monitor && $diagnoseCredentials ? app(MachineFailoverReadiness::class) : null;
         return $view + ['simulation_only' => true, 'execution_enabled' => false, 'dns_cutover' => false,
             'dns_sets_count' => $dnsCount ?? 0,
-            'members' => $members->map(function ($member) use ($policies, $managed, $registered, $monitor, $interval, $diagnoseCredentials, $paused, $building, $idleBatch, $legacy) {
+            'members' => $members->map(function ($member) use ($readiness, $policies, $managed, $registered, $monitor, $interval, $diagnoseCredentials, $paused, $building, $idleBatch, $legacy) {
                 $policy = $policies->get($member->policy_id);
                 $current = $policy?->revision === $member->policy_revision;
                 $sources = $registered->get($member->policy_id, collect());
@@ -253,6 +266,8 @@ class MachineFailoverServiceRegistry
                     && $member->enabled && !$member->auto_task_id && !$member->credential_wait_task_id)
                     $state['switch_template_available'] = true;
                 if (isset($binding?->verification['binding_dns']['rebind'])) $state = ['binding_state'=>'first_dns'];
+                if ($readiness && $current && $member->enabled && !$member->auto_task_id && !$binding && !$state)
+                    $state['readiness_issue'] = $readiness->policy($policy);
                 return $member->toArray() + $state + ($binding ? ['binding_state' => $binding->status,
                     'binding_dns' => $binding->verification['binding_dns']['preview'] ?? null] : [])
                     + ['policy_name' => $policy?->name, 'policy_current' => $current,

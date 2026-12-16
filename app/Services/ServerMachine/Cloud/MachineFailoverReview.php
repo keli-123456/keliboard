@@ -170,7 +170,7 @@ class MachineFailoverReview
                                     'admin_id' => $admin, 'request_key' => hash('sha256', $key . ':unreserved'), 'amount_cents' => 0,
                                     'proof_kind' => $proof, 'proof_hash' => $this->hash([$checkId, $check->context_hash, $check->payload]),
                                     'payload' => ['review_check_id' => $checkId, 'checked_at' => $check->checked_at, 'valid_until' => $check->valid_until]]);
-                                $attempt->fill(['status' => 'released'])->save();
+                                MachineFailoverBudget::releaseAttempt($attempt, $task);
                                 if ($task && !in_array($task->status, Task::TERMINAL, true)) {
                                     $task->fill(['status' => 'cancelled', 'reason' => 'review_hold', 'finished_at' => time()])->save();
                                     DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $task->id, 'state' => 'cancelled', 'reason' => 'review_hold', 'created_at' => time()]);

@@ -33,6 +33,7 @@ final class MachineFailoverPlannedReplacement
         $active = Instance::query()->useWritePdo()->where('active_policy_id', $policy->id)->first();
         if (!$active || $active->policy_revision !== $policy->revision) throw new CloudException('source_ownership_unverified');
         $owner = app(MachineNativeDnsAdmission::class)->sourcePin($policy, $active);
+        $now = now()->timestamp;
         if ($active->status === 'absent') {
             $closed = MachineFailoverDeletedPair::absentReceipt(Task::query()->findOrFail($active->task_id), $owner);
             if ($closed->service_id !== $snapshot['service']['id'] || ($closed->closure_receipt['member_id'] ?? null) !== $memberId
@@ -40,15 +41,15 @@ final class MachineFailoverPlannedReplacement
                 || !MachineFailoverAgentOnly::eligible($policy, $snapshot, MachineFailoverWorkflow::configured()))
                 throw new CloudException('planned_source_unverified');
             $context = $this->hash(['deleted_pair', $closed->id, $closed->closure_receipt]);
-            $until = time() + 30;
+            $until = $now + 30;
         } else {
             // Two reporters can also be one member's source and candidate. Keep that worker's bound pair intact.
             $shared = ConfiguredMember::query()->useWritePdo()->where('machine_id', $policy->machine_id)
                 ->where('service_id', $snapshot['service']['id'])->where('policy_id', '!=', $policy->id)->exists();
-            $read = fn () => app(MachineFailoverObserver::class)->summary($policy, time())['probe'] ?? [];
+            $read = fn () => app(MachineFailoverObserver::class)->summary($policy, $now)['probe'] ?? [];
             $probe = $shared ? MachineFailoverAcceptedReports::forMonitoring($policy->id, $read) : $read();
             if (!in_array($probe['state'] ?? null, ['healthy', 'failed'], true)
-                || ($probe['valid_until'] ?? 0) <= time() || ($probe['installation_id'] ?? null) !== $active->installation_id
+                || ($probe['valid_until'] ?? 0) <= now()->timestamp || ($probe['installation_id'] ?? null) !== $active->installation_id
                 || !is_string($probe['context_key'] ?? null) || !in_array($active->ip, $probe['ipv4'] ?? [], true))
                 throw new CloudException('planned_source_unverified');
             $context = $probe['context_key'];

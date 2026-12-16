@@ -61,6 +61,25 @@ final class MachineGlobalCleanupTest extends TestCase
     private function later(int $seconds): void { Carbon::setTestNow(now()->addSeconds($seconds)); }
     private function sweep(int $errors = 0): void { $this->assertSame($errors, $this->service->run()['errors']); }
 
+    public function test_resource_capacity_requires_both_observations_and_reappearance_cancels_absence(): void
+    {
+        $this->r->fill(['dns_hold' => true])->save();
+        $absent = fn () => MachineCloudCleanup::confirmedMissing(Resource::query()->get()->keyBy('id'));
+        $this->total = 0;
+        $this->get = 404;
+        $this->sweep();
+        self::assertSame([], $absent());
+        $this->later(3601);
+        $this->sweep();
+        self::assertSame('missing', $this->r->fresh()->cleanup_state);
+        self::assertArrayHasKey($this->r->id, $absent());
+        $this->total = 1;
+        $this->get = 200;
+        $this->sweep();
+        self::assertSame([], $absent());
+        self::assertSame(0, $this->deletes);
+    }
+
     public function test_two_separated_exact_absences_archive_without_deleting_history_and_positive_read_restores(): void
     {
         $this->total = 0; $this->get = 404; $this->sweep(); $this->sweep();

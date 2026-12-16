@@ -262,14 +262,24 @@ class MachineFailoverBudget
                     || !is_string($token['facts'] ?? null) || !hash_equals($this->hash($facts), $token['facts']) || $facts['reasons'] || $facts['released']) throw new CloudException('budget_proof_invalid');
                 $row = Release::query()->create(['id' => (string) Str::uuid(), 'attempt_id' => $id, 'service_id' => $facts['service_id'], 'admin_id' => $admin,
                     'request_key' => $key, 'amount_cents' => $attempt->reserved_cents, 'proof_kind' => $facts['kind'], 'proof_hash' => $this->hash($facts), 'payload' => $facts]);
-                $attempt->fill(['status' => 'released'])->save();
                 $task = $attempt->task_id ? Task::query()->find($attempt->task_id) : null;
+                self::releaseAttempt($attempt, $task);
                 if ($task && !in_array($task->status, ['accepted', 'failed', 'cancelled'], true)) {
                     $task->fill(['status' => 'cancelled', 'reason' => 'budget_released', 'finished_at' => time()])->save();
                     DB::table('v2_machine_provision_step')->insertOrIgnore(['task_id' => $task->id, 'state' => 'cancelled', 'reason' => 'budget_released', 'created_at' => time()]);
                 }
                 return ['released' => true, 'release_id' => $row->id, 'attempt_id' => $id, 'amount_cents' => $row->amount_cents, 'cloud_writes' => 0, 'budget_only' => true];
             }))));
+    }
+
+    public static function releaseAttempt(Attempt $attempt, ?Task $task): void
+    {
+        if ($attempt->status === 'cleaned') {
+            if (!$task) throw new CloudException('candidate_cleanup_unconfirmed');
+            app(MachineCandidateRetry::class)->confirmed($attempt, $task);
+            return;
+        }
+        $attempt->fill(['status' => 'released'])->save();
     }
 
     private function releaseFacts(Attempt $attempt): array

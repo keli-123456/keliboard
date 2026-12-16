@@ -25,6 +25,18 @@ final class MachineFailoverServiceAuto
     public const LEGACY_INTERVAL = 5;
     private const SCAN_LEASE = 180;
 
+    public static function readiness(array $automatic, bool $consumer, int $now): array
+    {
+        $reason = $automatic['blocker'];
+        if (!$automatic['enabled']) return ['state' => 'off', 'reason' => null];
+        if (!$consumer) return ['state' => 'attention', 'reason' => 'runner_disabled'];
+        if (isset($automatic['next_check_at']) && $automatic['next_check_at'] > 0
+            && $automatic['next_check_at'] + self::SCAN_LEASE < $now)
+            return ['state' => 'attention', 'reason' => 'scan_overdue'];
+        if ($reason) return ['state' => self::transient($reason) ? 'waiting' : 'attention', 'reason' => $reason];
+        return ['state' => empty($automatic['last_checked_at']) ? 'pending' : 'checked', 'reason' => null];
+    }
+
     public function __construct(private MachineFailoverServiceRegistry $registry) {}
 
     public function available(): bool { return Schema::hasTable(self::TABLE); }
@@ -165,7 +177,15 @@ final class MachineFailoverServiceAuto
                 ->where('enabled', true)->where('next_check_at', $row->next_check_at)
                 ->where('next_check_at', '<=', $now)->update(['next_check_at' => $now + self::SCAN_LEASE, 'scan_ticket' => $ticket]
                     + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => $row->scan_due_at ?? $row->next_check_at] : []))) continue;
-            MachineFailoverServiceAutoCheckJob::dispatch((int) $row->service_id, (int) $row->generation, $ticket);
+            try {
+                MachineFailoverServiceAutoCheckJob::dispatch((int) $row->service_id, (int) $row->generation, $ticket);
+            } catch (\Throwable $error) {
+                // Even if enqueue succeeded before the reply was lost, invalidate only
+                // this unclaimed ticket. A worker that already claimed it owns its lease.
+                $row->next_check_at = $now + self::SCAN_LEASE;
+                $this->retryScan($row, 'scan_enqueue_failed', $ticket);
+                report($error);
+            }
         }
         $this->scheduleConfirmations($now);
     }
@@ -187,6 +207,14 @@ final class MachineFailoverServiceAuto
                 ->update(['next_check_at' => $now + MachineCandidateRetry::READBACK_GAP]))
                 MachineFailoverFirstInstanceJob::dispatch($task->id, true);
         }
+    }
+
+    private function retryScan(object $row, string $reason, ?string $ticket = null): void
+    {
+        $delay = min(self::LEGACY_INTERVAL, (int) ($row->check_interval_seconds ?? self::LEGACY_INTERVAL));
+        $this->leaseScope($row)->where('scan_ticket', $ticket)
+            ->update(['blocker' => $reason, 'next_check_at' => now()->timestamp + $delay, 'scan_ticket' => null]
+                + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => null] : []));
     }
 
     private function leaseScope(object $row): \Illuminate\Database\Query\Builder
@@ -212,10 +240,26 @@ final class MachineFailoverServiceAuto
             ->update(['scan_ticket'=>null,'next_check_at'=>$until])) return;
         $row->next_check_at = $until;
         $scope = $this->leaseScope($row);
-        $reason = $this->scan($row);
+        try {
+            $reason = $this->scan($row);
+        } catch (\Illuminate\Contracts\Cache\LockTimeoutException) {
+            $this->retryScan($row, 'scan_busy');
+            return;
+        } catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
+            $reason = self::reason($error);
+        } catch (\Throwable $error) {
+            // Unknown outcome: retain the operation journal and normal cadence.
+            // Never replay the job or mark this scan as successful.
+            $scope->whereNull('scan_ticket')->update(['blocker' => 'automatic_check_failed',
+                'next_check_at' => now()->timestamp + ($row->check_interval_seconds ?? self::LEGACY_INTERVAL)]
+                + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => null] : []));
+            throw $error;
+        }
         $completed = now()->timestamp;
+        $short = in_array($reason, ['dns_writer_busy', 'scan_busy'], true);
         $scope->whereNull('scan_ticket')->update(['blocker' => $reason] + (property_exists($row, 'check_interval_seconds')
-            ? ['last_checked_at' => $completed, 'scan_due_at' => null, 'next_check_at' => DB::raw($completed . ' + check_interval_seconds')]
+            ? ['last_checked_at' => $completed, 'scan_due_at' => null,
+                'next_check_at' => $short ? $completed + self::LEGACY_INTERVAL : DB::raw($completed . ' + check_interval_seconds')]
             : ['next_check_at' => $completed + self::LEGACY_INTERVAL]));
     }
 
@@ -320,7 +364,10 @@ final class MachineFailoverServiceAuto
                         $reason ??= 'task_active';
                     }
                     if (!$scopeVerified || $transition) continue;
-                    try { app(MachineFailoverMemberDns::class)->sync($child, $row); }
+                    try {
+                        app(MachineFailoverMemberDns::class)->sync($child, $row);
+                        if (!$child->auto_task_id) MachineFailoverMemberDns::assertChildReady($snapshot, $child, $row);
+                    }
                     catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
                         $reason = self::preferIssue($reason, preg_match('/^[a-z0-9_]{1,64}$/D', $error->getMessage()) ? $error->getMessage() : 'member_dns_unconfirmed');
                     } catch (\Illuminate\Contracts\Cache\LockTimeoutException) { $reason ??= 'dns_writer_busy'; }
@@ -398,17 +445,34 @@ final class MachineFailoverServiceAuto
         }
         // A missing/failing probe belongs to that source, not to an unprovisioned sibling.
         if ($scopeVerified && empty($first) && empty($pending) && Schema::hasColumn('v2_machine_failover_service', 'pending_members')) {
-            $firstIssue = app(MachineFailoverPendingSource::class)->advance($row);
-            $reason = self::preferIssue($reason, $firstIssue);
+            try {
+                $firstIssue = app(MachineFailoverPendingSource::class)->advance($row);
+                $reason = self::preferIssue($reason, $firstIssue);
+            } catch (CloudException|\App\Services\ServerMachine\Dns\DnsException $error) {
+                $reason = self::preferIssue($reason, self::reason($error));
+            } catch (\Illuminate\Contracts\Cache\LockTimeoutException) {
+                $reason = self::preferIssue($reason, 'scan_busy');
+            }
         }
-        return self::preferIssue($reason, $anchorIssue ?? null);
+        $reason = self::preferIssue($reason, $anchorIssue ?? null);
+        // Keep monitoring and sibling work independent of a capacity warning.
+        if ($scopeVerified && empty($transition) && !$this->running($service)
+            && in_array($reason, [null, 'credential_group_exhausted'], true)) {
+            $reason = app(MachineFailoverReadiness::class)->check($service) ?? $reason;
+        }
+        return $reason;
+    }
+
+    public static function transient(string $reason): bool
+    {
+        return in_array($reason, ['dns_writer_busy', 'task_active', 'run_active', 'replacement_cooldown',
+            'scan_busy', 'scan_enqueue_failed', 'capacity_busy', 'credential_cooldown', 'daily_budget'], true);
     }
 
     // This is the service's single display reason, not an execution or retry decision.
     private static function preferIssue(?string $current, ?string $next): ?string
     {
-        if ($current === 'dns_writer_busy' && $next !== null
-            && !in_array($next, ['task_active', 'run_active', 'replacement_cooldown'], true)) return $next;
+        if ($current && self::transient($current) && $next && !self::transient($next)) return $next;
         return $current ?? $next;
     }
 

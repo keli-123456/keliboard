@@ -4,6 +4,8 @@ use Illuminate\Database\Eloquent\Model;
 
 class MachineFailoverAttempt extends Model
 {
+    public const TERMINAL = ['rejected', 'failed', 'cancelled', 'completed', 'retained', 'released', 'cleaned'];
+
     protected $table = 'v2_machine_failover_attempt';
     protected $guarded = [];
     public $incrementing = false;

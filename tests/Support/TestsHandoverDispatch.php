@@ -1099,6 +1099,44 @@ trait TestsHandoverDispatch
         return array_intersect_key($this->records,array_flip(['70001','70002','70003']));
     }
 
+    public function test_healthy_service_reports_quota_and_recovers_on_a_later_scan_without_dispatch(): void
+    {
+        [$service, $source, $operator, $member] = $this->plannedOperator();
+        $this->handoverSchema();
+        $this->enrollManualRecord($service, $operator, $member);
+        $seed = $source['source']->fresh();
+        $seed->fill(['payload' => $seed->payload + ['initial_source' => ['policy_id' => $source['policy']->id]],
+            'evidence' => ['initial_source_verified' => true]])->save();
+        (require base_path('database/migrations/2026_12_03_000001_create_machine_failover_service_auto.php'))->up();
+        (require base_path('database/migrations/2026_12_03_000003_add_machine_failover_check_timing.php'))->up();
+        $auto = app(MachineFailoverServiceAuto::class);
+        $auto->configure($service['id'], $service['revision'], 0, true, $this->admin->id);
+        $prefs = DB::table($auto::TABLE)->where('service_id', $service['id']);
+        $tick = function () use ($auto, $prefs) {
+            $prefs->update(['next_check_at' => 0]);
+            $auto->schedule();
+            $job = Bus::dispatched(MachineFailoverServiceAutoCheckJob::class)->last();
+            $job->handle($auto);
+            $job->handle($auto);
+            return (clone $prefs)->first()->blocker;
+        };
+        [$primary, $peer] = $source['accounts'];
+        $key = DB::table('v2_machine_cloud_identity')->where('account_id', $primary->id)->value('identity_key');
+        DB::table('v2_machine_cloud_identity')->where('account_id', $peer->id)->update(['identity_key' => $key]);
+        $primary->fill(['provision_limits' => ['max_instances'=>1]])->save();
+        self::assertSame('credential_capacity_full', $tick());
+        app(\App\Services\ServerMachine\Cloud\MachineFailoverBudget::class)->shouldReceive('available')->andReturn(false);
+        $registry = app(MachineFailoverServiceRegistry::class);
+        $read = fn () => collect($registry->overview($service['id'])['services'])->firstWhere('id', $service['id']);
+        self::assertSame('credential_capacity_full', $read()['members'][0]['readiness_issue']);
+        $primary->fill(['provision_limits' => ['max_instances'=>2]])->save();
+        self::assertNull($tick());
+        self::assertSame('checked', $read()['automatic']['readiness']['state']);
+        self::assertCount(0, $this->posts);
+        self::assertSame(0, $this->candidateDeletes);
+        self::assertSame(0, $this->dnsWrites);
+    }
+
     public function test_enabled_service_follows_saved_settings_but_does_not_inherit_changed_dns_authority(): void
     {
         $base = time() - 30;
@@ -1303,6 +1341,10 @@ trait TestsHandoverDispatch
             self::assertSame('closed', $recovery->reconcile(...[...$args, true])['state']);
             self::assertSame([...$ids, ...$ids], $calls);
             self::assertNull($grant->fresh()->writer_slot);
+            foreach ([$source['source'], $task] as $deleted) {
+                $account = \App\Models\MachineCloudAccount::findOrFail($deleted->account_id);
+                self::assertNotContains($deleted->fresh()->external_id, app(\App\Services\ServerMachine\Cloud\MachineProvisionLimits::class)->usage($account)['external_ids']);
+            }
             if ($legacy) {
                 self::assertSame($beforeClosure, $identityRows());
                 $sourceTask = $source['source']->fresh();
@@ -3186,6 +3228,9 @@ trait TestsHandoverDispatch
             self::assertSame(1, $advance()['absence_reads']);
             self::assertSame(1, $grant->fresh()->writer_slot);
 
+            $account = \App\Models\MachineCloudAccount::findOrFail($task->account_id);
+            $limits = app(\App\Services\ServerMachine\Cloud\MachineProvisionLimits::class);
+            self::assertContains($target, $limits->usage($account)['external_ids']);
             if ($lost) {
                 Carbon::setTestNow(now()->addSeconds(10));
                 $this->duringInstanceRead = fn () => Http::response([], 503);
@@ -3198,6 +3243,13 @@ trait TestsHandoverDispatch
             Carbon::setTestNow(now()->addSeconds(10));
             self::assertSame(['state' => 'closed', 'instance_id' => $target, 'absence_reads' => 2], $advance());
             self::assertSame('closed', $advance()['state']);
+            self::assertNotContains($target, $limits->usage($account)['external_ids']);
+            // The readback window can outlive both the worker heartbeat and the probe.
+            $observed = now();
+            $this->sourceReport($source, true, $observed->timestamp);
+            Carbon::setTestNow($observed);
+            $this->operatorConsumer(true);
+            self::assertNull($preview()['blocker']);
         } finally {
             Carbon::setTestNow();
         }
@@ -3212,7 +3264,6 @@ trait TestsHandoverDispatch
         self::assertSame($record, $this->records[$recordKey]);
         self::assertSame('active', MachineOwnedInstance::query()->where('task_id', $source['source']->id)->sole()->status);
         self::assertSame(1, ManagedRecord::query()->count());
-        self::assertNull($preview()['blocker']);
     }
 
     public function test_managed_planned_operator_refuses_an_external_remark_change_after_confirmation(): void
@@ -3496,6 +3547,8 @@ trait TestsHandoverDispatch
             self::assertNull(Grant::query()->sole()->writer_slot);
             self::assertSame('stopped', $run->fresh()->status);
             self::assertSame('cancelled_by_admin', Member::where('execution_id', $run->id)->sole()->reason);
+            $closedId = Attempt::where('task_id', $task->id)->sole()->id;
+            self::assertArrayHasKey($closedId, app(\App\Services\ServerMachine\Cloud\MachineFailoverHistory::class)->cleanedAttempts([$closedId]));
             self::assertNull($progress()['retry_at']);
             $this->retryClock->at += 61;
             $advance();

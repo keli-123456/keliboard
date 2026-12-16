@@ -83,6 +83,39 @@ final class MachineFailoverDeletedPair
         return $grant;
     }
 
+    // A reconciled pair may span two cloud accounts. Match each side to its
+    // own task and inventory row, never discard an ID from a sibling account.
+    public static function absentResource(Task $task, ?Attempt $attempt): ?int
+    {
+        $source = isset($task->evidence['absent_grant']);
+        if (!$source && ($task->status !== 'cancelled' || $task->reason !== 'external_absence_confirmed'
+            || $attempt?->status !== 'released')) return null;
+        $owner = Instance::query()->where('task_id', $task->id)->where('status','absent')->first();
+        if (!$owner || $owner->installation_id !== $task->installation_id) return null;
+        $resource = Resource::find($owner->resource_id);
+        if (!$resource || $resource->status !== 'missing' || $resource->active_task_id
+            || $resource->account_id !== $task->account_id || $resource->external_id !== $task->external_id
+            || $resource->provider_created_at !== $task->provider_created_at) return null;
+        $step = $source ? null : Member::find($attempt->execution_member_id);
+        $grant = $source ? Grant::find($task->evidence['absent_grant'])
+            : ($step ? Grant::where('execution_id', $step->execution_id)->first() : null);
+        $receipt = $grant?->closure_receipt;
+        $reads = $receipt['read_at'] ?? null;
+        if (!$grant?->released_at || $grant->writer_slot !== null
+            || !in_array($receipt['origin'] ?? null, [self::ORIGIN, self::LEGACY_ORIGIN], true)
+            || ($receipt['result'] ?? null) !== 'source_and_candidate_confirmed_absent'
+            || ($receipt['ids'][$source ? 0 : 1] ?? null) !== $task->external_id
+            || !isset($receipt['dns_baseline']) || $receipt['dns_baseline'] !== ($grant->stop_receipt['baseline_sha256'] ?? null)
+            || !is_array($reads) || count($reads) !== 2 || !is_int($reads[0] ?? null) || !is_int($reads[1] ?? null)
+            || $reads[1] - $reads[0] < 10 || $reads[1] - $reads[0] > 60 || $grant->released_at !== $reads[1]) return null;
+        $step ??= Member::where('execution_id', $grant->execution_id)->where('member_id', $receipt['member_id'] ?? null)->first();
+        if (!$step || $step->attempt_id !== ($receipt['attempt_id'] ?? null)) return null;
+        if ($source) {
+            if (($step->payload['source_instance_id'] ?? null) !== $owner->id) return null;
+        } elseif ($step->attempt_id !== $attempt->id || !app(MachineFailoverNativeBridge::class)->bindingCurrent($attempt, $task)) return null;
+        return $resource->id;
+    }
+
     private static function possibleId(string $id): bool
     {
         return MachineProvisionProviders::validInstanceId('digitalocean', $id) || MachineProvisionProviders::validInstanceId('vultr', $id);

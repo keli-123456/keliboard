@@ -496,12 +496,13 @@ class MachineFailoverNativeBridge
             $memberConfig = collect($run->payload['snapshot']['members'])->firstWhere('policy_id', $member->policy_id);
             if ($charged->where('execution_member_id', $member->id)->count() >= ($memberConfig['attempt_limit'] ?? $service['attempt_limit']))
                 throw new CloudException('member_attempt_limit');
-            $active = Attempt::query()->whereNotIn('status', ['rejected', 'failed', 'cancelled', 'completed', 'retained', 'released', 'cleaned'])->get();
-            if ($active->whereIn('execution_member_id', $members->all())->count() >= $service['max_parallel']) throw new CloudException('parallel_budget');
-            $ids = app(MachineCloudCredentialHealth::class)->sameAccountIds($account);
-            $capacity = app(MachineProvisionLimits::class);
-            if ($active->whereIn('account_id', $ids)->count() >= $capacity->settings($account)['max_parallel']) throw new CloudException('account_reserved');
-            $capacity->assertAvailable($account);
+            if (Attempt::query()->whereIn('execution_member_id', $members)->whereNotIn('status', Attempt::TERMINAL)->count()
+                >= $service['max_parallel']) throw new CloudException('parallel_budget');
+            try { app(MachineProvisionLimits::class)->assertAvailable($account); }
+            catch (CloudException $error) {
+                if ($error->getMessage() === 'task_active') throw new CloudException('account_reserved');
+                throw $error;
+            }
             $attempt = Attempt::query()->create(['id' => (string) Str::uuid(), 'execution_member_id' => $member->id,
                 'ordinal' => Attempt::query()->where('execution_member_id', $member->id)->count() + 1, 'request_id' => bin2hex(random_bytes(16)),
                 'account_id' => $account->id, 'account_revision' => $account->revision, 'reserved_cents' => 0,

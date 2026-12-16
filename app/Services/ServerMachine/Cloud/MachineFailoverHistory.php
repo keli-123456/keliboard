@@ -25,7 +25,7 @@ class MachineFailoverHistory
             ->join('v2_machine_failover_execution_member as s', 's.execution_id', '=', 'g.execution_id')
             ->join('v2_machine_failover_attempt as a1', 'a1.id', '=', 's.attempt_id')
             ->whereColumn('a1.execution_member_id', 's.id')->where('a1.status', 'cleaned')
-            ->where('s.phase', 'cancelled')->where('s.reason', 'candidate_ipv4_unreachable')
+            ->where('s.phase', 'cancelled')->whereIn('s.reason', ['candidate_ipv4_unreachable', 'cancelled_by_admin'])
             ->whereNull('g.writer_slot')->whereNotNull('g.released_at')
             ->where('g.closure_receipt->result', 'candidate_cleaned');
     }
