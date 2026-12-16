@@ -38,12 +38,6 @@ class MachineInstallScript
         if ($firstInstallation !== null && ($agent !== 'kelinode-rs' || !preg_match('/^[a-f0-9]{32}$/D', $firstInstallation)))
             throw new \InvalidArgumentException('invalid_first_installation');
         $pin = '';
-        if ($panelCopy) {
-            $fresh = self::newMachineVersion();
-            if (version_compare(substr($fresh, 1), '0.1.392', '>')) {
-                $pin = 'args+=(--panel-fresh-version ' . $this->bash($fresh) . ")\n";
-            }
-        }
         if ($release !== null) {
             if ($firstInstallation === null || !preg_match('/^[a-f0-9]{64}$/D', $release['sha256'] ?? '')
                 || !preg_match('/^[a-f0-9]{64}$/D', $release['binary_sha256'] ?? ''))
@@ -77,7 +71,7 @@ class MachineInstallScript
             '{{FIRST_INSTALL_ARGUMENT}}' => $firstInstallation !== null
                 ? $pin . 'args+=(--version ' . ($release === null ? self::newMachineVersion() : self::checkedVersion($release['version'] ?? null))
                     . ' --panel-first-install ' . $this->bash($firstInstallation) . ')'
-                : ($panelCopy ? $pin . 'args+=(--panel-copy-install)' : ''),
+                : ($panelCopy ? 'args+=(--panel-copy-install)' : ''),
             '{{KELINODE_RS_RELEASE_BASE_URL}}' => $this->bash($distribution->releaseBaseUrl($baseURL)),
         ]);
     }

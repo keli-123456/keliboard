@@ -6,6 +6,7 @@ namespace Tests\Unit\Http;
 
 use App\Http\Controllers\V2\Server\MachineReleaseController;
 use App\Models\ServerMachine;
+use App\Models\ServerMachineRelease;
 use App\Services\ServerMachine\MachineReleaseDistributionService;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Request;
@@ -45,6 +46,43 @@ final class MachineReleaseControllerTest extends TestCase
         $response = $controller->manifest($request, 'kelinode-rs', 'v0.1.292', 'linux-x86_64');
 
         $this->assertSame(403, $response->getStatusCode());
+    }
+
+    public function test_copy_install_only_resolves_a_unique_active_default_with_both_files(): void
+    {
+        Storage::fake('local');
+        (require database_path('migrations/2026_06_12_000002_create_v2_server_machine_release_table.php'))->up();
+        $machine = ServerMachine::create(['name' => 'edge', 'token' => 'fixture', 'is_active' => true]);
+        $dist = app(MachineReleaseDistributionService::class);
+        $controller = new MachineReleaseController($dist);
+        $latest = fn (string $token = 'fixture') => $controller->latest(Request::create('/latest', 'GET', [
+            'machine_id' => $machine->id, 'machine_token' => $token, 'default_only' => '1',
+        ]), 'kelinode-rs', 'linux-x86_64');
+        foreach (['v0.1.396', 'v0.1.397'] as $version) {
+            $manifest = $dist->manifestPath('kelinode-rs', $version, 'linux-x86_64');
+            $archive = $dist->archivePath('kelinode-rs', $version, 'linux-x86_64');
+            Storage::disk('local')->put($manifest, '{}');
+            Storage::disk('local')->put($archive, 'fixture');
+            $rows[$version] = ServerMachineRelease::create([
+                'component' => 'kelinode-rs', 'version' => $version, 'platform' => 'linux-x86_64',
+                'manifest_path' => $manifest, 'archive_path' => $archive, 'size' => 7,
+                'sha256' => hash('sha256', 'fixture'), 'is_default' => false, 'status' => ServerMachineRelease::STATUS_ACTIVE,
+            ]);
+        }
+
+        self::assertSame(403, $latest('invalid')->getStatusCode());
+        self::assertSame(404, $latest()->getStatusCode());
+        self::assertSame('v0.1.397', $dist->latestLocalVersion('kelinode-rs', 'linux-x86_64'));
+        $dist->setDefaultLocalRelease($rows['v0.1.396']);
+        self::assertSame('v0.1.396', $latest()->getData(true)['latest_version']);
+        $dist->setDefaultLocalRelease($rows['v0.1.397']);
+        self::assertSame('v0.1.397', $latest()->getData(true)['latest_version']);
+        $rows['v0.1.396']->refresh()->update(['is_default' => true]);
+        self::assertSame(404, $latest()->getStatusCode());
+        $rows['v0.1.396']->update(['status' => ServerMachineRelease::STATUS_DISABLED]);
+        self::assertSame('v0.1.397', $latest()->getData(true)['latest_version']);
+        Storage::disk('local')->delete($rows['v0.1.397']->archive_path);
+        self::assertSame(404, $latest()->getStatusCode());
     }
 
     public function test_manifest_streams_local_release_manifest_for_valid_machine(): void

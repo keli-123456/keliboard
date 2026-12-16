@@ -14,7 +14,6 @@ SERVICE_NAME="kelinode"
 BINARY_NAME="kelinode"
 LEGACY_SERVICE_NAME="v2node"
 VERSION_ARG=""
-PANEL_FRESH_VERSION=""
 MACHINE_URL_ARG=""
 MACHINE_ID_ARG=""
 MACHINE_TOKEN_ARG=""
@@ -87,8 +86,6 @@ parse_args() {
         case "$1" in
             --version)
                 VERSION_ARG="${2:-}"; shift 2 ;;
-            --panel-fresh-version)
-                PANEL_FRESH_VERSION="${2:-}"; shift 2 ;;
             --machine-url)
                 MACHINE_URL_ARG="${2:-}"; shift 2 ;;
             --machine-id)
@@ -401,20 +398,28 @@ release_archive_url() {
 }
 
 resolve_version() {
-    if [[ -n "$VERSION_ARG" ]]; then
-        printf '%s' "$VERSION_ARG"
-        return
-    fi
-
-    local version
-    if [[ -n "$RELEASE_BASE_URL_ARG" ]]; then
-        version="$(curl -fsSL "${RELEASE_BASE_URL_ARG%/}/kelinode-rs/$(detect_target)/latest?$(release_query)" \
+    local version="$VERSION_ARG" query
+    if [[ -z "$version" && -n "$RELEASE_BASE_URL_ARG" ]]; then
+        query="$(release_query)"
+        if [[ "$PANEL_COPY_FRESH" == true && "${RELEASE_BASE_URL_ARG%/}" == "${MACHINE_URL_ARG%/}/api/v2/server/machine/releases" ]]; then
+            query+='&default_only=1'
+        fi
+        version="$(curl -fsSL "${RELEASE_BASE_URL_ARG%/}/kelinode-rs/$(detect_target)/latest?$query" \
             | sed -n 's/.*"latest_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-            | head -n 1)"
-    else
+            | head -n 1)" || version=""
+    elif [[ -z "$version" ]]; then
         version="$(curl -fsSL 'https://api.github.com/repos/keli-123456/kelinode-rs/releases/latest' \
             | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-            | head -n 1)"
+            | head -n 1)" || version=""
+    fi
+    if [[ "$PANEL_COPY_FRESH" == true ]]; then
+        # Scoped terminal grants require a compatible release, not a hard-coded install version.
+        if ! [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+            [[ "$version" =~ ^v0\.0\. ]] ||
+            { [[ "$version" =~ ^v0\.1\.([0-9]{1,3})$ ]] && (( 10#${BASH_REMATCH[1]} < 391 )); }; then
+            echo "Fresh install requires an available default kelinode-rs release supporting scoped terminals (v0.1.391 or newer)." >&2
+            keli_install_exit 1 "$LINENO"
+        fi
     fi
     if [[ -z "$version" ]]; then
         echo -e "${red}Failed to resolve latest kelinode-rs version. Pass --version manually.${plain}" >&2
@@ -661,12 +666,6 @@ prepare_panel_copy() {
         [[ "$MACHINE_URL_ARG" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ && "$MACHINE_ID_ARG" =~ ^[1-9][0-9]*$ &&
            ! "$MACHINE_TOKEN_ARG$MACHINE_NAME_ARG" =~ [[:cntrl:]] ]]; then
         PANEL_COPY_FRESH=true
-        VERSION_ARG="${VERSION_ARG:-${PANEL_FRESH_VERSION:-v0.1.391}}"
-        if ! [[ "$VERSION_ARG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-            [[ "$VERSION_ARG" =~ ^v0\.0\. ]] ||
-            { [[ "$VERSION_ARG" =~ ^v0\.1\.([0-9]{1,3})$ ]] && (( 10#${BASH_REMATCH[1]} < 391 )); }; then
-            keli_install_exit 1 "$LINENO"
-        fi
         printf 'Fresh installation: enabling terminal capability for %s, machine %s; panel access is controlled separately.\n' "$MACHINE_URL_ARG" "$MACHINE_ID_ARG"
     elif [[ -z "$VERSION_ARG" && -f "$CONFIG_FILE" && -x "$INSTALL_DIR/$BINARY_NAME" ]] &&
         grep -Eq '^[[:space:]]+managed_terminal:[[:space:]]*$' "$CONFIG_FILE"; then

@@ -212,8 +212,7 @@ SH;
         self::assertStringNotContainsString('--panel-first-install', $copy);
         self::assertStringNotContainsString('--panel-fresh-version', $copy);
         config(['machine_provision.new_machine_version' => 'v0.1.400']);
-        self::assertStringContainsString('args+=(--panel-fresh-version "v0.1.400")',
-            $service->renderPanelCopy($origin, $machine, 'kelinode-rs'));
+        self::assertSame($copy, $service->renderPanelCopy($origin, $machine, 'kelinode-rs'));
         foreach ([$service->render($origin, $machine, 'kelinode-rs'),
                   $service->render($origin, $machine, 'kelinode-rs', $this->identity),
                   $service->renderPanelCopy($origin, $machine, 'kelinode'),
@@ -229,11 +228,41 @@ SH;
         self::assertStringEndsWith($entry, $script);
         file_put_contents($this->directory . '/functions.sh', substr($script, 0, -strlen($entry)));
         $shell = "source ./functions.sh\nCONFIG_DIR=./node; CONFIG_FILE=./node/config.yml; INSTALL_DIR=./bin\n"
+            . 'curl() { echo "$2" >> requests; cat ./latest.json; }' . "\n"
+            . 'detect_target() { echo linux-x86_64; }' . "\n"
             . $pre . "\n" . 'parse_args "$@"; validate_args; prepare_panel_copy' . "\n"
+            . 'VERSION_ARG=$(resolve_version)' . "\n"
             . 'printf "fresh=%s version=%s\n" "$PANEL_COPY_FRESH" "$VERSION_ARG"' . "\n"
             . $post . "\nwrite_machine_config";
+        $response = $this->directory . '/latest.json';
+        if (!is_file($response)) file_put_contents($response, '{"latest_version":"v0.1.397"}');
         return tap(new Process([$this->bash, '-c', $shell, 'test', '--panel-copy-install', '--machine-url', $origin,
+            '--release-base-url', $origin . '/api/v2/server/machine/releases',
             '--machine-id', '21', '--machine-name', 'fixture', '--machine-token', 'fixture'], $this->directory), fn ($p) => $p->run());
+    }
+
+    public function test_same_copy_resolves_the_selected_default_at_install_time(): void
+    {
+        foreach (['v0.1.397', 'v0.1.396'] as $default) {
+            file_put_contents($this->directory . '/latest.json', json_encode(['latest_version' => $default]));
+            $run = $this->runCopyInstaller(':', 'exit 0');
+            self::assertTrue($run->isSuccessful(), $run->getErrorOutput());
+            self::assertStringContainsString('fresh=true version=' . $default, $run->getOutput());
+        }
+        $url = 'https://panel.example.test/api/v2/server/machine/releases/kelinode-rs/linux-x86_64/latest?machine_id=21&machine_token=fixture&default_only=1';
+        self::assertSame([$url, $url], file($this->directory . '/requests', FILE_IGNORE_NEW_LINES));
+    }
+
+    public function test_copy_stops_before_writing_config_if_default_is_unavailable_or_incompatible(): void
+    {
+        foreach ([null, 'v0.1.390', 'v0.1.397/invalid'] as $invalid) {
+            file_put_contents($this->directory . '/latest.json', json_encode(['latest_version' => $invalid]));
+            $run = $this->runCopyInstaller();
+            self::assertFalse($run->isSuccessful());
+            self::assertFileDoesNotExist($this->directory . '/node/config.yml');
+        }
+        self::assertFalse($this->runCopyInstaller('curl() { return 22; }')->isSuccessful());
+        self::assertFileDoesNotExist($this->directory . '/node/config.yml');
     }
 
     public function test_missing_disney_rejects_staged_fresh_config_before_activation(): void
@@ -247,7 +276,8 @@ printf '%s\n' '#!/bin/sh' 'case "$1" in' 'version) echo kelinode-rs 0.1.400 ;;' 
 chmod +x "$WORK_DIR/bin/kelinode"
 prepare_candidate "$VERSION_ARG"
 SH;
-        $result = $this->runCopyInstaller('parse_args --panel-fresh-version v0.1.400', $test);
+        file_put_contents($this->directory . '/latest.json', '{"latest_version":"v0.1.400"}');
+        $result = $this->runCopyInstaller(':', $test);
         self::assertFalse($result->isSuccessful());
         self::assertStringContainsString('geosite:disney', $result->getErrorOutput());
         self::assertFileDoesNotExist($this->directory . '/node/config.yml');
@@ -256,9 +286,9 @@ SH;
 
     public function test_copy_fresh_scopes_terminal_and_retry_preserves_config_without_claiming_an_identity(): void
     {
-        $first = $this->runCopyInstaller(':', 'mkdir -p "$CONFIG_DIR" "$INSTALL_DIR"; printf "#!/bin/sh\n" > "$INSTALL_DIR/kelinode"; chmod +x "$INSTALL_DIR/kelinode"; echo v0.1.391 > "$INSTALL_DIR/.kelinode-rs_version"');
+        $first = $this->runCopyInstaller(':', 'mkdir -p "$CONFIG_DIR" "$INSTALL_DIR"; printf "#!/bin/sh\n" > "$INSTALL_DIR/kelinode"; chmod +x "$INSTALL_DIR/kelinode"; echo "$VERSION_ARG" > "$INSTALL_DIR/.kelinode-rs_version"');
         self::assertTrue($first->isSuccessful(), $first->getErrorOutput());
-        self::assertStringContainsString('fresh=true version=v0.1.391', $first->getOutput());
+        self::assertStringContainsString('fresh=true version=v0.1.397', $first->getOutput());
         $path = $this->directory . '/node/config.yml';
         $original = file_get_contents($path);
         $yaml = Yaml::parse($original);
@@ -266,9 +296,9 @@ SH;
         self::assertSame(['enabled' => true, 'managed_terminal' => [
             'panel_origin' => 'https://panel.example.test', 'machine_id' => 21]], $yaml['realtime']);
         self::assertFileDoesNotExist($this->directory . '/node/report-instance-id');
-        $again = $this->runCopyInstaller();
+        $again = $this->runCopyInstaller('curl() { exit 99; }');
         self::assertTrue($again->isSuccessful(), $again->getErrorOutput());
-        self::assertStringContainsString('fresh=false version=v0.1.391', $again->getOutput());
+        self::assertStringContainsString('fresh=false version=v0.1.397', $again->getOutput());
         self::assertSame($original, file_get_contents($path));
         // A different panel has its own machine credential, even if its local machine ID is also 21.
         file_put_contents($path, str_replace('"fixture"', '"other-fixture"', $original));

@@ -129,7 +129,7 @@ final class MachineReleaseDistributionService
         return $this->artifactDirectory($component, $version, $platform) . '/' . $asset;
     }
 
-    public function latestLocalVersion(string $component, string $platform): ?string
+    public function latestLocalVersion(string $component, string $platform, bool $defaultOnly = false): ?string
     {
         $component = $this->normalizeComponent($component) ?? '';
         $platform = $this->normalizePlatform($platform) ?? '';
@@ -137,8 +137,9 @@ final class MachineReleaseDistributionService
             return null;
         }
 
-        $defaultVersion = $this->latestDefaultLocalVersion($component, $platform);
-        if ($defaultVersion !== null) {
+        $defaultVersion = $this->latestDefaultLocalVersion($component, $platform, $defaultOnly);
+        // A fresh panel install must never infer a default from files left in storage.
+        if ($defaultOnly || $defaultVersion !== null) {
             return $defaultVersion;
         }
 
@@ -363,20 +364,27 @@ final class MachineReleaseDistributionService
         return Str::of($assetName . '-' . $version . '-' . $platform)->toString();
     }
 
-    private function latestDefaultLocalVersion(string $component, string $platform): ?string
+    private function latestDefaultLocalVersion(string $component, string $platform, bool $requireUnique): ?string
     {
         if (!$this->releaseTableExists()) {
             return null;
         }
 
-        $release = ServerMachineRelease::query()
+        $defaults = ServerMachineRelease::query()
             ->where('component', $component)
             ->where('platform', $platform)
             ->where('status', ServerMachineRelease::STATUS_ACTIVE)
             ->where('is_default', true)
-            ->orderByDesc('id')
-            ->first();
-
+            ->orderByDesc('id');
+        if ($requireUnique) {
+            $matches = $defaults->useWritePdo()->limit(2)->get();
+            if ($matches->count() !== 1) {
+                return null;
+            }
+            $release = $matches->first();
+        } else {
+            $release = $defaults->first();
+        }
         if (!$release) {
             return null;
         }

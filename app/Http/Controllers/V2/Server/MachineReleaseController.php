@@ -42,7 +42,7 @@ final class MachineReleaseController extends Controller
             return response()->json(['message' => 'Invalid release target'], 404);
         }
 
-        $version = $this->distribution->latestLocalVersion($component, $platform);
+        $version = $this->distribution->latestLocalVersion($component, $platform, $request->boolean('default_only'));
         return response()->json([
             'latest_version' => $version,
             'component' => $component,

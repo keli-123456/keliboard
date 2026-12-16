@@ -185,6 +185,7 @@ final class MachineControllerInstallCommandTest extends TestCase
     {
         $this->settings->values['server_machine_default_agent'] = 'kelinode-rs';
         $this->settings->values['server_machine_distribution_source'] = 'panel';
+        config(['machine_provision.new_machine_version' => 'v0.1.400']);
 
         $machine = ServerMachine::create([
             'name' => 'edge-panel',
@@ -203,6 +204,9 @@ final class MachineControllerInstallCommandTest extends TestCase
         $this->assertStringStartsWith("#!/usr/bin/env bash", $payload['data']['command']);
         $this->assertStringContainsString('KELINODE_RS_INSTALL_SCRIPT_URL="https://panel.example.test/api/v2/server/machine/kelinode-rs/install.sh"', $payload['data']['command']);
         $this->assertStringContainsString('KELINODE_RS_RELEASE_BASE_URL="https://panel.example.test/api/v2/server/machine/releases"', $payload['data']['command']);
+        $this->assertStringContainsString('args+=(--panel-copy-install)', $payload['data']['command']);
+        $this->assertStringNotContainsString('--panel-fresh-version', $payload['data']['command']);
+        $this->assertStringNotContainsString('--version ', $payload['data']['command']);
         $this->assertStringContainsString('MACHINE_ID="' . $machine->id . '"', $payload['data']['command']);
         $this->assertStringContainsString('MACHINE_TOKEN="machine-token"', $payload['data']['command']);
         $this->assertSame('panel', $payload['data']['distribution_source']);
