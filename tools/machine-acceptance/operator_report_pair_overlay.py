@@ -114,7 +114,33 @@ def patch_pair_publisher(source: str) -> str:
                   "use ($machine, $merge, $requiredReporter): array {\n                if ($requiredReporter === null && !self::conflicted((int) $machine->id))")
     source = once(source, "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge);",
                   "MachineFailoverOperatorRedis::connection(), $machine, $rows, $merge, $requiredReporter);")
-    return patch_sampling_diagnostics(patch_candidate_window(source))
+    return patch_shared_report_lock(patch_sampling_diagnostics(patch_candidate_window(source)))
+
+
+def patch_shared_report_lock(source: str) -> str:
+    """Retry only lock acquisition for shared full/fast packets, never a write."""
+    source = once(source, "$merge, $requiredReporter);\n            });",
+                  "$merge, $requiredReporter);\n            }, $requiredReporter !== null);")
+    source = once(source, "function update(string $key, callable $merge): void",
+                  "function update(string $key, callable $merge, bool $shared = false): void")
+    source = once(source, """        (new RedisLock($redis, self::lockKey($key), 4))->get(function () use ($redis, $key, $merge) {
+            $before = self::read($key);""", """        $lock = new RedisLock($redis, self::lockKey($key), 4);
+        $deadline = hrtime(true) + 200_000_000;
+        $sleep = 5_000;
+        while (!$lock->acquire()) {
+            if (!$shared || hrtime(true) + $sleep * 1000 >= $deadline) return;
+            usleep($sleep);
+            if (hrtime(true) >= $deadline) return;
+            $sleep = min(40_000, $sleep * 2);
+        }
+        try {
+            // Read after acquisition: a sibling may have published while we waited.
+            $before = self::read($key);""")
+    return once(source, """throw new CloudException('operator_evidence_write_failed');
+        });""", """throw new CloudException('operator_evidence_write_failed');
+        } finally {
+            $lock->release();
+        }""")
 
 
 def patch_sampling_diagnostics(source: str) -> str:

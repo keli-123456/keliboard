@@ -29,8 +29,16 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
         self::assertTrue(is_a(MachineFailoverOperatorRedis::class, ReportFixtureRedis::class, true));
         ReportFixtureRedis::$store = new class extends Connection {
             public array $kv = [];
+            public ?string $busyKey = null;
+            public int $busyAttempts = 0;
+            public int $misses = 0;
             public function createSubscription($channels, \Closure $callback, $method = 'subscribe') {}
             public function command($method, array $p = []) {
+                if ($method === 'set' && $p[0] === $this->busyKey && $this->busyAttempts > 0) {
+                    $this->busyAttempts--;
+                    $this->misses++;
+                    return false;
+                }
                 if ($method === 'eval') {
                     if (($this->kv[$p[2]] ?? null) !== $p[3]) return 0;
                     unset($this->kv[$p[2]]);
@@ -140,7 +148,14 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
         $this->nodeReport($machine->id, $next);
         self::assertSame([$old,$next], MachineFailoverReportConflict::pair(ReportFixtureRedis::$store,$machine->id));
         self::assertSame([], $workerRead(), 'Node overlap alone is not machine evidence');
+        $store = ReportFixtureRedis::$store;
+        $key = 'state:machine:' . $machine->id . ':' . hash('sha256', $machine->token);
+        $store->busyKey = MachineFailoverDomainState::lockKey($key);
+        // A sibling is publishing when the first full status arrives.
+        $store->busyAttempts = 2;
         foreach ([-6, -5] as $i) $status($next, $ip, $now + $i);
+        self::assertSame(2, $store->misses);
+        self::assertSame([$now-6,$now-5], $workerRead()[$next]['report_streak']['at']);
         self::assertFalse(MachineFailoverAgentOnly::consecutive($workerRead()[$next] ?? [], $task->dispatched_at, $now, [$ip]));
         self::assertSame('waiting_reports', $this->operatorTick(['id'=>$run->id])['members'][0]['phase']);
         $status($next, $ip, $now - 4);
@@ -160,16 +175,26 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
         $tick = ['session'=>'1-' . ($now-20) . '000000000', 'sequence'=>1,
             'status'=>['cpu'=>0,'mem'=>['total'=>1,'used'=>0],'swap'=>['total'=>0,'used'=>0],'net'=>null,'uptime'=>100],
             'entry_probe'=>$probe];
+        $store->busyAttempts = 3;
         $res = $controller->telemetry($request($next, $tick));
+        self::assertSame(5, $store->misses);
         self::assertSame(200, $res->getStatusCode(), $res->getContent());
         self::assertSame(true, $res->getData(true)['identity_conflict'] ?? null);
         $rows = $workerRead();
         self::assertSame($now-2, $rows[$next]['entry_probe']['checked_at']);
         self::assertSame([$now-2], array_keys($rows[$next]['sampling_trace']['times']));
         self::assertSame('reachable', app(MachineAddressInventory::class)->probes($rows, $now)[$next]['status']);
+        $store->busyAttempts = 1;
         $tick['entry_probe']['checked_at']--;
         $controller->telemetry($request($next, $tick));
         self::assertSame($rows, $workerRead(), 'An older fast report must not replace the probe');
+        $store->busyAttempts = 100;
+        $held = $tick;
+        $held['entry_probe']['checked_at'] = $now;
+        self::assertSame(200, $controller->telemetry($request($next, $held))->getStatusCode());
+        self::assertGreaterThan(0, $store->busyAttempts);
+        self::assertSame($rows, $workerRead(), 'A held lock must not be bypassed');
+        $store->busyAttempts = 1;
         $tick['entry_probe']['checked_at'] = $now;
         unset($tick['entry_probe']['candidate_session'], $tick['entry_probe']['candidate_elapsed_seconds']);
         foreach ($tick['entry_probe']['targets'] as $i => $target) $tick['entry_probe']['targets'][$i]['source_ip'] = $source['sourceIp'];
@@ -179,8 +204,7 @@ final class PlannedOverlapIngressTest extends MachineFailoverNativeBridgeTest
         self::assertArrayNotHasKey($now, $both[$next]['sampling_trace']['times']);
         $advanced = $this->operatorTick(['id'=>$run->id])['members'][0];
         self::assertSame('awaiting_dns', $advanced['phase'], ($advanced['reason'] ?? '-') . ':' . $task->fresh()->status . ':' . $task->fresh()->reason);
-        $key = 'state:machine:' . $machine->id . ':' . hash('sha256', $machine->token);
-        $retained = ReportFixtureRedis::$store->get($key);
+        $retained = $store->get($key);
         $status(str_repeat('7', 32), $ip, $now - 1);
         self::assertSame($retained, ReportFixtureRedis::$store->get($key));
         self::assertSame([], $workerRead(), 'An unexpected third installation must block even earlier evidence');
