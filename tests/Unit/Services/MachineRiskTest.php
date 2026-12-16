@@ -317,15 +317,16 @@ final class MachineRiskTest extends TestCase
         $bad($a, $at + 8);
     }
 
-    private function bitmapHeader(int $machine, int $node, string $installation, int $at, array $ids, ?int $missing = null): string
+    private function bitmapHeader(int $machine, int $node, string $installation, int $at, array $ids, int|array|null $missing = null, ?int $closed = null): string
     {
         sort($ids, SORT_NUMERIC);
         $bits = array_fill(0, intdiv(count($ids) + 7, 8), 0);
         foreach ($ids as $i => $user) {
-            if ($user !== $missing) $bits[intdiv($i, 8)] |= 1 << ($i % 8);
+            if (!in_array($user, (array) $missing, true)) $bits[intdiv($i, 8)] |= 1 << ($i % 8);
         }
         $mask = rtrim(strtr(base64_encode(pack('C*', ...$bits)), '+/', '-_'), '=');
-        $prefix = 'v2.' . str_repeat('a', 32) . ".$at.42.$node." . count($ids) . ".$mask";
+        $prefix = ($closed === null ? 'v2.' : 'v3.') . str_repeat('a', 32) . ".$at.42.$node." . count($ids)
+            . ($closed === null ? '' : ".$closed") . ".$mask";
         return $prefix . '.' . hash('sha256', "$machine:$installation:$prefix:" . pack('N*', ...$ids));
     }
 
@@ -399,6 +400,119 @@ final class MachineRiskTest extends TestCase
         self::assertNull($sync->forActivity(21, "machine:21:$b", 56, 61, array_replace($proof,['bitmap'=>'AA']), true, $ids));
         $this->runtimeFor($b, 56, -1);
         self::assertNull($sync->forActivity(21, "machine:21:$b", 56, 61, $proof, true, $ids));
+    }
+
+    public function test_shared_21_keeps_152_online_but_only_live_accounts_in_each_installation_window(): void
+    {
+        [$a, $b] = $this->sharedReporters(21, 56);
+        Schema::table('v2_user', function (Blueprint $table): void {
+            $table->integer('online_count')->default(0); $table->timestamp('last_online_at')->nullable();
+        });
+        $ids = range(1, 152);
+        self::assertSame('v3.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.60.42.56.152.17._____________________38AAA.9dfc8e60827d2c13f2c2b8fe430a1005a2de0d58f566b9e7bbe6963ae6673265',
+            $this->bitmapHeader(21, 56, $b, 60, $ids, range(136, 152), 17));
+        $at = time() - 10;
+        foreach ([[$b, range(136, 152)], [$a, range(1, 14)]] as [$installation, $closed]) {
+            $wire = $this->bitmapHeader(21, 56, $installation, $at, $ids, $closed, count($closed));
+            $this->submitBitmap(21, 56, $installation, $at, $ids, $wire);
+        }
+        foreach ([[$b, range(1, 135)], [$a, range(15, 152)]] as [$installation, $expected]) {
+            $key = \App\Services\UserOnlineService::nodeUsersCacheKey('hysteria', 56, "machine:21:$installation");
+            self::assertSame($ids, Cache::get($key));
+            $rows = $this->bitmapWindow(21, $installation, time() + 1);
+            self::assertSame(['online_bitmap_v3'], $rows['sampling_methods']);
+            self::assertTrue($rows['action_coverage']);
+            self::assertFalse($rows['capped']);
+            $actual = array_keys($rows['users']); sort($actual);
+            self::assertSame($expected, $actual);
+            foreach ($rows['users'] as $user) {
+                self::assertSame(42, $user['failure_window_by_node'][56]['node_sync']['revision']);
+            }
+        }
+        $at += 6;
+        $this->submitBitmap(21, 56, $b, $at, $ids, $this->bitmapHeader(21, 56, $b, $at, $ids, range(139, 152), 14));
+        $onset = time() + 1;
+        $latest = $this->bitmapWindow(21, $b, $onset, $onset - $at);
+        self::assertCount(138, $latest['users']);
+        self::assertArrayHasKey(138, $latest['users']);
+        self::assertArrayNotHasKey(139, $latest['users']);
+        self::assertTrue($latest['action_coverage']);
+    }
+
+    public function test_shared_21_unknown_accounts_are_not_closed_and_mismatched_partitions_block_actions(): void
+    {
+        [$a, $b] = $this->sharedReporters(21, 56);
+        Schema::table('v2_user', function (Blueprint $table): void {
+            $table->integer('online_count')->default(0); $table->timestamp('last_online_at')->nullable();
+        });
+        $at = time() - 30; $ids = range(1, 152); $closed = range(136, 152);
+        $sync = app(MachineRiskNodeSync::class);
+        foreach ([
+            $this->bitmapHeader(21, 56, $a, $at, $ids, $closed),
+            $this->bitmapHeader(21, 56, $a, $at, $ids, $closed, 16),
+            $this->bitmapHeader(21, 56, $b, $at, $ids, $closed, 17),
+            $this->bitmapHeader(21, 56, $a, $at, range(2, 153), range(137, 153), 17),
+            $this->bitmapHeader(21, 56, $a, $at, $ids, range(135, 152), 17),
+        ] as $wire) {
+            $this->submitBitmap(21, 56, $a, $at, $ids, $wire);
+            $onset = time() + 1;
+            $window = $this->bitmapWindow(21, $a, $onset, $onset - $at);
+            self::assertSame(1, $window['sample_count']);
+            self::assertFalse($window['action_coverage']);
+            $at += 3;
+        }
+        foreach ([0, 152, 153] as $count) {
+            $invalid = $this->bitmapHeader(21, 56, $a, $at, $ids, $closed, $count);
+            self::assertNull($sync->capture($this->machine, $a, 56, $invalid, time()));
+        }
+        $small = range(1, 6);
+        $this->submitBitmap(21, 56, $a, $at, $small, $this->bitmapHeader(21, 56, $a, $at, $small, [2, 5], 2));
+        $onset = time() + 1;
+        $window = $this->bitmapWindow(21, $a, $onset, $onset - $at);
+        self::assertTrue($window['action_coverage']);
+        self::assertEqualsCanonicalizing([1, 3, 4, 6], array_keys($window['users']));
+        self::assertFalse($this->bitmapWindow(21, $a, time() + 1)['action_coverage']);
+    }
+
+    public function test_full_size_partition_binds_installation_count_node_and_every_reported_id(): void
+    {
+        [$a, $b] = $this->sharedReporters(21, 56);
+        $ids = range(1, 4096);
+        $wire = $this->bitmapHeader(21, 56, $a, 60, $ids, [4096], 1);
+        self::assertLessThanOrEqual(850, strlen($wire));
+        $sync = app(MachineRiskNodeSync::class);
+        $proof = $sync->capture($this->machine, $a, 56, $wire, 61);
+        self::assertSame(range(1, 4095), $sync->forActivity(21, "machine:21:$a", 56, 61, $proof, true, array_reverse($ids))['users']);
+        self::assertNull($sync->forActivity(21, "machine:21:$b", 56, 61, $proof, true, $ids));
+        self::assertNull($sync->forActivity(21, "machine:21:$a", 56, 61, $proof, true, range(1,4095)));
+        self::assertNull($sync->capture($this->machine, $a, 55, $wire, 61));
+        self::assertNull($sync->capture($this->machine, $a, 56, $wire, 181));
+        $this->runtimeFor($a, 56, -1);
+        self::assertNull($sync->forActivity(21, "machine:21:$a", 56, 61, $proof, true, $ids));
+    }
+
+    public function test_last_reporting_installation_still_needs_its_own_complete_live_proof(): void
+    {
+        [$a, $b] = $this->sharedReporters(21, 56);
+        Cache::put('machine_installations:21', [$a => time()], 180);
+        self::assertSame([$a], app(MachineIdentityGuard::class)->knownInstallations(21));
+        $at = time() - 10;
+        $sync = app(MachineRiskNodeSync::class);
+        $ids = range(1, 152);
+        $valid = $this->bitmapHeader(21, 56, $a, $at, $ids, range(136, 152), 17);
+        $wire = 'v1.' . str_repeat('a', 32) . ".$at.42.56.1";
+        foreach ([
+            null,
+            $sync->capture($this->machine, $a, 56, $wire, time()),
+            $sync->capture($this->machine, $b, 56, $valid, time()),
+        ] as $proof) {
+            $users = isset($proof['bitmap']) ? array_fill_keys($ids, 1) : [1 => 1, 2 => 1];
+            app(MachineRiskActivity::class)->record('hysteria', 56, ['users' => $users, 'core_online_proof' => $proof],
+                $at, 21, true, "machine:21:$a");
+            $onset = time() + 1;
+            self::assertFalse($this->bitmapWindow(21, $a, $onset, $onset - $at)['action_coverage']);
+            $at += 2;
+        }
     }
 
     public function test_shared_22_partial_tampered_or_lost_evidence_never_allows_automatic_action(): void

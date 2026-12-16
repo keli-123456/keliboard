@@ -34,8 +34,8 @@ class MachineRiskActivity
         $proof = $sample['core_online_proof'] ?? null;
         $applied = $verified ? $nodeSync->forActivity($machineId, $sourceKey, $nodeId, $at, $proof, $shared,
             isset($proof['bitmap']) ? array_keys($sample['users'] ?? []) : []) : null;
-        $wide = isset($proof['bitmap']) && $applied !== null;
-        $limit = $wide ? MachineRiskNodeSync::MAX_ONLINE_USERS : self::USERS;
+        $bitmapVerified = isset($proof['bitmap']) && $applied !== null;
+        $limit = $bitmapVerified ? MachineRiskNodeSync::MAX_ONLINE_USERS : self::USERS;
         $users = [];
         foreach (array_slice((array) ($sample['users'] ?? []), 0, $limit, true) as $id => $count) {
             if ((int) $id > 0 && is_numeric($count) && (int) $count > 0) $users[(int) $id] = min(1000000, (int) $count);
@@ -43,8 +43,16 @@ class MachineRiskActivity
         $sample['total_users'] = max((int) ($sample['total_users'] ?? 0), count($sample['users'] ?? []));
         if (isset($proof['bitmap'])) {
             $sample['sampling'] = 'online_bitmap_v2';
-            $sample['incomplete_proof'] = !$wide || count($applied['users']) !== count($users);
-            $verified = $wide;
+            // Only a digest-verified v3 partition can subtract ended sessions.
+            // Ordinary presence and device counts have already used the full report.
+            if (isset($applied['closed_count']) && count($users) === $sample['total_users'] && empty($sample['capped'])) {
+                $users = array_intersect_key($users, array_fill_keys($applied['users'], true));
+                $sample['sampling'] = 'online_bitmap_v3';
+                $sample['total_users'] = count($users);
+            }
+            $sample['incomplete_proof'] = !empty($sample['incomplete_proof']) || !$bitmapVerified || count($applied['users']) !== count($users)
+                || (isset($proof['closed_count']) && $sample['sampling'] !== 'online_bitmap_v3');
+            $verified = $bitmapVerified;
         }
         if ($applied !== null) {
             $applied['users'] = array_values(array_filter($applied['users'], static fn ($id) => isset($users[$id])));
@@ -55,8 +63,9 @@ class MachineRiskActivity
         $summary = $shared ? array_slice($users, 0, self::USERS, true) : $users;
         $this->append($key, $summary, $sample, $at, $now, $verified && !$shared, $shared ? null : $applied);
         if ($installation !== null) {
-            if ($shared) $verified = $applied !== null;
-            if ($shared && $verified && count($applied['users']) !== count($users)) $sample['incomplete_proof'] = true;
+            // A sibling going offline cannot make a missing scoped proof sufficient.
+            $verified = $applied !== null;
+            if ($verified && count($applied['users']) !== count($users)) $sample['incomplete_proof'] = true;
             $this->append($key . ':' . self::installationRef($machineId, $installation), $users, $sample, $at, $now, $verified, $applied);
             if ($applied !== null && $node->show === false) {
                 \App\Services\RiskCenter\ObservationDelivery::online($machineId,$nodeId,$installation,$applied,$now);
@@ -78,7 +87,7 @@ class MachineRiskActivity
             $through = $this->truncatedThrough($state);
             $row = ['at' => $at, 'received_at' => $now, 'users' => $users,
                 'total_users' => max(count($users), (int) ($sample['total_users'] ?? 0)),
-                'sampling' => in_array($sample['sampling'] ?? null, ['rotating_offset_v1', 'online_bitmap_v2'], true)
+                'sampling' => in_array($sample['sampling'] ?? null, ['rotating_offset_v1', 'online_bitmap_v2', 'online_bitmap_v3'], true)
                     ? $sample['sampling'] : 'bounded_report_order',
                 'capped' => (bool) ($sample['capped'] ?? false) || (int) ($sample['total_users'] ?? 0) > count($users),
                 'verified_source' => $verified, 'node_sync' => $applied] + (!empty($sample['incomplete_proof']) ? ['incomplete_proof' => true] : []);
@@ -88,7 +97,7 @@ class MachineRiskActivity
                 $payload = json_encode($row, JSON_THROW_ON_ERROR);
                 $digest = hash('sha256', $key . ':' . $payload);
                 $row = ['at' => $at, 'received_at' => $now, 'capped' => true, 'verified_source' => false,
-                    'sampling' => 'online_bitmap_v2', 'users' => [], 'node_sync' => null, 'total_users' => $row['total_users']];
+                    'sampling' => $row['sampling'], 'users' => [], 'node_sync' => null, 'total_users' => $row['total_users']];
                 if (Cache::put($key . ':online:' . $digest, $payload, self::RETENTION)) $row['online_digest'] = $digest;
             }
             $rows[] = $row;
@@ -181,7 +190,7 @@ class MachineRiskActivity
                     $confirmedUsers = array_fill_keys((array) ($proof['users'] ?? []), true);
                     unset($proof['users']);
                 }
-                if ($failureAt !== null && ($row['sampling'] ?? null) === 'online_bitmap_v2'
+                if ($failureAt !== null && in_array($row['sampling'] ?? null, ['online_bitmap_v2', 'online_bitmap_v3'], true)
                     && (!$confirmedUsers || array_diff_key($row['users'], $confirmedUsers))) $actionCoverage = false;
                 foreach ((array) ($row['users'] ?? []) as $id => $count) {
                     if (!isset($users[$id]) && count($users) >= MachineRiskNodeSync::MAX_ONLINE_USERS) { $capped = true; continue; }
