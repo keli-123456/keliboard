@@ -221,11 +221,11 @@ final class MachineRiskTest extends TestCase
         }
     }
 
-    private function sharedReporters(int $machineId, int $nodeId): array
+    private function sharedReporters(int $machineId, int $nodeId, string $protocol = 'hysteria'): array
     {
         $this->enable();
         $this->machine->forceFill(['id' => $machineId])->save();
-        $this->node->forceFill(['id' => $nodeId, 'machine_id' => $machineId])->save();
+        $this->node->forceFill(['id' => $nodeId, 'machine_id' => $machineId, 'type' => $protocol])->save();
         $ids = [str_repeat('a', 32), str_repeat('b', 32)];
         foreach ($ids as $id) {
             app(MachineIdentityGuard::class)->observeInstallation($machineId, $id);
@@ -238,7 +238,7 @@ final class MachineRiskTest extends TestCase
     private function runtimeFor(string $id, int $nodeId, int $ttl = 90): void
     {
         app(MachineAddressInventory::class)->record($this->machine, $id, [], time(), [
-            'valid_until' => time() + $ttl, 'configured_nodes' => [['id' => $nodeId, 'protocol' => 'hysteria', 'port' => 443]],
+            'valid_until' => time() + $ttl, 'configured_nodes' => [['id' => $nodeId, 'protocol' => $this->node->type, 'port' => 443]],
         ]);
     }
 
@@ -334,7 +334,7 @@ final class MachineRiskTest extends TestCase
     {
         $proof = app(MachineRiskNodeSync::class)->capture($this->machine, $installation, $node, $wire, time());
         self::assertNotNull($proof);
-        $job = new \App\Jobs\UpdateAliveDataJob(array_fill_keys(array_reverse($ids), ['192.0.2.42']), 'hysteria',
+        $job = new \App\Jobs\UpdateAliveDataJob(array_fill_keys(array_reverse($ids), ['192.0.2.42']), $this->node->type,
             $node, $at, "machine:$machine:$installation", $machine, $node, $proof);
         unserialize(serialize($job))->handle();
     }
@@ -437,6 +437,99 @@ final class MachineRiskTest extends TestCase
         self::assertArrayHasKey(138, $latest['users']);
         self::assertArrayNotHasKey(139, $latest['users']);
         self::assertTrue($latest['action_coverage']);
+    }
+
+    public function test_us3do_agent_mixed_wire_vector_keeps_third_account_unknown(): void
+    {
+        [, $installation] = $this->sharedReporters(19, 32, 'vless');
+        $sync = app(MachineRiskNodeSync::class);
+        $wire = 'v4.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.100.42.32.3.1.AQ.Ag.3b1eedb4b8937eb6e50efca72a040b2a62ad2771c67aa3f4e32bf6fb7d958ebe';
+        $proof = $sync->capture($this->machine, $installation, 32, $wire, 101);
+        $verified = $sync->forActivity(19, "machine:19:$installation", 32, 101, $proof, true, [3, 1, 2]);
+        self::assertSame([1], $verified['users']);
+        self::assertSame([2], $verified['closed_users']);
+        self::assertNull($sync->capture($this->machine, $installation, 32, $wire, 221));
+        self::assertNull($sync->capture($this->machine, $installation, 10, $wire, 101));
+        foreach (['AQ.AQ', 'AQ.AgA', 'AQ.CA'] as $invalid) {
+            self::assertNull($sync->capture($this->machine, $installation, 32, str_replace('AQ.Ag', $invalid, $wire), 101));
+        }
+    }
+
+    public static function mixedBatches(): iterable
+    {
+        // First two: observed #19 batch sizes, synthetic live/closed partitions.
+        yield 'HY2 single installation' => [10, 487, 450, false];
+        yield 'VLESS single installation' => [32, 565, 230, false];
+        yield 'HY2 shared' => [10, 458, 422, true];
+        yield 'VLESS shared' => [32, 535, 200, true];
+        yield 'maximum wire' => [32, 4096, 200, true];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('mixedBatches')]
+    public function test_us3do_keeps_only_live_and_unknown_in_review_without_changing_online_counts(
+        int $node, int $total, int $live, bool $shared
+    ): void
+    {
+        Schema::table('v2_user', function (Blueprint $table): void {
+            $table->integer('online_count')->default(0); $table->timestamp('last_online_at')->nullable();
+        });
+        $sync = app(MachineRiskNodeSync::class);
+        $at = time() - 3;
+        $protocol = $node === 32 ? 'vless' : 'hysteria';
+        if (!$shared) {
+            $this->enable();
+            $this->machine->forceFill(['id' => 19])->save();
+            $this->node->forceFill(['id' => $node, 'machine_id' => 19, 'type' => $protocol])->save();
+            $a = str_repeat('a', 32); $b = str_repeat('b', 32);
+            app(MachineIdentityGuard::class)->observeInstallation(19, $b);
+            $this->runtimeFor($b, $node);
+        } else {
+            [$a, $b] = $this->sharedReporters(19, $node, $protocol);
+        }
+        $ids = range(1, $total);
+        // Simulate one missing close, not an inference about the original traffic.
+        $encode = function (array $selected) use ($total): string {
+            $bytes = array_fill(0, intdiv($total + 7, 8), 0);
+            foreach ($selected as $id) $bytes[intdiv($id - 1, 8)] |= 1 << (($id - 1) % 8);
+            return rtrim(strtr(base64_encode(pack('C*', ...$bytes)), '+/', '-_'), '=');
+        };
+        $make = function (array $closed, int $count, ?int $sampledAt = null) use ($encode, $ids, $node, $total, $live, $b, $at): string {
+            $prefix = 'v4.' . str_repeat('a', 32) . '.' . ($sampledAt ?? $at) . ".42.$node.$total.$count."
+                . $encode(range(1, $live)) . '.' . $encode($closed);
+            return $prefix . '.' . hash('sha256', "19:$b:$prefix:" . pack('N*', ...$ids));
+        };
+        $closed = range($live + 1, $total - 1);
+        if (!$shared) {
+            // Same timestamp, masks and big-endian IDs as the Rust Agent vectors.
+            $digest = match ($total) {
+                487 => '85c636d26d0c29d3231a40358a34c29720cd9de9926f059aca618528c94aabb2',
+                565 => 'd52787909f4bad83897bc9c6c6108b4d9ca1db4bd73ff9335ba1b5851fc8ee4d',
+            };
+            self::assertStringEndsWith('.' . $digest, $make($closed, count($closed), 100));
+        }
+        $wire = $make($closed, count($closed));
+        if ($total === 4096) self::assertGreaterThan(850, strlen($wire));
+        $this->submitBitmap(19, $node, $b, $at, $ids, $wire);
+        $key = \App\Services\UserOnlineService::nodeUsersCacheKey($protocol, $node, "machine:19:$b");
+        self::assertSame($ids, Cache::get($key));
+        $window = $this->bitmapWindow(19, $b, time() + 1);
+        self::assertSame(['online_bitmap_v4'], $window['sampling_methods']);
+        self::assertFalse($window['action_coverage']);
+        self::assertFalse($window['capped']);
+        self::assertCount($live + 1, $window['users']);
+        $remaining = array_keys($window['users']); sort($remaining);
+        self::assertSame([...range(1, $live), $total], $remaining);
+        self::assertNull($window['users'][$total]['failure_window_by_node'][$node]['node_sync']);
+        self::assertSame(42, $window['users'][1]['failure_window_by_node'][$node]['node_sync']['revision']);
+        foreach ([$make([1], 1), $make($closed, 1), $make([...$closed, $total], count($closed) + 1),
+            substr($wire, 0, -1) . (str_ends_with($wire, '0') ? '1' : '0')] as $bad) {
+            $proof = $sync->capture($this->machine, $b, $node, $bad, $at);
+            self::assertNull($sync->forActivity(19, "machine:19:$b", $node, $at, $proof, true, $ids));
+        }
+        $replay = $sync->capture($this->machine, $a, $node, $wire, $at);
+        self::assertNull($sync->forActivity(19, "machine:19:$a", $node, $at, $replay, true, $ids));
+        $proof = $sync->capture($this->machine, $b, $node, $wire, $at);
+        self::assertNull($sync->forActivity(19, "machine:19:$b", $node, $at, $proof, true, range(2, $total + 1)));
     }
 
     public function test_shared_21_unknown_accounts_are_not_closed_and_mismatched_partitions_block_actions(): void

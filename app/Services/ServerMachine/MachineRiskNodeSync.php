@@ -16,8 +16,8 @@ final class MachineRiskNodeSync
     public function capture(ServerMachine $machine, string $installation, int $node, mixed $header, int $now): ?array
     {
         if (!$machine->is_active || !config('app.key') || !NodeReportSource::installation($installation)
-            || !is_string($header) || strlen($header) > 850
-            || !preg_match('/^v[123]\.([a-f0-9]{32})\.([1-9][0-9]{0,10})\.([1-9][0-9]{0,18})\.([1-9][0-9]{0,9})\.(.+)$/D', $header, $parts)) {
+            || !is_string($header) || strlen($header) > (str_starts_with($header, 'v4.') ? 1536 : 850)
+            || !preg_match('/^v[1234]\.([a-f0-9]{32})\.([1-9][0-9]{0,10})\.([1-9][0-9]{0,18})\.([1-9][0-9]{0,9})\.(.+)$/D', $header, $parts)) {
             return null;
         }
         $at = (int) $parts[2]; $revision = (int) $parts[3];
@@ -25,6 +25,19 @@ final class MachineRiskNodeSync
         $receipt = ['run_id' => $parts[1], 'sampled_at' => $at, 'revision' => $revision,
             'node_id' => $node, 'source' => 'machine:' . $machine->id . ':' . $installation,
             'authority' => app(MachineRiskEventService::class)->authority($machine)];
+        if (str_starts_with($header, 'v4.')) {
+            if (!preg_match('/^([1-9][0-9]{0,3})\.([1-9][0-9]{0,3})\.([A-Za-z0-9_-]{1,683})\.([A-Za-z0-9_-]{1,683})\.([a-f0-9]{64})$/D', $parts[5], $fields)) return null;
+            $count = (int) $fields[1];
+            $closed = (int) $fields[2];
+            if ($count > self::MAX_ONLINE_USERS || $closed + 1 >= $count) return null;
+            // Reject malformed masks before the queue selects the full online list.
+            // The consumer independently checks both masks and the ordered-ID digest.
+            $liveBits = $this->decodeMask($fields[3], $count);
+            $closedBits = $this->decodeMask($fields[4], $count);
+            if ($liveBits === null || $closedBits === null || trim($liveBits & $closedBits, "\0") !== '') return null;
+            return $receipt + ['count' => $count, 'closed_count' => $closed,
+                'bitmap' => $fields[3], 'closed_bitmap' => $fields[4], 'digest' => $fields[5]];
+        }
         if (!str_starts_with($header, 'v1.')) {
             $partitioned = str_starts_with($header, 'v3.');
             if (!preg_match('/^([1-9][0-9]{0,3})\.(?:([1-9][0-9]{0,3})\.)?([A-Za-z0-9_-]{1,683})\.([a-f0-9]{64})$/D', $parts[5], $fields)) return null;
@@ -69,12 +82,23 @@ final class MachineRiskNodeSync
             || !hash_equals((string) ($proof['authority'] ?? ''), app(MachineRiskEventService::class)->authority($owner))) return null;
         if (($shared || isset($proof['bitmap'])) && !$this->currentRuntime($owner, $installation, $node)) return null;
         if (isset($proof['bitmap'])) {
-            $proof['users'] = $this->bitmapUsers($machine, $installation, $proof, $onlineIds);
-            if (!$proof['users']) return null;
-        } elseif (isset($proof['closed_count']) || !is_array($proof['users'] ?? null) || count($proof['users']) > MachineRiskActivity::USERS) {
+            $verified = $this->bitmapUsers($machine, $installation, $proof, $onlineIds);
+            if (!$verified) return null;
+            return $verified + array_intersect_key($proof, array_flip(['revision', 'sampled_at', 'run_id', 'closed_count']));
+        } elseif (isset($proof['closed_count']) || isset($proof['closed_bitmap']) || !is_array($proof['users'] ?? null) || count($proof['users']) > MachineRiskActivity::USERS) {
             return null;
         }
         return array_intersect_key($proof, array_flip(['revision', 'sampled_at', 'run_id', 'users', 'closed_count']));
+    }
+
+    private function decodeMask(mixed $mask, int $count): ?string
+    {
+        if (!is_string($mask) || strlen($mask) > 683) return null;
+        $bits = base64_decode(strtr($mask, '-_', '+/'), true);
+        if ($bits === false || strlen($bits) !== intdiv($count + 7, 8)
+            || rtrim(strtr(base64_encode($bits), '+/', '-_'), '=') !== $mask
+            || ($count % 8 && (ord($bits[-1]) >> ($count % 8)) !== 0)) return null;
+        return $bits;
     }
 
     // The digest binds bit positions to this authenticated request, not to a prior online list.
@@ -85,24 +109,36 @@ final class MachineRiskNodeSync
         if ($count !== ($proof['count'] ?? null) || $count > self::MAX_ONLINE_USERS
             || ($closed === null && $count <= MachineRiskActivity::USERS)
             || ($closed !== null && (!is_int($closed) || $closed < 1 || $closed >= $count))) return null;
-        $bits = base64_decode(strtr($proof['bitmap'], '-_', '+/'), true);
-        if ($bits === false || strlen($bits) !== intdiv($count + 7, 8)
-            || rtrim(strtr(base64_encode($bits), '+/', '-_'), '=') !== $proof['bitmap']
-            || ($count % 8 && (ord($bits[-1]) >> ($count % 8)) !== 0)) return null;
+        $bits = $this->decodeMask($proof['bitmap'], $count);
+        if ($bits === null) return null;
+        $ended = null;
+        if (isset($proof['closed_bitmap'])) {
+            $ended = $this->decodeMask($proof['closed_bitmap'], $count);
+            if ($closed === null || $ended === null || trim($bits & $ended, "\0") !== '') return null;
+        }
         sort($ids, SORT_NUMERIC);
         $previous = 0;
         $users = [];
+        $closedUsers = [];
         foreach ($ids as $i => $id) {
             if (!is_int($id) || $id <= $previous || $id > 4294967295) return null;
             $previous = $id;
             if (ord($bits[intdiv($i, 8)]) & (1 << ($i % 8))) $users[] = $id;
+            if ($ended !== null && (ord($ended[intdiv($i, 8)]) & (1 << ($i % 8)))) $closedUsers[] = $id;
         }
-        if ($closed !== null && count($users) + $closed !== $count) return null;
-        $parts = [$closed === null ? 'v2' : 'v3', $proof['run_id'], $proof['sampled_at'], $proof['revision'], $proof['node_id'], $count];
+        if (!$users) return null;
+        if ($ended !== null) {
+            if (count($closedUsers) !== $closed || count($users) + $closed >= $count) return null;
+        } elseif ($closed !== null && count($users) + $closed !== $count) return null;
+        $version = $ended !== null ? 'v4' : ($closed === null ? 'v2' : 'v3');
+        $parts = [$version, $proof['run_id'], $proof['sampled_at'], $proof['revision'], $proof['node_id'], $count];
         if ($closed !== null) $parts[] = $closed;
-        $prefix = implode('.', [...$parts, $proof['bitmap']]);
+        $parts[] = $proof['bitmap'];
+        if ($ended !== null) $parts[] = $proof['closed_bitmap'];
+        $prefix = implode('.', $parts);
         $digest = hash('sha256', "$machine:$installation:$prefix:" . pack('N*', ...$ids));
-        return hash_equals($digest, $proof['digest'] ?? '') ? $users : null;
+        if (!hash_equals($digest, $proof['digest'] ?? '')) return null;
+        return $ended === null ? ['users' => $users] : ['users' => $users, 'closed_users' => $closedUsers];
     }
 
     public static function validReceipt(array $proof, int $receivedAt): bool
