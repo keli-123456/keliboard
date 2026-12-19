@@ -68,11 +68,13 @@ class WsServer extends Command
         $server->reusePort = false;
         $sshBridge = app(\App\Services\ServerMachine\MachineSshBridge::class);
         $terminalBridge = app(\App\Services\ServerMachine\MachineTerminalBridge::class);
+        $dnsBridge = app(\App\Services\ServerMachine\MachineDnsBridge::class);
         $connections = [];
         $terminalBridge->controls(function (int $machineId, ?string $installation, ?string $ref) use (&$connections) {
             return app(\App\Services\ServerMachine\MachineTerminalService::class)->resolveControl($connections, $machineId, $installation, $ref);
         });
-        $server->onWebSocketConnect = function ($connection, $request) use ($sshBridge, $terminalBridge) {
+        $server->onWebSocketConnect = function ($connection, $request) use ($sshBridge, $terminalBridge, $dnsBridge) {
+            if ($dnsBridge->connect($connection, $request)) return;
             if ($terminalBridge->connect($connection, $request)) return;
             if ($sshBridge->connect($connection, $request)) return;
             $connection->xboard_forwarded_ip = $this->resolveHandshakeRemoteIp($connection, $request);
@@ -89,6 +91,7 @@ class WsServer extends Command
             $redisConnection,
             $redisQueue,
             $queueBatchSize,
+            $dnsBridge,
             $snapshotPath,
             $receiptPath,
             $host,
@@ -96,6 +99,7 @@ class WsServer extends Command
             $sshBridge
         ) {
             $sshBridge->start();
+            $timerClass::add(1, fn () => $dnsBridge->tick());
             $this->writeSnapshot($snapshotPath, $host, $port, $realtimeEnabled, $connections);
             $this->writeReceiptSnapshot($receiptPath, $receiptState);
 
@@ -179,7 +183,12 @@ class WsServer extends Command
             });
         };
 
-        $server->onMessage = function ($connection, $message) use ($authenticator, &$connections, &$receiptState, $realtimeEnabled, $snapshotPath, $receiptPath, $host, $port, $sshBridge, $terminalBridge) {
+        $server->onMessage = function ($connection, $message) use ($authenticator, &$connections, &$receiptState, $realtimeEnabled, $snapshotPath, $receiptPath, $host, $port, $sshBridge, $terminalBridge, $dnsBridge) {
+            if ($connection->machine_dns ?? false) {
+                if ($realtimeEnabled) $dnsBridge->request($connection, (string) $message, $connections);
+                else $connection->close();
+                return;
+            }
             if ($connection->agent_terminal ?? false) { $terminalBridge->message($connection, (string) $message); return; }
             if ($connection->machine_ssh ?? false) { $sshBridge->message($connection, (string) $message); return; }
             if (!$realtimeEnabled) {
@@ -192,6 +201,13 @@ class WsServer extends Command
                 if (!(bool) ($connection->xboard_authenticated ?? false)) {
                     $connection->close();
                 }
+                return;
+            }
+
+            // Handle diagnostics before the health, metadata snapshot and durable receipt paths.
+            if (($payload['type'] ?? null) === 'dns_top_result') {
+                if (!($connection->xboard_authenticated ?? false)) $connection->close();
+                elseif (strlen((string) $message) <= 16384) $dnsBridge->result($connection, $payload, $connections);
                 return;
             }
 
@@ -247,6 +263,8 @@ class WsServer extends Command
                 $connection->xboard_input_node_id = (string) $auth['input_node_id'];
                 $connection->xboard_server_id = $serverInfo ? (int) $serverInfo->id : 0;
                 $connection->xboard_machine_id = isset($auth['machine']) ? (int) $auth['machine']->id : null;
+                $connection->xboard_dns_ref = \App\Services\Node\NodeReportSource::installation($payload['dns_top_ref'] ?? null);
+                $connection->xboard_dns_machine_hash = isset($auth['machine']) ? hash('sha256', $auth['machine']->token) : null;
                 $connection->xboard_terminal_protocol = ($payload['terminal_protocol'] ?? null) === 1 ? 1 : 0;
                 $connection->xboard_terminal_consent = is_bool($payload['terminal_consent'] ?? null) ? $payload['terminal_consent'] : null;
                 $connection->xboard_terminal_enabled = $connection->xboard_machine_id !== null
@@ -303,7 +321,9 @@ class WsServer extends Command
             }
         };
 
-        $server->onClose = function ($connection) use (&$connections, $snapshotPath, $host, $port, $realtimeEnabled, $sshBridge, $terminalBridge) {
+        $server->onClose = function ($connection) use (&$connections, $snapshotPath, $host, $port, $realtimeEnabled, $sshBridge, $terminalBridge, $dnsBridge) {
+            $dnsBridge->close($connection);
+            if ($connection->machine_dns ?? false) return;
             if ($connection->agent_terminal ?? false) { $terminalBridge->close($connection); return; }
             $terminalBridge->controlClosed($connection);
             if ($connection->machine_ssh ?? false) { $sshBridge->close($connection); return; }
