@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\Unit\Services;
 
+use App\Http\Controllers\V2\Admin\OperationTaskController;
 use App\Models\AdminOperationTask;
 use App\Models\AdminOperationTaskItem;
 use App\Models\User;
@@ -11,6 +12,7 @@ use App\Services\AdminOperationExecutor;
 use App\Services\AdminOperationTaskService;
 use Illuminate\Contracts\Bus\Dispatcher;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use RuntimeException;
@@ -52,6 +54,20 @@ final class AdminOperationTaskServiceTest extends TestCase
             public function pipeThrough(array $pipes) { return $this; }
             public function map(array $map) { return $this; }
         });
+    }
+
+    public function test_empty_list_reports_the_configured_task_size_limit(): void
+    {
+        $this->bindJsonResponseFactory();
+        config(['admin_operations.max_items' => 73]);
+        $admin = new User();
+        $admin->id = 17;
+        $request = Request::create('/system/operation-tasks', 'GET');
+        $request->setUserResolver(static fn () => $admin);
+        $response = app(OperationTaskController::class)->index($request);
+
+        $this->assertSame('73', $response->headers->get('X-Operation-Max-Items'));
+        $this->assertSame([], $response->getData(true)['data']);
     }
 
     public function test_process_persists_partial_progress_and_failure_details(): void

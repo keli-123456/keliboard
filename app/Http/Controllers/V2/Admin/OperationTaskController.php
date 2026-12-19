@@ -24,7 +24,8 @@ class OperationTaskController extends Controller
             ->values()
             ->all();
 
-        return $this->success($items);
+        return $this->success($items)
+            ->header('X-Operation-Max-Items', (string) config('admin_operations.max_items', 5000));
     }
 
     public function store(Request $request): JsonResponse
