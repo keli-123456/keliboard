@@ -467,15 +467,54 @@ final class Ipv4ObservationTest extends TestCase
         Carbon::setTestNow(Carbon::createFromTimestampUTC(100));
         $observer=$this->createMock(\App\Services\ServerMachine\Cloud\MachineFailoverObserver::class);
         $observer->expects(self::never())->method('collectLocked');
-        $observer->expects(self::once())->method('observationNodeSample')->willReturn(['checked_at'=>100,'interval'=>5,
-            'valid_until'=>120,'installation_id'=>'a','context_key'=>hash('sha256','test'),'reason'=>'ipv4_reachable',
-            'targets'=>[['source_ip'=>self::IP,'status'=>'reachable']]]);
+        $observer->expects(self::exactly(3))->method('observationNodeSample')->willReturnCallback(static function () {
+            $at = now()->timestamp;
+            return ['checked_at'=>$at,'interval'=>5, 'valid_until'=>120,'installation_id'=>'a',
+                'context_key'=>hash('sha256','test'),'reason'=>$at === 100 ? 'ipv4_reachable' : 'ipv4_all_failed',
+                'targets'=>[['source_ip'=>self::IP,'status'=>$at === 100 ? 'reachable' : 'unreachable']]];
+        });
         $collector=new \App\Services\ServerMachine\Cloud\MachineFailoverSourceCollector($observer,app(\App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry::class));
+        $guard = $collector->databaseGuard('');
+        $writes = 0;
+        DB::connection()->beforeExecuting(function ($sql) use ($guard, &$writes) {
+            if (!preg_match('/^(insert|update|delete)/i', $sql)) return;
+            $writes++;
+            $guard(str_replace('"', chr(96), $sql));
+            foreach (['delete from `v2_risk_observer_round`', 'update `v2_risk_observer` set `enabled` = ? where `id` = ?',
+                'insert into `v2_risk_observer_delivery` (id) values (?)', 'update `v2_machine_failover_plan` set status = ?',
+                'update `v2_user` set `uuid` = ? where `id` = ?'] as $forbidden) {
+                try { $guard($forbidden); self::fail($forbidden); }
+                catch (\LogicException $e) { self::assertSame('collector_database_scope_rejected', $e->getMessage()); }
+            }
+        });
         self::assertSame([], $collector->tick()['errors']);
         self::assertSame([], $collector->tick()['errors']);
+        foreach ([105, 110] as $at) {
+            Carbon::setTestNow(Carbon::createFromTimestampUTC($at));
+            self::assertSame([], $collector->tick()['errors']);
+        }
+        self::assertGreaterThan(3, $writes);
+        self::assertSame(110, DB::table(W::R)->value('sealed_at'));
+        $guard('update `v2_machine_failover_plan` set status = ?');
+        try { $guard('update `v2_risk_observer` set `state` = ? where `id` = ?'); self::fail('review guard leaked'); }
+        catch (\LogicException $e) { self::assertSame('collector_database_scope_rejected', $e->getMessage()); }
         self::assertSame(1,DB::table(W::R)->count());
         self::assertSame(0,DB::table('v2_machine_failover_execution')->count());
         self::assertSame(0,DB::table('v2_machine_failover_service_auto')->count());
+    }
+
+    public function test_policy_lock_skips_busy_rows_on_supported_engines(): void
+    {
+        $method = new \ReflectionMethod(\App\Services\ServerMachine\Cloud\MachineFailoverSourceCollector::class, 'policyRead');
+        foreach ([['8.0.36', false, true], ['5.7.44', false, false], ['10.11.6', true, true], ['10.2.9', true, false]] as [$version,$maria,$skip]) {
+            $db = $this->createMock(\Illuminate\Database\MySqlConnection::class);
+            $db->method('getDriverName')->willReturn('mysql');
+            $db->method('getServerVersion')->willReturn($version);
+            $db->method('isMaria')->willReturn($maria);
+            [$lock, $select] = $method->invoke(null, $db);
+            self::assertSame($skip ? 'for update nowait' : true, $lock);
+            self::assertSame($version === '5.7.44' ? '/*+ MAX_EXECUTION_TIME(75) */ *' : null, $select);
+        }
     }
 
     public function test_review_endpoints_require_admin_and_pending_round_does_not_expose_seed(): void

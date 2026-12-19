@@ -34,7 +34,8 @@ final class MachineFailoverServiceAuto
             && $automatic['next_check_at'] + self::SCAN_LEASE < $now)
             return ['state' => 'attention', 'reason' => 'scan_overdue'];
         if ($reason) return ['state' => self::transient($reason) ? 'waiting' : 'attention', 'reason' => $reason];
-        return ['state' => empty($automatic['last_checked_at']) ? 'pending' : 'checked', 'reason' => null];
+        $last = array_key_exists('last_decision_at', $automatic) ? $automatic['last_decision_at'] : ($automatic['last_checked_at'] ?? null);
+        return ['state' => !$last ? 'pending' : 'checked', 'reason' => null];
     }
 
     public function __construct(private MachineFailoverServiceRegistry $registry) {}
@@ -49,6 +50,10 @@ final class MachineFailoverServiceAuto
             'blocker' => $row->blocker ?? null] + (!$timing ? [] : [
                 'interval_seconds' => (int) ($row->check_interval_seconds ?? self::LEGACY_INTERVAL),
                 'last_checked_at' => isset($row->last_checked_at) ? (int) $row->last_checked_at : null,
+                ...($row && property_exists($row, 'last_decision_at')
+                    ? ['last_decision_at' => isset($row->last_decision_at) ? (int) $row->last_decision_at : null] : []),
+                'scan_state' => !empty($row->enabled) && isset($row->scan_due_at) && $row->next_check_at > now()->timestamp
+                    ? (isset($row->scan_ticket) ? 'queued' : 'scanning') : null,
                 'next_check_at' => empty($row->enabled) ? null : (int) ($row->scan_due_at ?? $row->next_check_at),
             ]);
     }
@@ -160,7 +165,8 @@ final class MachineFailoverServiceAuto
             DB::table(self::TABLE)->updateOrInsert(['service_id' => $service], ['enabled' => $enabled, 'admin_id' => $admin,
                 'service_revision' => $revision, 'generation' => $generation + 1, 'context_hash' => $hash, 'binding_id' => $binding?->id,
                 'changed_at' => now()->timestamp, 'next_check_at' => 0, 'scan_ticket' => null, 'blocker' => null]
-                + ($timing ? ['scan_due_at' => null] + ($enabled ? ['last_checked_at' => null] : []) : []));
+                + ($timing ? ['scan_due_at' => null] + ($enabled ? ['last_checked_at' => null] : []) : [])
+                + ($enabled && Schema::hasColumn(self::TABLE, 'last_decision_at') ? ['last_decision_at' => null] : []));
             return self::present($query->first(), $timing);
         }));
     }
@@ -240,8 +246,9 @@ final class MachineFailoverServiceAuto
             ->update(['scan_ticket'=>null,'next_check_at'=>$until])) return;
         $row->next_check_at = $until;
         $scope = $this->leaseScope($row);
+        $decided = false;
         try {
-            $reason = $this->scan($row);
+            $reason = $this->scan($row, $decided);
         } catch (\Illuminate\Contracts\Cache\LockTimeoutException) {
             $this->retryScan($row, 'scan_busy');
             return;
@@ -257,13 +264,14 @@ final class MachineFailoverServiceAuto
         }
         $completed = now()->timestamp;
         $short = in_array($reason, ['dns_writer_busy', 'scan_busy'], true);
-        $scope->whereNull('scan_ticket')->update(['blocker' => $reason] + (property_exists($row, 'check_interval_seconds')
+        $decision = $decided && property_exists($row, 'last_decision_at') ? ['last_decision_at' => $completed] : [];
+        $scope->whereNull('scan_ticket')->update(['blocker' => $reason] + $decision + (property_exists($row, 'check_interval_seconds')
             ? ['last_checked_at' => $completed, 'scan_due_at' => null,
                 'next_check_at' => $short ? $completed + self::LEGACY_INTERVAL : DB::raw($completed . ' + check_interval_seconds')]
             : ['next_check_at' => $completed + self::LEGACY_INTERVAL]));
     }
 
-    private function scan(object $row): ?string
+    private function scan(object $row, bool &$decided = false): ?string
     {
         $service = (int) $row->service_id;
         $generation = (int) $row->generation;
@@ -314,6 +322,7 @@ final class MachineFailoverServiceAuto
                 }
             }
             $observer = app(MachineFailoverObserver::class);
+            $evaluated = [];
             $qualified = [];
             $retries = [];
             $deferred = [];
@@ -346,6 +355,7 @@ final class MachineFailoverServiceAuto
                 foreach ($inherited as $child) {
                     try {
                         $sample = $observer->latestRegistered($child->policy_id);
+                        $evaluated[] = !$child->auto_task_id && in_array($sample['state'] ?? null, ['healthy', 'failed'], true);
                         if ($scopeVerified) {
                             // Do not change another record in the same inventory while
                             // its anchor or signed DNS receipt is being re-established.
@@ -388,6 +398,7 @@ final class MachineFailoverServiceAuto
                     $reason = self::preferIssue($reason, self::reason($error));
                     continue;
                 }
+                $evaluated[] = in_array($sample['state'] ?? null, ['healthy', 'failed'], true);
                 if ($transition || $anchorIssue) continue;
                 if (($sample['state'] ?? null) !== 'failed' || empty($sample['threshold_reached'])) continue;
                 $qualified[] = $member['policy_id'];
@@ -399,6 +410,9 @@ final class MachineFailoverServiceAuto
                 $this->refreshExecutionScope($row, $snapshot, $reason);
                 return null;
             }
+            // A lease, enrollment step or a partial roster is not a service decision.
+            $decided = !$transition && !$anchorIssue && !$reason && $evaluated && !in_array(false, $evaluated, true)
+                && count($evaluated) === count($snapshot['members']) + count($inherited ?? []);
             if ($qualified && !(Schema::hasColumn('v2_machine_failover_member','auto_task_id')
                 && MachineFailoverMember::query()->where('service_id',$service)->whereNotNull('auto_task_id')->exists())
                 && !MachineFailoverExecution::query()->where('service_id', $row->service_id)->where('status', 'running')->exists()) {
@@ -533,7 +547,8 @@ final class MachineFailoverServiceAuto
             $prefs->update(['service_revision' => $revision, 'context_hash' => $hash, 'binding_id' => $active?->id,
                 'generation' => $row->generation + 1, 'changed_at' => $now, 'blocker' => $observationIssue,
                 'next_check_at' => $now + ($row->check_interval_seconds ?? self::LEGACY_INTERVAL)]
-                + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => null, 'last_checked_at' => $now] : []));
+                + (property_exists($row, 'scan_due_at') ? ['scan_due_at' => null, 'last_checked_at' => $now] : [])
+                + (property_exists($row, 'last_decision_at') ? ['last_decision_at' => null] : []));
         }));
     }
 

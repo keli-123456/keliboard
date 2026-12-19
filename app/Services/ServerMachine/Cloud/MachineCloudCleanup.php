@@ -137,10 +137,10 @@ final class MachineCloudCleanup
                         $listed = $inventory[$r->external_id] ?? null;
                         // Normal listed, unmarked machines need no per-instance GET or mutation.
                         if ($listed && !$r->cleanup_state && !$r->dns_hold) return;
-                        $this->registry->locked(fn () => $this->cloud->withResource($r->id, function ($current, $account) use ($listed, $a) {
+                        $this->cloud->withResource($r->id, function ($current, $account) use ($listed, $a) {
                             if ($account->id !== $a->id || $account->revision !== $a->revision) throw new CloudException('config_changed');
                             $this->reconcile($current, $account, $listed);
-                        }));
+                        });
                     } catch (\Throwable) {
                         ++$counts['errors'];
                         Log::warning('Cloud cleanup: resource check incomplete', ['account' => $a->id, 'resource' => $r->id]);

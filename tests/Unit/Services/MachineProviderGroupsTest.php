@@ -526,7 +526,10 @@ class MachineProviderGroupsTest extends TestCase
         $task = Task::query()->sole();
         self::assertSame($child['id'], $task->payload['pending_source']['id']);
         if ($scenario === 'locked_source') {
-            self::assertSame('task_active', (clone $auto)->value('blocker'));
+            // This fixture has a DNS set but no writer authorization. The
+            // actionable issue outranks the lock timeout on the original source.
+            self::assertContains($scope['members'][0]['policy_id'], $checked);
+            self::assertSame('automatic_dns_not_authorized', (clone $auto)->value('blocker'));
             $tick(); $tick();
             self::assertSame(1,$seen);
             self::assertSame($task->id,Task::query()->sole()->id);
@@ -1926,7 +1929,11 @@ class MachineProviderGroupsTest extends TestCase
                 $publish($packet($source->installation_id,$source->ip,$clock->at+$delta,false));
                 $scan();
             }
-            self::assertSame('replacement_cooldown',DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->value('blocker'));
+            // The sibling's credentials require intervention even while this
+            // member is cooling. Verify the actual retry clock independently.
+            self::assertTrue($clock->cooling($clock->lastAutomatic($policy)));
+            self::assertGreaterThan(1, $checks);
+            self::assertSame('credential_health_blocked',DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id',$service)->value('blocker'));
             self::assertSame(1,$creates);
             self::assertSame('active',$source->fresh()->status);
             self::assertSame('active',$sibling->fresh()->status);

@@ -200,12 +200,20 @@ final class MachineCloudRetirement
             default => throw new CloudException('unsupported_provider'),
         };
         $this->checkWriters($r, $native);
-        $this->checkDns(self::addresses($r->public_ips), $native);
+        $deadline = microtime(true) + 10;
+        $inventory = $this->dnsInventory();
+        $this->checkDns(self::addresses($r->public_ips), $native, $inventory, $deadline);
         $exact = app(MachineCloudService::class)->provider($a)->instance($a, $id);
         $observed = clone $r; $observed->fill($exact);
         if (!hash_equals($pin, self::pin($observed, $a))) throw new CloudException('identity_changed');
-        $this->checkWriters($r, $native);
-        $commitIntent();
+        // Only local checks and the irreversible intent run under the registry
+        // lock. withResource still serializes the provider identity until DELETE returns.
+        app(MachineFailoverServiceRegistry::class)->tryRetirementCommit(function () use ($r, $native, $inventory, $deadline, $commitIntent) {
+            $this->checkWriters($r, $native);
+            if ($inventory !== $this->dnsInventory() || microtime(true) >= $deadline)
+                throw new CloudException('dns_inventory_incomplete');
+            $commitIntent();
+        });
         // An unknown outcome is not retryable. Subsequent sweeps only read the exact identity.
         $response = app(CloudEgressTransport::class)->account($a, 'DELETE', $url . $id);
         if (!$response->successful()) throw new CloudException('cleanup_outcome_unknown');
@@ -254,16 +262,27 @@ final class MachineCloudRetirement
         }
     }
 
-    private function checkDns(array $ips, ?array $native): void
+    private function dnsInventory(): array
     {
-        $deadline = microtime(true) + 10;
-        $sets = MachineFailoverDnsSet::query()->cursor();
+        $columns = ['id', 'revision', 'credential_id', 'zone', 'hostname'];
+        return [
+            'sets' => MachineFailoverDnsSet::query()->useWritePdo()->orderBy('id')->get()->map->getAttributes()->all(),
+            'bindings' => MachineDnsBinding::query()->useWritePdo()->orderBy('id')->get([...$columns, 'last_ip'])->toArray(),
+            'owned' => MachineOwnedDns::query()->useWritePdo()->orderBy('id')->get([...$columns, 'credential_revision', 'ip'])->toArray(),
+            'credentials' => MachineDnsCredential::query()->useWritePdo()->orderBy('id')->pluck('revision', 'id')->all(),
+            'entries' => app(MachineEntryDomainChange::class)->retirementScopes(),
+        ];
+    }
+
+    private function checkDns(array $ips, ?array $native, array $snapshot, float $deadline): void
+    {
         $pending = $native['runs'] ?? [];
         $child = $native['child'] ?? null;
         $inventory = [];
-        $read = function (array $scope) use ($ips, $deadline, &$inventory) {
+        $read = function (array $scope) use ($ips, $snapshot, $deadline, &$inventory) {
             if (microtime(true) >= $deadline) throw new CloudException('dns_inventory_incomplete');
-            $c = MachineDnsCredential::query()->findOrFail($scope['credential_id']);
+            $c = MachineDnsCredential::query()->useWritePdo()->findOrFail($scope['credential_id']);
+            if (($snapshot['credentials'][$c->id] ?? null) !== $c->revision) throw new CloudException('dns_credential_changed');
             $key = MachineIntentJson::encode([$c->id,$c->revision,$scope['credential_revision'] ?? $c->revision,
                 $scope['provider'] ?? $c->provider,$scope['zone'],$scope['hostname']]);
             if (isset($inventory[$key])) return $inventory[$key];
@@ -276,7 +295,8 @@ final class MachineCloudRetirement
             }
             return $inventory[$key] = $records;
         };
-        foreach ($sets as $set) {
+        foreach ($snapshot['sets'] as $attributes) {
+            $set = (new MachineFailoverDnsSet())->newFromBuilder($attributes);
             $records = $read($set->toArray());
             if ($child && $set->id === $child['scope']['set']) {
                 if ($child['completed_at'] + $child['scope']['ttl'] > now()->timestamp) throw new CloudException('dns_propagation_pending');
@@ -294,8 +314,12 @@ final class MachineCloudRetirement
             unset($pending[$set->id]);
         }
         if ($pending || $child) throw new CloudException('dns_inventory_incomplete');
-        foreach (MachineDnsBinding::query()->cursor() as $binding) $read($binding->only(['credential_id','zone','hostname']));
-        foreach (MachineOwnedDns::query()->cursor() as $dns) $read($dns->only(['credential_id','credential_revision','zone','hostname']));
+        foreach ($snapshot['bindings'] as $binding) $read($binding);
+        foreach ($snapshot['owned'] as $dns) $read($dns);
+        foreach ($snapshot['entries'] as $entry) {
+            $read($entry['wire']);
+            if (isset($entry['target'])) $read($entry['target']);
+        }
     }
 
     // The full inventory has already been checked for old addresses. A managed

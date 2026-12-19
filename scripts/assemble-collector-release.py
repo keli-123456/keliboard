@@ -11,7 +11,7 @@ import tempfile
 GUARDS = ("SourceCollector", "Observer", "Offline", "AcceptedReports", "ReportPair", "Pool", "OperatorPermit")
 REQUIRED = {"artisan", "composer.json", "composer.lock", "bootstrap/app.php", "routes/console.php",
             "vendor/autoload.php", "vendor/composer/autoload_real.php", "bootstrap/cache/packages.php",
-            "scripts/start-failover-collector.sh",
+            "scripts/start-failover-collector.sh", "app/Services/RiskCenter/Ipv4Observation.php",
             "app/Console/Commands/CollectMachineFailoverSources.php"}
 REQUIRED.update(f"app/Services/ServerMachine/Cloud/MachineFailover{name}.php" for name in GUARDS)
 

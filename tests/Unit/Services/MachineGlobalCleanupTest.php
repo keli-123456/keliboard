@@ -5,6 +5,10 @@ namespace Tests\Unit\Services;
 use App\Models\MachineCloudAccount as Account;
 use App\Models\MachineCloudResource as Resource;
 use App\Services\ServerMachine\Cloud\MachineCloudCleanup;
+use App\Services\ServerMachine\Cloud\MachineEntryDomainChange;
+use App\Services\ServerMachine\Cloud\MachineFailoverServiceRegistry;
+use App\Services\ServerMachine\Dns\DnsProviderClient;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Encryption\Encrypter;
 use Illuminate\Support\Carbon;
@@ -61,6 +65,68 @@ final class MachineGlobalCleanupTest extends TestCase
     private function later(int $seconds): void { Carbon::setTestNow(now()->addSeconds($seconds)); }
     private function sweep(int $errors = 0): void { $this->assertSame($errors, $this->service->run()['errors']); }
 
+    private function transitionFixture(string $state): void
+    {
+        (require base_path('database/migrations/2026_12_11_180000_create_failover_entry_domains.php'))->up();
+        $credential = \App\Models\MachineDnsCredential::create(['name'=>'test','provider'=>'aliyun','credentials'=>['fixture'=>'x'],'revision'=>1]);
+        $set = \App\Models\MachineFailoverDnsSet::create(['service_id'=>2,'credential_id'=>$credential->id,'credential_revision'=>1,
+            'provider'=>'aliyun','zone'=>'example.test','zone_name'=>'example.test','hostname'=>'new.example.test','scope'=>'fixture','ttl'=>600,'updated_by'=>7]);
+        $wire = array_replace($set->toArray(), ['hostname'=>'old.example.test']);
+        $manifest = ['operation'=>'transition', 'admin'=>7, 'wire'=>$wire, 'old'=>$wire['hostname'], 'state'=>$state];
+        DB::table(MachineEntryDomainChange::TABLE)->insert(['id'=>'transition','set_id'=>$set->id,'service_id'=>2,'admin_id'=>7,
+            'state'=>$state, 'manifest'=>Crypt::encryptString(json_encode($manifest, JSON_THROW_ON_ERROR)), 'created_at'=>time()]);
+        $this->service->settings(true, 1, 1, 7);
+        $this->service->mark($this->r->id, 1, true, 7);
+        $this->later(3601);
+    }
+
+    public function test_retained_and_withdrawing_domains_are_checked_outside_global_lock_and_cannot_be_ignored(): void
+    {
+        $this->transitionFixture('retained');
+        $calls = [];
+        $dns = \Mockery::mock(DnsProviderClient::class);
+        $dns->shouldReceive('inspectRecordSet')->andReturnUsing(function ($c, $scope) use (&$calls) {
+            app(MachineFailoverServiceRegistry::class)->tryRetirementCommit(static function () use (&$calls, $scope) {
+                $calls[] = $scope['hostname'];
+            });
+            return $scope['hostname'] === 'old.example.test' ? [['type'=>'A','content'=>'1.1.1.1']] : [];
+        });
+        app()->instance(DnsProviderClient::class, $dns);
+        $this->sweep(1);
+        $row = DB::table(MachineEntryDomainChange::TABLE)->first();
+        $manifest = json_decode(Crypt::decryptString($row->manifest), true);
+        $manifest['state'] = 'withdrawing';
+        DB::table(MachineEntryDomainChange::TABLE)->update(['state'=>'withdrawing','manifest'=>Crypt::encryptString(json_encode($manifest))]);
+        $this->sweep(1);
+        self::assertSame(['new.example.test','old.example.test','new.example.test','old.example.test'], $calls);
+        DB::table(MachineEntryDomainChange::TABLE)->update(['manifest'=>'invalid']);
+        $this->sweep(1);
+        self::assertSame(0, $this->lookups);
+        self::assertSame(0, $this->deletes);
+    }
+
+    public function test_change_during_remote_preflight_invalidates_the_intent_until_a_new_sweep(): void
+    {
+        $this->transitionFixture('retained');
+        $dns = \Mockery::mock(DnsProviderClient::class);
+        $changed = false;
+        $dns->shouldReceive('inspectRecordSet')->andReturnUsing(function () use (&$changed) {
+            if (!$changed) {
+                app(MachineFailoverServiceRegistry::class)->locked(fn () => \App\Models\MachineFailoverDnsSet::query()->increment('revision'));
+                $changed = true;
+            }
+            return [];
+        });
+        app()->instance(DnsProviderClient::class, $dns);
+        $this->sweep(1);
+        self::assertTrue($changed);
+        self::assertSame(0, $this->deletes);
+        self::assertSame(0, DB::table('v2_machine_cleanup_event')->where('action','delete_intent')->count());
+        $this->sweep(1); // The fake DELETE returns 503; never dispatch it twice.
+        $this->sweep();
+        self::assertSame(1, $this->deletes);
+    }
+
     public function test_resource_capacity_requires_both_observations_and_reappearance_cancels_absence(): void
     {
         $this->r->fill(['dns_hold' => true])->save();
@@ -112,6 +178,22 @@ final class MachineGlobalCleanupTest extends TestCase
         $this->later(3601); $this->sweep();
         $this->assertSame(0, Resource::inventoryQuery()->count());
         $this->assertSame(2, Resource::query()->count()); $this->assertSame(0, $this->deletes);
+    }
+
+    public function test_retirement_skips_busy_commit_without_persisting_or_replaying_delete(): void
+    {
+        $this->service->settings(true, 1, 1, 7);
+        $this->service->mark($this->r->id, 1, true, 7);
+        $this->later(3601);
+        app(MachineFailoverServiceRegistry::class)->locked(fn () => $this->sweep(1));
+        self::assertSame(1, $this->lookups);
+        self::assertSame(0, $this->deletes);
+        self::assertSame('retiring', $this->r->fresh()->cleanup_state);
+        self::assertSame(0, DB::table('v2_machine_cleanup_event')->where('action','delete_intent')->count());
+        $this->sweep(1);
+        self::assertSame(2, $this->lookups);
+        $this->sweep();
+        self::assertSame(1, $this->deletes);
     }
 
     public function test_retirement_stops_on_writer_then_on_changed_cloud_identity(): void

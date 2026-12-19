@@ -271,6 +271,8 @@ class MachineFailoverServicesTest extends TestCase
         self::assertSame('scan_overdue', $view([],true,305)['reason']);
         self::assertSame('attention', $view(['blocker'=>'candidate_cleanup_unconfirmed'])['state']);
         self::assertSame('checked', $view(['blocker'=>null])['state']);
+        self::assertSame('pending', $view(['blocker'=>null, 'last_decision_at'=>null])['state']);
+        self::assertSame('checked', $view(['blocker'=>null, 'last_decision_at'=>54])['state']);
         self::assertSame('off', $view(['enabled'=>false],false)['state']);
     }
 

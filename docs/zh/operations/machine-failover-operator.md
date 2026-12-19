@@ -6,6 +6,13 @@
 
 启用服务自动检查时单独托管 `machines:collect-failover-sources`。Docker 用独立项目 `docs/operations/compose.failover-collector.yaml`；非容器宿主可用 `docs/operations/keliboard-failover-collector@.service`（二选一，不同时运行）。仅更新 Web 或执行工作器时不操作该项目、实例、镜像或版本目录，不挂载工作器的 `current`、`app`、`vendor` 或单文件覆盖。采集器不取单、不发工作器心跳、不访问云商或 DNS，不依赖执行租约。`--once` 会写入观测，不是只读预检。
 
+**采集与观察权限**
+
+- 常驻采集器只在显式启用的 IPv4 观察成员采样时写观察表。核对独立数据库身份已有的读取授权；观察下发凭据表 `v2_risk_observer_delivery` 仅需读取。观察表不需要 DELETE，也不需要调整节点、账号、绑定或自动开关的权限。
+- `v2_risk_observer` 仅需 UPDATE：`state, last_sample, valid_until, first_failure, failures, baseline, last_check, context, round_id`。
+- `v2_risk_observer_round` 需 INSERT（新轮次）及 UPDATE：`ended_at, control_since, healthy_through, ready_at, evidence_issue, recovered_at, fault_at, sealed_at`；`v2_risk_observer_gap` 需 INSERT（缺样窗口）及 UPDATE：`resumed_at`。权限不足时按观察成员报告错误，不借用 Web 数据库账号。
+- `last_checked_at` 表示服务扫描时间，单独的 `last_decision_at` 表示完成成员判定的时间。迁移不回填历史扫描。验证时分别检查成员最近有效入库和服务判定，不把扫描、排队或锁等待算作完成判定。
+
 **独立版本的准备与撤回**
 
 1. 在发布暂存区准备采集器**实际可见**的完整代码（包括已批准的单文件覆盖、Composer 依赖、包发现清单及本版 `scripts/start-failover-collector.sh`），与原运行视图逐项核对。不要直接使用工作器底层目录或未经比对的 Git 归档。准备经过审核的完整 SHA-256 清单（UTF-8、LF，每行 `<哈希>  <相对路径>`）。只含运行代码；不要复制环境文件、配置缓存、日志、数据库、私密配置或套接字。需要绑定的私有资源不纳入代码包。

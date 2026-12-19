@@ -19,14 +19,63 @@ final class MachineFailoverSourceCollector
     private const SAMPLE_STATES = ['healthy', 'failed'];
 
     private array $next = [];
+    private array $retry = [];
+    private bool $reviewOnly = false;
 
     public function __construct(private MachineFailoverObserver $observer, private MachineFailoverServiceRegistry $registry) {}
+
+    public function databaseGuard(string $tablePrefix): \Closure
+    {
+        $prefix = preg_quote($tablePrefix, '/');
+        return function (string $sql) use ($prefix): void {
+            if (preg_match('/^\s*(?:select|show)\b/i', $sql)) return;
+            if (!$this->reviewOnly && preg_match('/^\s*(?:insert\s+into|update|delete\s+from)\s+\x60' . $prefix
+                . 'v2_machine_failover_(?:observation|plan)\x60(?:\s|\()/i', $sql)) return;
+            // Only the explicit review sample may advance a round. No binding creation,
+            // delivery changes, deletes, credentials, or automated failover writes.
+            if ($this->reviewOnly && !str_contains($sql, ';')) {
+                if (preg_match('/^\s*insert\s+into\s+\x60'.$prefix.'v2_risk_observer_(round|gap)\x60\s*\(/i', $sql)) return;
+                if (preg_match('/^\s*update\s+\x60'.$prefix.'v2_risk_observer(_round|_gap)?\x60\s+set\s+(.+?)\s+where\s+\x60(id|round_id)\x60\s*=\s*\?/i', $sql, $m)) {
+                    $fields = match ($m[1]) {
+                        '_round' => 'ended_at|control_since|healthy_through|ready_at|evidence_issue|recovered_at|fault_at|sealed_at',
+                        '_gap' => 'resumed_at',
+                        default => 'state|last_sample|valid_until|first_failure|failures|baseline|last_check|context|round_id',
+                    };
+                    $pair = '\x60(?:'.$fields.')\x60\s*=\s*\?';
+                    if (preg_match('/^'.$pair.'(?:,\s*'.$pair.')*$/D', $m[2])) return;
+                }
+            }
+            throw new \LogicException('collector_database_scope_rejected');
+        };
+    }
+
+    /** @return array{bool|string, string|null} */
+    private static function policyRead(\Illuminate\Database\Connection $db): array
+    {
+        if ($db->getDriverName() === 'pgsql') return ['for update nowait', null];
+        if (!$db instanceof \Illuminate\Database\MySqlConnection) return [true, null];
+        $version = $db->getServerVersion();
+        $maria = $db->isMaria();
+        if (version_compare($version, $maria ? '10.3.0' : '8.0.1', '>=')) return ['for update nowait', null];
+        // MySQL 5.7's InnoDB lock timeout has whole-second granularity. Limit
+        // just this indexed SELECT, not the subsequent evidence or plan writes.
+        return [true, !$maria && version_compare($version, '5.7.8', '>=') ? '/*+ MAX_EXECUTION_TIME(75) */ *' : null];
+    }
 
     public function tick(): array
     {
         MachineFailoverOperatorPermit::requireEnabled();
-        $next = $errors = [];
+        $next = $errors = $retry = $deferred = [];
         $checked = 0;
+        $collect = function ($key, $member, $service, $run, $probeInterval) use (&$next, &$errors, &$retry, &$checked) {
+            try {
+                $next[$key] = $this->sample($member, $service, $run, $probeInterval);
+                $checked++;
+            } catch (\Throwable $e) {
+                $errors["member:$member->id"] = $e::class;
+                $retry[$key] = hrtime(true);
+            }
+        };
         $probeInterval = null;
         $services = DB::table(MachineFailoverServiceAuto::TABLE)->useWritePdo()
             ->where('enabled', true)->orWhereIn('service_id', Execution::query()->select('service_id')->where('status', 'running'))
@@ -61,13 +110,9 @@ final class MachineFailoverSourceCollector
                     $next[$key] = $this->next[$key];
                     continue;
                 }
-                try {
-                    $next[$key] = $this->sample($member, $service, $run, $probeInterval);
-                    $checked++;
-                } catch (\Throwable $e) {
-                    // Do not consume this member's interval or delay its siblings on a busy lock.
-                    $errors["member:$member->id"] = $e::class;
-                }
+                $args = [$key, $member, $service, $run, $probeInterval];
+                if (isset($this->retry[$key])) $deferred[$key] = $args;
+                else $collect(...$args);
             }
         }
         // Review-only readers also run for explicitly selected members whose service automation is off.
@@ -80,12 +125,23 @@ final class MachineFailoverSourceCollector
                     try {
                         $policy = Policy::query()->useWritePdo()->findOrFail($id);
                         $sample = $this->observer->observationNodeSample($policy,$now);
-                        Ipv4Observation::sample((int)$id,(int)$policy->revision,$now,(int)$policy->failure_threshold,$sample);
+                        $this->reviewOnly = true;
+                        try { Ipv4Observation::sample((int)$id,(int)$policy->revision,$now,(int)$policy->failure_threshold,$sample); }
+                        finally { $this->reviewOnly = false; }
                         $next[$key] = max($now+1, min($now+(int)$sample['interval'], (int)($sample['checked_at'] ?? 0)+(int)$sample['interval']));
                     } catch (\Throwable $e) { $errors[$key] = $e::class; }
                 }
             }
         } catch (\Throwable $e) { $errors['observer:roster'] = $e::class; }
+        // Slow legacy engines may spend a full second on one lock. Put retries
+        // after healthy members and review samples, oldest attempt first.
+        $until = hrtime(true) + 250_000_000;
+        asort($this->retry);
+        foreach (array_intersect_key($this->retry, $deferred) as $key => $attempted) {
+            if (hrtime(true) < $until) $collect(...$deferred[$key]);
+            else $retry[$key] = $attempted;
+        }
+        $this->retry = $retry;
         $this->next = $next;
         return ['checked' => $checked, 'errors' => $errors];
     }
@@ -93,9 +149,10 @@ final class MachineFailoverSourceCollector
     private function sample(Member $member, object $service, ?Execution $run, int $probeInterval): int
     {
         return DB::transaction(function () use ($member, $service, $run, $probeInterval) {
-            // MySQL 5.7 lacks NOWAIT. The collector CLI bounds its own session's row waits.
-            $lock = DB::getDriverName() === 'pgsql' ? 'for update nowait' : true;
-            $policy = Policy::query()->whereKey($member->policy_id)->lock($lock)->firstOrFail();
+            [$lock, $select] = self::policyRead(DB::connection());
+            $query = Policy::query()->whereKey($member->policy_id)->lock($lock);
+            if ($select !== null) $query->selectRaw($select);
+            $policy = $query->firstOrFail();
             $current = DB::table(MachineFailoverServiceAuto::TABLE)->where('service_id', $member->service_id)
                 ->where('generation', $service->generation)->where('enabled', $service->enabled)->first();
             if (!$current || $current->admin_id !== $service->admin_id

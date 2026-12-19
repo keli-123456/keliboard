@@ -38,6 +38,16 @@ class MachineFailoverServiceRegistry
 
     public function locked(callable $work): mixed { return $this->writeLock()->block(2, $work); }
 
+    // Cleanup already owns the resource lock. Never wait for a writer holding
+    // the opposite lock order; the next sweep will re-read the entire proof.
+    public function tryRetirementCommit(callable $commit): void
+    {
+        $lock = $this->writeLock();
+        if (!$lock->get()) throw new CloudException('task_active');
+        try { $commit(); }
+        finally { $lock->release(); }
+    }
+
     public function withDnsLocks(string $hostname, int $credential, callable $work): mixed
     {
         $locks = [$this->writeLock(), MachineFailoverDnsRegistry::hostnameLock($hostname),
@@ -167,25 +177,30 @@ class MachineFailoverServiceRegistry
             // An unattributed diagnostic can invalidate an old success, never establish a new one.
             ->where(fn ($q) => $q->whereColumn('o.installation_id', 'i.installation_id')
                 ->orWhere(fn ($q) => $q->whereNull('o.installation_id')->where('o.state', 'unknown')))
-            ->groupBy('m.id')->selectRaw('m.id AS member_id, MAX(o.id) AS latest_id');
+            ->groupBy('m.id')->selectRaw('m.id AS member_id, MAX(o.id) AS latest_id,
+                MAX(CASE WHEN o.state IN (?, ?) AND o.reason <> ? AND o.checked_at > 0
+                    AND o.checked_at <= o.observed_at AND o.observed_at <= ? AND o.valid_until >= o.observed_at
+                    THEN o.observed_at END) AS stored_at',
+                ['healthy', 'failed', MachineFailoverOffline::FAILED, now()->timestamp]);
         return DB::query()->fromSub($last, 'samples')
             ->join('v2_machine_failover_observation as o', 'o.id', '=', 'samples.latest_id')
-            ->get(['samples.member_id', 'o.policy_id', 'o.policy_revision', 'o.state', 'o.reason', 'o.threshold_reached',
+            ->get(['samples.member_id', 'samples.stored_at', 'o.policy_id', 'o.policy_revision', 'o.state', 'o.reason', 'o.threshold_reached',
                 'o.observed_at', 'o.checked_at', 'o.valid_until'])->keyBy('member_id')->all();
     }
 
     private function monitorSample(object $row, int $now): array
     {
+        $storage = ['stored_at' => isset($row->stored_at) ? (int) $row->stored_at : null];
         if (!$row->checked_at || $row->checked_at > $now || $row->observed_at > $now
             || !$row->valid_until || !in_array($row->state, ['healthy', 'failed'], true)) {
-            return ['state' => 'unknown', 'checked_at' => null, 'valid_until' => null];
+            return ['state' => 'unknown', 'checked_at' => null, 'valid_until' => null] + $storage;
         }
         $state = match (true) {
             $row->reason === MachineFailoverOffline::FAILED => 'report_missing',
             $row->state === 'failed' && $row->threshold_reached => 'unreachable',
             default => $row->state,
         };
-        return ['state' => $state, 'checked_at' => (int) $row->checked_at, 'valid_until' => (int) $row->valid_until];
+        return ['state' => $state, 'checked_at' => (int) $row->checked_at, 'valid_until' => (int) $row->valid_until] + $storage;
     }
     public function present(Service $service, bool $monitor = false, bool $diagnoseCredentials = false, bool $managedDns = false): array
     {

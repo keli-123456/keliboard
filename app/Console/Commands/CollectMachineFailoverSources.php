@@ -19,8 +19,9 @@ final class CollectMachineFailoverSources extends Command
     private function samplingRevision(): array
     {
         $hashes = [];
-        foreach (['SourceCollector', 'Observer', 'Offline', 'AcceptedReports', 'ReportPair', 'Pool', 'OperatorPermit'] as $name) {
-            $path = app_path("Services/ServerMachine/Cloud/MachineFailover{$name}.php");
+        foreach (['SourceCollector', 'Observer', 'Offline', 'AcceptedReports', 'ReportPair', 'Pool', 'OperatorPermit', 'Ipv4Observation'] as $name) {
+            $path = $name === 'Ipv4Observation' ? app_path('Services/RiskCenter/Ipv4Observation.php')
+                : app_path("Services/ServerMachine/Cloud/MachineFailover{$name}.php");
             clearstatcache(true, $path);
             $hash = hash_file('sha256', $path);
             if ($hash === false) throw new \RuntimeException('collector_source_unreadable');
@@ -48,16 +49,17 @@ final class CollectMachineFailoverSources extends Command
         // Bound lock waits on this CLI connection only.
         $connection = DB::connection();
         if (in_array($connection->getDriverName(), ['mysql', 'mariadb'], true)) {
-            $connection->statement('SET SESSION lock_wait_timeout = 1');
-            $connection->statement('SET SESSION innodb_lock_wait_timeout = 1');
+            // A long-running collector can reconnect after idle timeout. Session
+            // limits must be set on the replacement PDO before the next row lock.
+            $session = null;
+            $connection->beforeExecuting(static function ($sql, $bindings, $db) use (&$session) {
+                $pdo = $db->getPdo();
+                if ($session?->get() === $pdo) return;
+                $pdo->exec('SET SESSION lock_wait_timeout = 1, SESSION innodb_lock_wait_timeout = 1');
+                $session = \WeakReference::create($pdo);
+            });
             if ($daemon) {
-                $prefix = preg_quote($connection->getTablePrefix(), '/');
-                $connection->beforeExecuting(static function ($sql) use ($prefix) {
-                    if (preg_match('/^\s*(?:select|show)\b/i', $sql)) return;
-                    if (preg_match('/^\s*(?:insert\s+into|update|delete\s+from)\s+\x60' . $prefix
-                        . 'v2_machine_failover_(?:observation|plan)\x60(?:\s|\()/i', $sql)) return;
-                    throw new \LogicException('collector_database_scope_rejected');
-                });
+                $connection->beforeExecuting($collector->databaseGuard($connection->getTablePrefix()));
             }
         } elseif ($connection->getDriverName() === 'pgsql') {
             $connection->statement("SET lock_timeout = '1s'");

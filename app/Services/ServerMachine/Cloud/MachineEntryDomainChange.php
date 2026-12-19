@@ -27,6 +27,27 @@ final class MachineEntryDomainChange
         return $m;
     }
 
+    // The active set no longer contains the old hostname after activation.
+    public function retirementScopes(): array
+    {
+        if (!\Illuminate\Support\Facades\Schema::hasTable(self::TABLE)) return [];
+        $scopes = [];
+        foreach (DB::table(self::TABLE)->useWritePdo()->whereNotIn('state', ['complete', 'stale'])->orderBy('id')->cursor() as $job) {
+            $m = $this->manifest($job);
+            if (!in_array($job->state, ['preparing', 'retained', 'withdrawing'], true)
+                || empty($m['old']) || $m['old'] !== ($m['wire']['hostname'] ?? null)) {
+                throw new CloudException('dns_inventory_incomplete');
+            }
+            $scopes[$job->id] = ['state' => $job->state, 'wire' => $m['wire']];
+            if ($job->state === 'preparing') {
+                $scopes[$job->id]['target'] = array_replace($m['wire'], [
+                    'hostname' => $m['host'], 'zone' => $m['zone'], 'zone_name' => $m['zone_name'],
+                ]);
+            }
+        }
+        return $scopes;
+    }
+
     private function seal(array $m,string $state): string
     {
         return Crypt::encryptString(json_encode(array_replace($m,['state'=>$state]),JSON_THROW_ON_ERROR));
