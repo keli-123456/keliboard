@@ -8,6 +8,7 @@ use App\Services\Plugin\InterceptResponseException;
 use App\Services\RiskCenter\Rules\SubscriptionUsageQuota;
 use App\Services\RiskCenter\Rules\SubscriptionBehaviorBaseline;
 use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
+use App\Services\RiskCenter\Rules\SubscriptionRuleHealth;
 use App\Services\RiskCenter\Rules\SubscriptionRotationFailed;
 use App\Services\NotificationSiteContextService;
 use App\Services\UserOnlineService;
@@ -93,7 +94,7 @@ trait SubscriptionChecks
             // AI permissions and legacy response policies remain independent.
             $restriction = null;
             try { $restriction = app(\App\Services\SubscriptionAiAutomationService::class)->restriction($user); }
-            catch (\Throwable) { Log::warning('[SubscriptionControl] AI protection lookup unavailable; existing rules retained'); }
+            catch (\Throwable $e) { SubscriptionRuleHealth::failed('ai', $e); }
             if ($restriction) {
                 $aiBlocked = true;
                 $this->intercept(response('订阅正在短时安全保护中，请稍后重试。此限制不会重置节点凭据。', $restriction['status'], [
@@ -151,69 +152,90 @@ trait SubscriptionChecks
                 ] + $ipMeta);
             }
 
-            $riskDecisionHalted = false;
-            $learnBaseline = null;
-            $servers = $this->applyRiskDecisions(
-                $servers,
-                $user,
-                $riskAnalyzer->inspectSubscriptionPull(
-                    (int) $user->id,
-                    (string) $user->token,
+            try {
+                $riskDecisionHalted = false;
+                $learnBaseline = null;
+                $servers = $this->applyRiskDecisions(
+                    $servers,
+                    $user,
+                    $riskAnalyzer->inspectSubscriptionPull(
+                        (int) $user->id,
+                        (string) $user->token,
+                        $ip,
+                        $userAgent,
+                        [
+                            'online_ips' => $this->collectOnlineIpsForRisk((int) $user->id),
+                            'plan_id' => $user->plan_id,
+                            'expired_at' => $user->expired_at,
+                            'transfer_enable' => $user->transfer_enable,
+                            'used_traffic' => (int) $user->u + (int) $user->d,
+                        ],
+                        static function (\Closure $learn) use (&$learnBaseline): void {
+                            $learnBaseline = $learn;
+                        }
+                    ),
                     $ip,
                     $userAgent,
-                    [
-                        'online_ips' => $this->collectOnlineIpsForRisk((int) $user->id),
-                        'plan_id' => $user->plan_id,
-                        'expired_at' => $user->expired_at,
-                        'transfer_enable' => $user->transfer_enable,
-                        'used_traffic' => (int) $user->u + (int) $user->d,
-                    ],
-                    static function (\Closure $learn) use (&$learnBaseline): void {
-                        $learnBaseline = $learn;
-                    }
-                ),
-                $ip,
-                $userAgent,
-                $ipMeta,
-                $riskDecisionHalted
-            );
-            if ($riskDecisionHalted) {
-                $sampleOutcome = 'legacy_blocked';
-                return $servers;
-            }
-
-            // A UA match alone is not proof of leakage; only the configured rule action applies.
-            if ($this->getConfig('enable_ua_reset_token', false) && $this->isResetUA($userAgentLower)) {
-                $learnBaseline = null;
-                $this->respondToBehaviorRisk('ua_reset', '客户端标识异常', $user, [
-                    'client_ip' => $ip,
-                    'user_agent' => $userAgent,
-                ] + $ipMeta);
-            }
-
-            // The request and scheduled scan share one account/rule receipt.
-            if ($this->getConfig('enable_online_ip_threshold', false)) {
-                $onlineIpThreshold = max(1, (int) $this->getConfig('online_ip_threshold', 10));
-                $onlineIpCount = app(UserOnlineService::class)->getOnlineCount((int) $user->id);
-                if ($onlineIpCount > $onlineIpThreshold) {
-                    $learnBaseline = null;
-                    $this->handleOnlineIpThreshold(
-                        $user,
-                        $onlineIpCount,
-                        $onlineIpThreshold,
-                        [
-                            'client_ip' => $ip,
-                            'user_agent' => $userAgent,
-                            'source' => 'subscribe_request',
-                        ] + $ipMeta,
-                        true
-                    );
+                    $ipMeta,
+                    $riskDecisionHalted
+                );
+                if ($riskDecisionHalted) {
+                    $sampleOutcome = 'legacy_blocked';
+                    return $servers;
                 }
+            } catch (InterceptResponseException $e) {
+                throw $e;
+            } catch (\Throwable $error) {
+                SubscriptionRuleHealth::failed('pipeline', $error);
+                $learnBaseline = null;
+            }
+
+            try {
+                // A UA match alone is not proof of leakage; only the configured rule action applies.
+                if ($this->getConfig('enable_ua_reset_token', false) && $this->isResetUA($userAgentLower)) {
+                    $learnBaseline = null;
+                    $this->respondToBehaviorRisk('ua_reset', '客户端标识异常', $user, [
+                        'client_ip' => $ip,
+                        'user_agent' => $userAgent,
+                    ] + $ipMeta);
+                }
+            } catch (InterceptResponseException $e) {
+                throw $e;
+            } catch (\Throwable $error) {
+                SubscriptionRuleHealth::failed('legacy_ua', $error);
+                $learnBaseline = null;
+            }
+
+            try {
+                // The request and scheduled scan share one account/rule receipt.
+                if ($this->getConfig('enable_online_ip_threshold', false)) {
+                    $onlineIpThreshold = max(1, (int) $this->getConfig('online_ip_threshold', 10));
+                    $onlineIpCount = app(UserOnlineService::class)->getOnlineCount((int) $user->id);
+                    if ($onlineIpCount > $onlineIpThreshold) {
+                        $learnBaseline = null;
+                        $this->handleOnlineIpThreshold(
+                            $user,
+                            $onlineIpCount,
+                            $onlineIpThreshold,
+                            [
+                                'client_ip' => $ip,
+                                'user_agent' => $userAgent,
+                                'source' => 'subscribe_request',
+                            ] + $ipMeta,
+                            true
+                        );
+                    }
+                }
+            } catch (InterceptResponseException $e) {
+                throw $e;
+            } catch (\Throwable $error) {
+                SubscriptionRuleHealth::failed('online_ip', $error);
+                $learnBaseline = null;
             }
 
             // 2. 检查IP限制（时间窗口内不同IP数量）
             if (!$trustedEgress && $this->getConfig('enable_ip_limit', false)) {
-                $admitted = $this->quotaDecision($user, fn () => app(SubscriptionUsageQuota::class)->admitIp(
+                $admitted = $this->quotaDecision($user, 'ip_limit', fn () => app(SubscriptionUsageQuota::class)->admitIp(
                     (int) $user->id, $ip, (int) $this->getConfig('ip_limit_count', 3), (int) $this->getConfig('ip_limit_window', 600)
                 ));
                 if (!$admitted) {
@@ -227,7 +249,7 @@ trait SubscriptionChecks
 
             // 3. 检查访问频率限制
             if ($this->getConfig('enable_rate_limit', false)) {
-                if (!$this->checkRateLimit($user->id)) {
+                if (!$this->quotaDecision($user, 'rate_limit', fn () => $this->checkRateLimit($user->id))) {
                     $this->respondToBehaviorRisk('rate_limit', '订阅访问频率超限，本次请求已限流', $user, [
                         'client_ip' => $ip,
                         'user_agent' => $userAgent,
@@ -238,7 +260,7 @@ trait SubscriptionChecks
             // 4. 检查阅后即焚（直接限制订阅链接的使用次数）
             if ($this->getConfig('enable_one_time', false)) {
                 $explicitAction = SubscriptionRiskResponsePolicy::rotation('one_time', $riskConfig);
-                $use = $this->quotaDecision($user, fn () => app(SubscriptionUsageQuota::class)->consumeLink(
+                $use = $this->quotaDecision($user, 'one_time', fn () => app(SubscriptionUsageQuota::class)->consumeLink(
                     (int) $user->id, (string) $user->token, (int) $this->getConfig('one_time_max_uses', 10), (int) $this->getConfig('one_time_duration', 3600), $explicitAction !== null
                 ));
                 if ($use === SubscriptionUsageQuota::STALE) {
@@ -262,7 +284,8 @@ trait SubscriptionChecks
         } catch (\Throwable $e) {
             $sampleOutcome = 'error';
             $this->recordPullTelemetry('errors');
-            Log::error('[SubscriptionControl] 检查失败: ' . $e->getMessage());
+            SubscriptionRuleHealth::failed('pipeline', $e);
+            $this->intercept(response('订阅安全检查暂不可用，请稍后重试。', 503, ['Cache-Control' => 'no-store']));
         } finally {
             if ($sampleUser) {
                 try { app(\App\Services\SubscriptionAiBehaviorService::class)->capture($sampleUser, $request, $this->riskAnalyzerConfig(), $sampleOutcome, true); }
@@ -370,8 +393,7 @@ trait SubscriptionChecks
             return false;
         }
 
-        $resetList = $this->getUaResetKeywords();
-        return $this->matchesUserAgentKeywords($userAgentLower, $resetList, false);
+        return SubscriptionLegacyUa::matches($userAgentLower, (string) $this->getConfig('ua_reset_keywords', ''));
     }
 
     private function matchesUserAgentKeywords(
@@ -412,14 +434,14 @@ trait SubscriptionChecks
         return false;
     }
 
-    private function quotaDecision(User $user, \Closure $check): mixed
+    private function quotaDecision(User $user, string $rule, \Closure $check): mixed
     {
         try {
             return $check();
         } catch (SubscriptionRotationFailed) {
             $this->interceptRiskDecision('credential_rotation_failed', '未确认凭据更新，请稍后重试', 503, $user, ['action' => 'block']);
         } catch (\Throwable $e) {
-            rescue(static fn () => Log::warning('[SubscriptionControl] Quota decision unavailable', ['error_type' => get_class($e)]), null, false);
+            SubscriptionRuleHealth::failed($rule, $e);
             $this->intercept(response('未确认订阅配额或凭据状态，请稍后重试。', 503, ['Cache-Control' => 'no-store']));
         }
     }
@@ -471,21 +493,12 @@ trait SubscriptionChecks
             $config['trusted_egress_ips'] = $resolver->resolve();
             $config['_trusted_subscription_proxy_ips'] = $resolver->resolveProxyEntries();
         } catch (\Throwable $e) {
-            Log::warning('[SubscriptionControl] 可信出口自动解析失败，使用手动配置', [
-                'error' => $e->getMessage(),
-            ]);
+            SubscriptionRuleHealth::failed('source', $e);
         }
 
         return $config;
     }
 
-    /**
-     * 获取 UA 重置关键词列表
-     */
-    private function getUaResetKeywords(): array
-    {
-        return $this->parseKeywordList($this->getConfig('ua_reset_keywords', ''));
-    }
 
     private function clientIpMeta(array $ipInfo): array
     {
@@ -497,7 +510,7 @@ trait SubscriptionChecks
         ];
     }
 
-    private function collectOnlineIpsForRisk(int $userId): array
+    private function collectOnlineIpsForRisk(int $userId): ?array
     {
         if (!$this->getConfig('enable_multi_region_online_detection', false)) {
             return [];
@@ -510,11 +523,8 @@ trait SubscriptionChecks
                 static fn($ip): bool => is_string($ip) && trim($ip) !== ''
             ));
         } catch (\Throwable $e) {
-            Log::warning('[SubscriptionControl] 在线 IP 风险信息读取失败', [
-                'user_id' => $userId,
-                'error' => $e->getMessage(),
-            ]);
-            return [];
+            SubscriptionRuleHealth::failed('region_online', $e);
+            return null;
         }
     }
 
@@ -561,7 +571,12 @@ trait SubscriptionChecks
         }
 
         $threshold = max(1, (int) $this->getConfig('online_ip_threshold', 10));
-        $exceededUsers = app(UserOnlineService::class)->getUsersExceedingOnlineIpThreshold($threshold, 1000);
+        try {
+            $exceededUsers = app(UserOnlineService::class)->getUsersExceedingOnlineIpThreshold($threshold, 1000);
+        } catch (\Throwable $error) {
+            SubscriptionRuleHealth::failed('online_ip', $error);
+            return;
+        }
         if (empty($exceededUsers)) {
             return;
         }
@@ -582,13 +597,17 @@ trait SubscriptionChecks
                 continue;
             }
 
-            $this->handleOnlineIpThreshold(
-                $user,
-                (int) $onlineIpCount,
-                $threshold,
-                ['source' => 'scheduled_scan'],
-                false
-            );
+            try {
+                $this->handleOnlineIpThreshold(
+                    $user,
+                    (int) $onlineIpCount,
+                    $threshold,
+                    ['source' => 'scheduled_scan'],
+                    false
+                );
+            } catch (\Throwable $error) {
+                SubscriptionRuleHealth::failed('online_ip', $error);
+            }
         }
     }
 
@@ -596,6 +615,25 @@ trait SubscriptionChecks
     {
         $reason = '在线地址数超阈值';
         $action = $this->normalizeRiskAction('', 'online_ip_threshold');
+        if (in_array($action, SubscriptionRiskResponsePolicy::ROTATIONS, true)) {
+            $evidence = app(UserOnlineService::class)->onlineRiskEvidence((int) $user->id, $threshold);
+            $onlineIpCount = $evidence['count'];
+            if ($onlineIpCount <= $threshold) return;
+
+            // Only independent scheduled rounds can confirm a marginal excess.
+            if ($onlineIpCount <= $threshold + 5) {
+                if ($intercept) return;
+                $now = now()->timestamp;
+                $minute = intdiv($now, 60);
+                $epoch = hash('sha256', "{$user->token}:{$user->uuid}:{$threshold}:{$action}");
+                $key = "subscription_control:online_round:{$user->id}:{$epoch}:";
+                $prior = Cache::get($key . ($minute - 1));
+                $since = is_numeric($prior) ? (int) $prior : $now - 60;
+                // A stale scan must not become the first round of the next pair.
+                if ($evidence['confirmed_at'] <= $since || !Cache::add($key . $minute, $now, 125)) return;
+                if (!is_numeric($prior) || $now - $since < 30) return;
+            }
+        }
         if (!$intercept && in_array($action, SubscriptionRiskResponsePolicy::ROTATIONS, true)) {
             try {
                 $applied = app(SubscriptionRuleRotation::class)->apply($user, 'online_ip_threshold', $action, $this->getConfig(),
@@ -606,8 +644,8 @@ trait SubscriptionChecks
                         'online_ip_count' => $onlineIpCount, 'threshold' => $threshold,
                     ]);
                 }
-            } catch (\Throwable) {
-                Log::warning('[SubscriptionControl] Scheduled rotation not confirmed', ['user_id' => $user->id]);
+            } catch (\Throwable $e) {
+                SubscriptionRuleHealth::failed('online_ip', $e);
                 return;
             }
             if ($applied) {
@@ -673,7 +711,7 @@ trait SubscriptionChecks
     {
         // An observation must not skip the remaining access checks when its audit sink fails.
         try { $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch); }
-        catch (\Throwable) { rescue(static fn () => Log::warning('[SubscriptionControl] Observation audit failed', ['code' => $code]), null, false); }
+        catch (\Throwable $e) { SubscriptionRuleHealth::failed('audit', $e); }
     }
 
     private function recordedAction(string $code, array $meta): string
@@ -729,9 +767,7 @@ trait SubscriptionChecks
         try {
             $this->recordRiskEvent($code, $reason, (int) $user->id, $user, $meta, $epoch);
         } catch (\Throwable $e) {
-            if (!in_array($code, ['rate_limit', 'ip_limit', 'ua_blacklist', 'source_ip_denylist', 'one_time', 'credential_rotation_failed'], true)
-                && $desired === null && !SubscriptionRiskResponsePolicy::hasRequestOverride($code, (array) $this->getConfig())) throw $e;
-            rescue(static fn () => Log::warning('[SubscriptionControl] Audit failed; denial retained', ['code' => $code]), null, false);
+            SubscriptionRuleHealth::failed('audit', $e);
         }
         $headers = ['Content-Type' => 'text/plain; charset=UTF-8', 'Cache-Control' => 'no-store'];
         if ($status === 429) $headers['Retry-After'] = '60';

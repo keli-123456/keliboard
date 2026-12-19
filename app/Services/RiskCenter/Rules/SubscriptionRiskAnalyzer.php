@@ -201,6 +201,14 @@ TEXT;
             return $this->clientInfo('surge');
         }
 
+        if (preg_match('~(?<![a-z0-9])v2rayng(?:[/\s]|$)~', $ua)) {
+            return $this->clientInfo('v2rayng');
+        }
+
+        if (preg_match('~(?<![a-z0-9])(surfboard|v2box|happ|foxray|husi|exclave)(?:[/\s]|$)~', $ua, $product)) {
+            return $this->clientInfo($product[1]);
+        }
+
         if (str_contains($ua, 'v2rayn')) {
             return $this->clientInfo('v2rayn');
         }
@@ -262,144 +270,186 @@ TEXT;
             }
         }
 
-        if ($this->configBool('enable_client_ua_whitelist', false) && !$this->isWhitelistedClient($client, $userAgent)) {
-            $decisions[] = $this->decision(
-                'client_ua_not_allowed',
-                '客户端不在订阅白名单内',
-                $this->clientUaNotAllowedAction($client),
-                [
-                    'ua_category' => $client['category'],
-                ]
-            );
-        }
+        // A failed lookup is not evidence that the account has no online region.
+        $missingOnline = array_key_exists('online_ips', $context) && $context['online_ips'] === null;
+        $partial = $missingOnline;
 
-        if (!$trustedEgress && $this->configBool('enable_source_batch_detection', false)) {
-            $decision = $this->inspectSourceBatchPull($userId, $clientIp, $client);
-            if ($decision !== null) {
-                $decisions[] = $decision;
-            }
-        }
-
-        if ($this->configBool('enable_multi_ua_detection', false)) {
-            $window = $this->configInt('multi_ua_window_seconds', 600, 1);
-            $allowed = $this->configInt('multi_ua_allowed_count', 2, 1);
-            $categories = $this->rememberClientFamily(
-                $this->cacheKey('ua', $userId, $token),
-                $client['category'],
-                $window
-            );
-
-            if (count($categories) > $allowed) {
+        try {
+            if ($this->configBool('enable_client_ua_whitelist', false) && !$this->isWhitelistedClient($client, $userAgent)) {
                 $decisions[] = $this->decision(
-                    'multi_ua_pull',
-                    '同一订阅短时间内被多个客户端拉取',
-                    $this->configAction('multi_ua_action', 'reset_token_uuid'),
+                    'client_ua_not_allowed',
+                    '客户端不在订阅白名单内',
+                    $this->clientUaNotAllowedAction($client),
                     [
                         'ua_category' => $client['category'],
-                        'ua_categories' => $categories,
-                        'threshold' => $allowed,
                     ]
                 );
             }
+        } catch (\Throwable $error) {
+            SubscriptionRuleHealth::failed('client', $error);
+            $partial = true;
         }
 
-        if ($this->configBool('enable_multi_region_pull_detection', false)) {
-            $region = $this->resolveRegionKey($clientIp);
-            if ($this->isActionableRegion($region)) {
-                $window = $this->configInt('multi_region_pull_window_seconds', 600, 60);
-                $allowed = $this->configInt('multi_region_pull_allowed_count', 2, 1);
-                $regions = $this->rememberWindowValue(
-                    $this->cacheKey('region', $userId, $token),
-                    $region,
+        try {
+            if (!$trustedEgress && $this->configBool('enable_source_batch_detection', false)) {
+                $decision = $this->inspectSourceBatchPull($userId, $clientIp, $client);
+                if ($decision !== null) {
+                    $decisions[] = $decision;
+                }
+            }
+        } catch (\Throwable $error) {
+            SubscriptionRuleHealth::failed('source_batch', $error);
+            $partial = true;
+        }
+
+        try {
+            if ($this->configBool('enable_multi_ua_detection', false)) {
+                $window = $this->configInt('multi_ua_window_seconds', 600, 1);
+                $allowed = $this->configInt('multi_ua_allowed_count', 2, 1);
+                $categories = $this->rememberClientFamily(
+                    $this->cacheKey('ua', $userId, $token),
+                    $client['category'],
                     $window
                 );
 
-                if (count($regions) > $allowed) {
+                if (count($categories) > $allowed) {
                     $decisions[] = $this->decision(
-                        'multi_region_pull',
-                        '同一订阅短时间内从多个地区拉取',
-                        $this->configAction('multi_region_pull_action', 'reset_token_uuid'),
+                        'multi_ua_pull',
+                        '同一订阅短时间内被多个客户端拉取',
+                        $this->configAction('multi_ua_action', 'reset_token_uuid'),
                         [
-                            'region' => $region,
-                            'regions' => $regions,
+                            'ua_category' => $client['category'],
+                            'ua_categories' => $categories,
                             'threshold' => $allowed,
                         ]
                     );
                 }
             }
+        } catch (\Throwable $error) {
+            SubscriptionRuleHealth::failed('multi_ua', $error);
+            $partial = true;
         }
 
-        if ($this->configBool('enable_multi_region_online_detection', false)) {
-            $onlineRegions = $this->resolveOnlineRegions((array) ($context['online_ips'] ?? []));
-            $allowed = $this->configInt('multi_region_online_allowed_count', 2, 1);
-            if (count($onlineRegions) > $allowed) {
-                $decisions[] = $this->decision(
-                    'multi_region_online',
-                    '同一用户当前在线 IP 分布在多个地区',
-                    $this->configAction('multi_region_online_action', 'reset_token_uuid'),
-                    [
-                        'regions' => $onlineRegions,
-                        'online_ip_count' => count((array) ($context['online_ips'] ?? [])),
-                        'threshold' => $allowed,
-                    ]
+        try {
+            if ($this->configBool('enable_multi_region_pull_detection', false)) {
+                $region = $this->resolveRegionKey($clientIp);
+                if ($this->isActionableRegion($region)) {
+                    $window = $this->configInt('multi_region_pull_window_seconds', 600, 1);
+                    $allowed = $this->configInt('multi_region_pull_allowed_count', 2, 1);
+                    $regions = $this->rememberWindowValue(
+                        $this->cacheKey('region', $userId, $token),
+                        $region,
+                        $window
+                    );
+
+                    if (count($regions) > $allowed) {
+                        $decisions[] = $this->decision(
+                            'multi_region_pull',
+                            '同一订阅短时间内从多个地区拉取',
+                            $this->configAction('multi_region_pull_action', 'reset_token_uuid'),
+                            [
+                                'region' => $region,
+                                'regions' => $regions,
+                                'threshold' => $allowed,
+                            ]
+                        );
+                    }
+                }
+            }
+        } catch (\Throwable $error) {
+            SubscriptionRuleHealth::failed('multi_region', $error);
+            $partial = true;
+        }
+
+        try {
+            if (!$missingOnline && $this->configBool('enable_multi_region_online_detection', false)) {
+                $onlineRegions = $this->resolveOnlineRegions((array) ($context['online_ips'] ?? []));
+                $allowed = $this->configInt('multi_region_online_allowed_count', 2, 1);
+                if (count($onlineRegions) > $allowed) {
+                    $decisions[] = $this->decision(
+                        'multi_region_online',
+                        '同一用户当前在线 IP 分布在多个地区',
+                        $this->configAction('multi_region_online_action', 'reset_token_uuid'),
+                        [
+                            'regions' => $onlineRegions,
+                            'online_ip_count' => count((array) ($context['online_ips'] ?? [])),
+                            'threshold' => $allowed,
+                        ]
+                    );
+                }
+            }
+        } catch (\Throwable $error) {
+            SubscriptionRuleHealth::failed('region_online', $error);
+            $partial = true;
+        }
+
+        try {
+            if (!$missingOnline && $this->configBool('enable_leak_guard', false)) {
+                $ipIntelligence = $this->resolveIpIntelligence($clientIp, $trustedEgress);
+                $decision = $this->inspectLeakGuard(
+                    $userId,
+                    $token,
+                    $clientIp,
+                    $userAgent,
+                    $client,
+                    $context,
+                    $trustedEgress,
+                    $ipIntelligence
                 );
+                if ($decision !== null) {
+                    $decisions[] = $decision;
+                }
             }
+        } catch (\Throwable $error) {
+            SubscriptionRuleHealth::failed('leak_guard', $error);
+            $partial = true;
         }
 
-        if ($this->configBool('enable_leak_guard', false)) {
-            $ipIntelligence = $this->resolveIpIntelligence($clientIp, $trustedEgress);
-            $decision = $this->inspectLeakGuard(
-                $userId,
-                $token,
-                $clientIp,
-                $userAgent,
-                $client,
-                $context,
-                $trustedEgress,
-                $ipIntelligence
-            );
-            if ($decision !== null) {
-                $decisions[] = $decision;
-            }
-        }
-
-        // An earlier decision must not train the baseline or consume its event cooldown.
-        if ($decisions === [] && $this->configBool('enable_behavior_baseline_observation', false)) {
-            $region = $this->resolveRegionKey($clientIp);
-            $onlineRegions = $this->resolveOnlineRegions((array) ($context['online_ips'] ?? []));
-            $whitelistedClient = $this->isWhitelistedClient($client, $userAgent);
-            $trustedClient = $whitelistedClient && !(bool) ($client['risky'] ?? false);
-            $observation = (new SubscriptionBehaviorBaseline($this->config))->observe(
-                $userId,
-                $token,
-                filter_var($clientIp, FILTER_VALIDATE_IP) ? hash('sha256', trim($clientIp)) : 'invalid',
-                SubscriptionLegacyUa::isExcluded($userAgent, $this->config) ? null : (string) ($client['category'] ?? 'unknown'),
-                $region,
-                $onlineRegions,
-                $trustedEgress,
-                (bool) ($client['risky'] ?? false),
-                $trustedClient,
-                $deferBaseline
-            );
-
-            if ($observation !== null) {
-                $decisions[] = $this->decision(
-                    'behavior_baseline_observation',
-                    '用户订阅行为偏离近期习惯',
-                    'observe',
-                    array_merge($observation, [
-                        'trusted_egress' => $trustedEgress,
-                        'trusted_client' => $trustedClient,
-                        'active_plan_user' => $this->isActivePlanUser($context),
-                        'used_traffic' => $this->contextInt($context, 'used_traffic', 0),
-                        'transfer_enable' => $this->contextInt($context, 'transfer_enable', 0),
-                    ])
+        try {
+            // An earlier decision must not train the baseline or consume its event cooldown.
+            if (!$partial && $decisions === [] && $this->configBool('enable_behavior_baseline_observation', false)) {
+                $region = $this->resolveRegionKey($clientIp);
+                $onlineRegions = $this->resolveOnlineRegions((array) ($context['online_ips'] ?? []));
+                $whitelistedClient = $this->isWhitelistedClient($client, $userAgent);
+                $trustedClient = $whitelistedClient && !(bool) ($client['risky'] ?? false);
+                $observation = (new SubscriptionBehaviorBaseline($this->config))->observe(
+                    $userId,
+                    $token,
+                    filter_var($clientIp, FILTER_VALIDATE_IP) ? hash('sha256', trim($clientIp)) : 'invalid',
+                    SubscriptionLegacyUa::isExcluded($userAgent, $this->config) ? null : (string) ($client['category'] ?? 'unknown'),
+                    $region,
+                    $onlineRegions,
+                    $trustedEgress,
+                    (bool) ($client['risky'] ?? false),
+                    $trustedClient,
+                    $deferBaseline
                 );
+
+                if ($observation !== null) {
+                    $decisions[] = $this->decision(
+                        'behavior_baseline_observation',
+                        '用户订阅行为偏离近期习惯',
+                        'observe',
+                        array_merge($observation, [
+                            'trusted_egress' => $trustedEgress,
+                            'trusted_client' => $trustedClient,
+                            'active_plan_user' => $this->isActivePlanUser($context),
+                            'used_traffic' => $this->contextInt($context, 'used_traffic', 0),
+                            'transfer_enable' => $this->contextInt($context, 'transfer_enable', 0),
+                        ])
+                    );
+                }
             }
+        } catch (\Throwable $error) {
+            SubscriptionRuleHealth::failed('behavior_baseline', $error);
         }
 
-        if (!empty($decisions) && $ipIntelligence === null) {
-            $ipIntelligence = $this->resolveIpIntelligence($clientIp, $trustedEgress);
+        try {
+            if (!empty($decisions) && $ipIntelligence === null) {
+                $ipIntelligence = $this->resolveIpIntelligence($clientIp, $trustedEgress);
+            }
+        } catch (\Throwable $error) {
+            SubscriptionRuleHealth::failed('ip_intelligence', $error);
         }
 
         return array_map(
@@ -509,31 +559,7 @@ TEXT;
 
     private function rememberClientFamily(string $key, string $category, int $window): array
     {
-        $store = Cache::getStore();
-        if (!$store instanceof \Illuminate\Cache\RedisStore) {
-            return Cache::lock($key . ':lock', 3)->block(1,
-                fn () => $this->rememberWindowValue($key, $category, $window));
-        }
-        // A separate key avoids interpreting the previous serialized array as a sorted set.
-        $lua = <<<'LUA'
-redis.replicate_commands()
-local t = redis.call('TIME')
-local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[2]) * 1000000)
-redis.call('ZADD', KEYS[1], now, ARGV[1])
-redis.call('EXPIRE', KEYS[1], ARGV[2])
-return redis.call('ZRANGE', KEYS[1], 0, -1)
-LUA;
-        try {
-            $categories = $store->connection()->eval($lua, 1, $store->getPrefix() . $key . ':families', $category, $window);
-            if (!is_array($categories)) throw new \RuntimeException('invalid family count');
-            sort($categories, SORT_STRING);
-            return $categories;
-        } catch (\Throwable) {
-            // Missing evidence must not imply a reset or bypass later access checks.
-            rescue(static fn () => logger()->warning('subscription_client_window_unavailable'), null, false);
-            return [];
-        }
+        return SubscriptionWindow::remember($key . ':families', $category, $window)['values'];
     }
 
     private function rememberWindowValue(string $cacheKey, string $value, int $window): array
@@ -541,32 +567,9 @@ LUA;
         return $this->rememberWindowValueWithState($cacheKey, $value, $window)['values'];
     }
 
-    private function rememberWindowValueWithState(string $cacheKey, string $value, int $window): array
+    private function rememberWindowValueWithState(string $cacheKey, string $value, int $window, bool $countOnly = false): array
     {
-        $now = time();
-        $items = Cache::get($cacheKey, []);
-        if (!is_array($items)) {
-            $items = [];
-        }
-
-        $items = array_filter(
-            $items,
-            static fn($timestamp): bool => is_numeric($timestamp) && ($now - (int) $timestamp) < $window
-        );
-        $hadValues = !empty($items);
-        $wasNew = !array_key_exists($value, $items);
-        $items[$value] = $now;
-
-        Cache::put($cacheKey, $items, $window);
-
-        $values = array_keys($items);
-        sort($values, SORT_STRING);
-
-        return [
-            'values' => $values,
-            'had_values' => $hadValues,
-            'was_new' => $wasNew,
-        ];
+        return SubscriptionWindow::remember($cacheKey . ':window', $value, $window, countOnly: $countOnly);
     }
 
     private function cacheKey(string $kind, int $userId, string $token): string
@@ -582,7 +585,7 @@ LUA;
     private function sourceBatchCacheKey(string $clientIp): string
     {
         return sprintf(
-            'subscription_control:risk:source_batch:%s',
+            'subscription_control:risk:source_batch:{%s}:window',
             hash('sha256', trim($clientIp))
         );
     }
@@ -659,18 +662,17 @@ LUA;
 
     private function inspectSourceBatchPull(int $userId, string $clientIp, array $client): ?array
     {
-        $window = $this->configInt('source_batch_window_seconds', 600, 60);
+        $window = $this->configInt('source_batch_window_seconds', 600, 1);
         $threshold = $this->configInt('source_batch_user_threshold', 3, 2);
         $category = (string) ($client['category'] ?? 'unknown');
-        $state = $this->rememberSourceBatchState(
+        $state = SubscriptionWindow::remember(
             $this->sourceBatchCacheKey($clientIp),
             (string) $userId,
-            $category,
-            $window
+            $window,
+            $category
         );
-        $users = $state['users'];
 
-        if (count($users) < $threshold) {
+        if ($state['count'] < $threshold) {
             return null;
         }
 
@@ -679,55 +681,13 @@ LUA;
             '同一来源短时间内拉取多个用户订阅',
             $this->configAction('source_batch_action', 'reset_token_uuid'),
             [
-                'source_user_count' => count($users),
+                'source_user_count' => $state['count'],
                 'source_user_threshold' => $threshold,
                 'ua_category' => $category,
-                'source_ua_categories' => $state['ua_categories'],
+                'source_ua_categories' => $state['values'],
                 'threshold' => $threshold,
             ]
         );
-    }
-
-    private function rememberSourceBatchState(string $cacheKey, string $userId, string $uaCategory, int $window): array
-    {
-        $now = time();
-        $state = Cache::get($cacheKey, []);
-        if (!is_array($state) || (!isset($state['users']) && !isset($state['ua_categories']))) {
-            $state = [
-                'users' => [],
-                'ua_categories' => [],
-            ];
-        }
-
-        $users = is_array($state['users'] ?? null) ? $state['users'] : [];
-        $uaCategories = is_array($state['ua_categories'] ?? null) ? $state['ua_categories'] : [];
-
-        $users = array_filter(
-            $users,
-            static fn($timestamp): bool => is_numeric($timestamp) && ($now - (int) $timestamp) < $window
-        );
-        $uaCategories = array_filter(
-            $uaCategories,
-            static fn($timestamp): bool => is_numeric($timestamp) && ($now - (int) $timestamp) < $window
-        );
-
-        $users[$userId] = $now;
-        $uaCategories[$uaCategory] = $now;
-
-        Cache::put($cacheKey, [
-            'users' => $users,
-            'ua_categories' => $uaCategories,
-        ], $window);
-
-        $userValues = array_keys($users);
-        $uaValues = array_keys($uaCategories);
-        sort($userValues, SORT_STRING);
-        sort($uaValues, SORT_STRING);
-
-        return [
-            'users' => $userValues,
-            'ua_categories' => $uaValues,
-        ];
     }
 
     public function inspectSourceIpDenylist(string $clientIp, bool $trustedEgress, ?array &$ipIntelligence): ?array
@@ -803,7 +763,7 @@ LUA;
         bool $trustedEgress,
         ?array $ipIntelligence = null
     ): ?array {
-        $window = $this->configInt('leak_guard_window_seconds', 600, 60);
+        $window = $this->configInt('leak_guard_window_seconds', 600, 1);
         $threshold = $this->configInt('leak_guard_score_threshold', 80, 1);
         $allowedIpCount = $this->configInt('leak_guard_allowed_ip_count', 2, 1);
         $allowedUaCount = $this->configInt('leak_guard_allowed_ua_count', 1, 1);
@@ -821,32 +781,39 @@ LUA;
         $whitelistedClient = $this->isWhitelistedClient($client, $userAgent);
         $trustedClient = $whitelistedClient && !(bool) ($client['risky'] ?? false);
 
-        if ((bool) ($client['risky'] ?? false)) {
-            $score += 45;
-            $signals[] = 'risky_ua';
-        }
+        // Unknown does not establish both a risky UA and an independent allowlist miss.
+        if ($category === 'unknown') {
+            $score += 10;
+            $signals[] = 'unknown_ua';
+        } else {
+            if ((bool) ($client['risky'] ?? false)) {
+                $score += 45;
+                $signals[] = 'risky_ua';
+            }
 
-        if (!$whitelistedClient) {
-            $score += 35;
-            $signals[] = 'non_whitelisted_ua';
+            if (!$whitelistedClient) {
+                $score += 35;
+                $signals[] = 'non_whitelisted_ua';
+            }
         }
 
         $ipFingerprint = filter_var($clientIp, FILTER_VALIDATE_IP)
             ? hash('sha256', trim($clientIp))
             : 'invalid';
-        $ipFingerprints = [];
+        $ipCount = 0;
         if (!$trustedEgress) {
             $ipState = $this->rememberWindowValueWithState(
                 $this->cacheKey('leak_ip', $userId, $token),
                 $ipFingerprint,
-                $window
+                $window,
+                countOnly: true
             );
-            $ipFingerprints = $ipState['values'];
+            $ipCount = $ipState['count'];
             if ($strictMode && $ipState['had_values'] && $ipState['was_new']) {
                 $score += 35;
                 $signals[] = 'new_pull_ip';
             }
-            if (count($ipFingerprints) > $allowedIpCount) {
+            if ($ipCount > $allowedIpCount) {
                 $score += 25;
                 $signals[] = 'many_pull_ips';
             }
@@ -912,7 +879,7 @@ LUA;
                     $signals[] = 'active_plan_low_usage_with_many_ua';
                 }
 
-                if (count($ipFingerprints) > $allowedIpCount) {
+                if ($ipCount > $allowedIpCount) {
                     $score += 20;
                     $signals[] = 'active_plan_low_usage_with_many_ips';
                 }
@@ -969,7 +936,7 @@ LUA;
                 'hit_count' => $hitCount,
                 'ua_category' => $category,
                 'trusted_egress' => $trustedEgress,
-                'ip_count' => count($ipFingerprints),
+                'ip_count' => $ipCount,
                 'ua_categories' => $uaCategories,
                 'region' => $region,
                 'regions' => $regions,
@@ -1045,22 +1012,8 @@ LUA;
 
     private function rememberLeakGuardHit(int $userId, string $token, int $window): int
     {
-        $cacheKey = $this->cacheKey('leak_hit', $userId, $token);
-        $now = time();
-        $items = Cache::get($cacheKey, []);
-        if (!is_array($items)) {
-            $items = [];
-        }
-
-        $items = array_values(array_filter(
-            $items,
-            static fn($timestamp): bool => is_numeric($timestamp) && ($now - (int) $timestamp) < $window
-        ));
-        $items[] = $now;
-
-        Cache::put($cacheKey, $items, $window);
-
-        return count($items);
+        $key = $this->cacheKey('leak_hit', $userId, $token) . ':window';
+        return SubscriptionWindow::remember($key, bin2hex(random_bytes(16)), $window, countOnly: true)['count'];
     }
 
     private function resolveOnlineRegions(array $ips): array
@@ -1118,7 +1071,8 @@ LUA;
 
         try {
             $raw = (string) (new \Ip2Region())->simple($ip);
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            SubscriptionRuleHealth::failed('multi_region', $e);
             return null;
         }
 

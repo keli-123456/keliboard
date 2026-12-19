@@ -65,7 +65,8 @@ final class SubscriptionBehaviorBaseline
             : null;
 
         $uaScore = $networkScore = $timingScore = 0;
-        $unfamiliarRiskyUa = $mature && $newUa && $stableUa && ($riskyClient || !$trustedClient);
+        $unfamiliarRiskyUa = $mature && $newUa && $stableUa && $uaCategory !== 'unknown'
+            && ($riskyClient || !$trustedClient);
         $signals = [];
         if ($mature && $newUa && $stableUa) {
             $uaScore = $unfamiliarRiskyUa ? 35 : 10;

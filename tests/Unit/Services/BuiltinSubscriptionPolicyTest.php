@@ -13,6 +13,10 @@ use App\Services\RiskCenter\Rules\SubscriptionBehaviorBaseline;
 use App\Services\RiskCenter\Rules\SubscriptionControlEventStore;
 use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
 use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
+use App\Services\RiskCenter\Rules\SubscriptionRuleHealth;
+use App\Services\RiskCenter\Rules\SubscriptionRiskAnalyzer;
+use App\Services\UserOnlineService;
+use Illuminate\Support\Carbon;
 use App\Services\ServerMachine\MachineRiskCredentialActions;
 use App\Services\SubscriptionControlHighRiskUserService;
 use Illuminate\Database\Schema\Blueprint;
@@ -199,6 +203,7 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         }
         self::assertSame(2, $cache->failures);
         self::assertCount(30, Cache::get('subscription_control:rate_limit:' . $user->id));
+        self::assertContains('audit', SubscriptionRuleHealth::recent());
         self::assertSame(['unchanged', 'synthetic', false], [$user->refresh()->uuid, $user->token, (bool) $user->banned]);
     }
 
@@ -470,6 +475,7 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
             'new region, IP and burst' => ['new', 'away', [], true, 70, 429],
             'new risky UA, IP and mismatch' => ['new', 'home', ['away'], false, 70, 429, 'script'],
             'new risky UA and region' => ['new', 'away', ['home'], false, 80, 403, 'script'],
+            'unknown UA and region' => ['new', 'away', ['home'], false, 55, 429, 'unknown'],
             'three independent dimensions' => ['new', 'away', ['home'], true, 105, 403, 'script'],
         ];
     }
@@ -828,21 +834,175 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         self::assertSame(0, DB::table('user_sync_events')->where('old_uuid', 'original-uuid')->count());
     }
 
+    private function reportIps(User $user, int $count, int $fresh = 0): void
+    {
+        $ips = array_map(fn ($n) => "192.0.2.$n", range(1, $count));
+        Cache::put(UserOnlineService::cacheKey($user->id), [
+            'first' => ['lastupdateAt' => now()->timestamp, 'aliveips' => array_slice($ips, 0, $fresh ?: $count)],
+            'second' => ['lastupdateAt' => now()->timestamp - 60, 'aliveips' => $ips],
+            'dup' => ['lastupdateAt' => now()->timestamp, 'aliveips' => ['192.0.2.1_7', '::ffff:192.0.2.1', 'invalid']],
+            'stale' => ['lastupdateAt' => now()->timestamp - 9999, 'aliveips' => ['192.0.2.80']],
+            'future' => ['lastupdateAt' => now()->timestamp + 120, 'aliveips' => ['192.0.2.81']],
+        ], 300);
+    }
+
+    public function test_only_consecutive_fresh_scans_confirm_marginal_online_excess(): void
+    {
+        $user = $this->installRotationFixture(['enable_online_ip_threshold' => true, 'online_ip_threshold' => 15,
+            'response_online_ip' => 'reset_token_uuid']);
+        $engine = SubscriptionPolicy::engine();
+        $hit = new \ReflectionMethod($engine, 'handleOnlineIpThreshold');
+        $scan = fn () => $hit->invoke($engine, $user, 20, 15, ['source' => 'scheduled_scan'], false);
+        $start = now()->startOfMinute();
+        try {
+            Carbon::setTestNow($start);
+            $this->reportIps($user, 15);
+            self::assertSame(15, app(UserOnlineService::class)->onlineRiskEvidence($user->id, 15)['count']);
+            $scan();
+            $this->reportIps($user, 16);
+            self::assertSame(200, $this->pullAs($user));
+            self::assertSame(200, $this->pullAs($user));
+            Carbon::setTestNow($start->copy()->addMinute());
+            $this->reportIps($user, 20);
+            $scan();
+            $scan();
+            Carbon::setTestNow($start->copy()->addMinutes(2));
+            $this->reportIps($user, 20, 15);
+            $scan(); // One additional old IP cannot establish a second round.
+            Carbon::setTestNow($start->copy()->addMinutes(3));
+            $this->reportIps($user, 16);
+            $scan(); // A partial scan must not start a new pair.
+            self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+            Carbon::setTestNow($start->copy()->addMinutes(5));
+            $this->reportIps($user, 16);
+            $scan(); // Missed a scan.
+            self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+            Carbon::setTestNow($start->copy()->addMinutes(6));
+            $this->reportIps($user, 16);
+            $scan();
+            self::assertSame(1, DB::table(SubscriptionRuleRotation::TABLE)->count());
+            self::assertNotSame('original-uuid', $user->refresh()->uuid);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_unknown_is_one_weak_signal_and_scripts_and_explicit_client_rules_still_apply(): void
+    {
+        $rules = ['enable_leak_guard' => true, 'enable_ip_intelligence' => false, 'leak_guard_score_threshold' => 1,
+            'enable_client_ua_whitelist' => true, 'client_ua_whitelist' => 'mihomo'];
+        $analyzer = new SubscriptionRiskAnalyzer($rules);
+        $unknown = $analyzer->inspectSubscriptionPull(1, 'sample', '127.0.0.1', 'UnrecognizedApp/1');
+        self::assertSame(['client_ua_not_allowed', 'subscription_leak_guard'], array_column($unknown, 'code'));
+        self::assertSame(10, $unknown[1]['meta']['risk_score']);
+        self::assertSame(['unknown_ua'], $unknown[1]['meta']['signals']);
+        self::assertSame('observe', $unknown[1]['action']);
+        $script = $analyzer->inspectSubscriptionPull(2, 'sample', '127.0.0.1', 'curl/8.5');
+        self::assertSame('block', $script[0]['action']);
+        self::assertSame(80, $script[1]['meta']['risk_score']);
+        self::assertSame(['risky_ua', 'non_whitelisted_ua'], $script[1]['meta']['signals']);
+        foreach (['v2rayng','surfboard','v2box','happ','foxray','husi','exclave'] as $name) {
+            self::assertSame($name, $analyzer->classifyUserAgent(strtoupper($name) . '/1.0')['category']);
+        }
+        self::assertSame('unknown', $analyzer->classifyUserAgent('Unhappy/1')['category']);
+    }
+
+    public function test_unknown_new_ua_cannot_train_baseline_or_trigger_direct_reset_on_network_change(): void
+    {
+        $rules = ['enable_behavior_baseline_observation' => true, 'response_behavior_baseline' => 'reset_token_uuid',
+            'enable_ip_intelligence' => false, 'ip_region_overrides' => ['192.0.2.1' => 'home', '192.0.2.2' => 'away']];
+        $analyzer = new SubscriptionRiskAnalyzer($rules);
+        for ($i = 0; $i < 8; ++$i) {
+            self::assertSame([], $analyzer->inspectSubscriptionPull(5, 'link', '192.0.2.1', 'mihomo/1'));
+        }
+        $key = 'subscription_control:behavior_baseline:5:' . hash('sha256','link');
+        $before = Cache::get($key);
+        self::assertSame([], $analyzer->inspectSubscriptionPull(5, 'link', '192.0.2.1', 'UnrecognizedApp/1'));
+        $hit = $analyzer->inspectSubscriptionPull(5, 'link', '192.0.2.2', 'UnrecognizedApp/1')[0];
+        self::assertSame(55, $hit['meta']['risk_score']);
+        self::assertContains('behavior_new_ua', $hit['meta']['signals']);
+        self::assertNotContains('behavior_new_risky_ua', $hit['meta']['signals']);
+        self::assertSame($before, Cache::get($key));
+    }
+
+    public function test_missing_online_evidence_is_not_a_strict_leak_signal_and_does_not_skip_other_rules(): void
+    {
+        $analyzer = new SubscriptionRiskAnalyzer([
+            'enable_leak_guard' => true, 'enable_leak_guard_strict_mode' => true, 'leak_guard_score_threshold' => 1,
+            'enable_ip_intelligence' => false, 'enable_behavior_baseline_observation' => true,
+            'enable_source_batch_detection' => true, 'source_batch_user_threshold' => 2,
+        ]);
+        $missing = ['online_ips' => null];
+        self::assertSame([], $analyzer->inspectSubscriptionPull(1, 'link', '192.0.2.1', 'mihomo', $missing));
+        self::assertNull(Cache::get('subscription_control:behavior_baseline:1:' . hash('sha256', 'link')));
+        $hits = $analyzer->inspectSubscriptionPull(2, 'link', '192.0.2.1', 'mihomo', $missing);
+        self::assertSame(['source_batch_pull'], array_column($hits, 'code'));
+        $hits = $analyzer->inspectSubscriptionPull(3, 'link', '192.0.2.2', 'mihomo', ['online_ips' => []]);
+        self::assertContains('no_online_region_evidence', $hits[0]['meta']['signals']);
+    }
+
+    public function test_unavailable_rate_counter_is_not_a_risk_hit_or_a_free_admission(): void
+    {
+        $user = $this->installRotationFixture(['enable_rate_limit' => true, 'rate_limit_requests' => 30, 'rate_limit_window' => 300]);
+        Cache::put('subscription_control:rate_limit:' . $user->id, 'invalid', 300);
+        self::assertSame(503, $this->pullAs($user));
+        self::assertContains('rate_limit', SubscriptionRuleHealth::recent());
+        self::assertNull(Cache::get('subscription_control:last_event:' . $user->id));
+        self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+    }
+
+    public function test_rule_failure_does_not_skip_other_checks_or_learn_a_partial_baseline(): void
+    {
+        $user = $this->installRotationFixture(['enable_rate_limit' => true, 'rate_limit_requests' => 1,
+            'rate_limit_window' => 300, 'enable_multi_region_pull_detection' => true,
+            'enable_behavior_baseline_observation' => true]);
+        $ip = '192.0.2.90';
+        Cache::put('subscription_control:ip_region:' . hash('sha256', $ip), 'home', 120);
+        $scope = $user->id . ':' . hash('sha256', $user->token);
+        Cache::put("subscription_control:risk:region:$scope:window", ['values' => 'malformed'], 120);
+        self::assertSame(200, $this->pullAs($user, $ip));
+        self::assertSame(429, $this->pullAs($user, $ip));
+        self::assertNull(Cache::get('subscription_control:behavior_baseline:' . $scope));
+        $view = (new SubscriptionControlController())->policy()->getData(true)['data'];
+        self::assertContains('multi_region', $view['recent_errors']);
+        self::assertFalse($view['rules']['enable_multi_ua_burst']);
+        self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
+    }
+
+    public function test_legacy_ua_explicit_version_and_range_validate_before_save_and_exclude_first(): void
+    {
+        $user = $this->installRotationFixture(['enable_ua_reset_token' => true, 'response_legacy_ua' => 'reset_uuid']);
+        $admin = new SubscriptionControlController();
+        $revision = $admin->policy()->getData(true)['data']['revision'];
+        $save = fn ($value) => $admin->savePolicy(Request::create('/', 'POST', ['revision' => $revision,
+            'rules' => ['ua_reset_keywords' => $value, 'ua_reset_exclude_keywords' => '=ClashforWindows/0.19.23']]));
+        self::assertSame(422, $save('ClashforWindows/0.19.30..0.19.2')->getStatusCode());
+        self::assertSame(200, $save("ClashforWindows/0.19.2..0.19.25\n=Another/1.2.3")->getStatusCode());
+        foreach (['ClashForWindows/0.19.23', 'ClashForWindows/0.19.26', 'Another/1.2.30', 'NotAnother/1.2.3'] as $ua) {
+            self::assertSame(200, $this->pullAs($user, ua: $ua));
+        }
+        self::assertTrue(\App\Services\RiskCenter\Rules\SubscriptionLegacyUa::matches('Another/1.2.3', '=another/1.2.3'));
+        self::assertFalse(\App\Services\RiskCenter\Rules\SubscriptionLegacyUa::matches('Another/1.2.3-beta', '=another/1.2.3'));
+        self::assertSame(403, $this->pullAs($user, ua: 'ClashForWindows/0.19.25 (Windows)'));
+        self::assertNotSame('original-uuid', $user->refresh()->uuid);
+    }
+
     public function test_online_scan_and_subscription_request_share_one_receipt(): void
     {
         $user = $this->installRotationFixture(['enable_online_ip_threshold' => true, 'response_online_ip' => 'reset_uuid']);
+        $this->reportIps($user, 21);
         $engine = SubscriptionPolicy::engine();
         $hit = new \ReflectionMethod($engine, 'handleOnlineIpThreshold');
-        $hit->invoke($engine, $user, 12, 10, ['source' => 'scheduled_scan'], false);
+        $hit->invoke($engine, $user, 21, 15, ['source' => 'scheduled_scan'], false);
         try {
-            $hit->invoke($engine, $user->fresh(), 12, 10, ['source' => 'subscribe_request'], true);
+            $hit->invoke($engine, $user->fresh(), 21, 15, ['source' => 'subscribe_request'], true);
             self::fail('Request must be denied');
         } catch (InterceptResponseException $e) { self::assertSame(403, $e->getResponse()->getStatusCode()); }
         self::assertSame(1, DB::table(SubscriptionRuleRotation::TABLE)->count());
         self::assertSame('original-link', $user->refresh()->token);
         self::assertNotSame('original-uuid', $user->uuid);
         DB::table(SubscriptionRuleRotation::TABLE)->update(['expires_at' => time()-1]);
-        $hit->invoke($engine, $user, 12, 10, ['source' => 'scheduled_scan'], false);
+        $hit->invoke($engine, $user, 21, 15, ['source' => 'scheduled_scan'], false);
         self::assertSame(2, DB::table(SubscriptionRuleRotation::TABLE)->count());
     }
 

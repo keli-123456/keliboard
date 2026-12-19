@@ -34,7 +34,8 @@ try {
     }
     $fs->put("$base/vendor/autoload.php", '<?php return require ' . var_export("$source/vendor/autoload.php", true) . ';');
     foreach (['app', 'routes'] as $dir) check($fs->copyDirectory("$source/$dir", "$base/$dir"), 'Source copy failed');
-    foreach (['bootstrap/app.php', 'composer.json', 'resources/risk-center/subscription-fields.json'] as $file) {
+    foreach (['bootstrap/app.php', 'composer.json', 'resources/risk-center/subscription-fields.json',
+        'resources/risk-center/subscription-window.lua', 'resources/risk-center/multi-ua-burst.lua'] as $file) {
         check(copy("$source/$file", "$base/$file"), 'Fixture copy failed');
     }
     foreach (explode(' ', 'app auth backup broadcasting cache cors database filesystems hashing horizon logging mail octane queue risk_center sanctum services session view') as $name) {
@@ -99,8 +100,13 @@ try {
         };
         $p = $call('policy');
         check($p['owner'] === 'builtin' && $p['enabled'] && isset($p['fields']['rate_limit_requests']), 'Cold policy read failed');
+        check($p['recent_errors'] === [] && $p['rules']['enable_multi_ua_burst'] === false, 'Unexpected initial rule health or burst gate');
+        $stored = static fn () => json_decode(DB::table('v2_subscription_risk_policy')->value('config'), true, 512, JSON_THROW_ON_ERROR);
+        $expected = array_replace($stored(), ['event_retention_days' => 4]);
         $edited = $call('policy', 'POST', ['revision'=>$p['revision'], 'rules'=>['event_retention_days'=>4]]);
-        check($edited['rules'] === array_replace($p['rules'], ['event_retention_days'=>4]), 'Partial edit changed other rules');
+        check($stored() === $expected, 'Partial edit changed persisted rules');
+        // The API appends the virtual default after persisted keys, including newly saved fields.
+        check($edited['rules'] === $expected + ['enable_multi_ua_burst' => false], 'Partial edit changed effective rules');
         $off = $call('policy', 'POST', ['revision'=>$edited['revision'], 'enabled'=>false]);
         $on = $call('policy', 'POST', ['revision'=>$off['revision'], 'enabled'=>true]);
         check(!$off['enabled'] && $on['enabled'] && $on['rules'] === $edited['rules'], 'Toggle changed rules');

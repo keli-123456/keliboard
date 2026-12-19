@@ -5,6 +5,7 @@ namespace App\Services\RiskCenter;
 use App\Services\Plugin\InterceptResponseException;
 use App\Models\User;
 use App\Services\RiskCenter\Rules\SubscriptionRuleRotation;
+use App\Services\RiskCenter\Rules\SubscriptionRuleHealth;
 use App\Services\RiskCenter\Rules\SubscriptionUaBurst;
 use App\Services\UserService;
 use Illuminate\Foundation\Http\Events\RequestHandled;
@@ -31,8 +32,8 @@ final class SubscriptionProtection
         $store = app(SubscriptionUaBurst::class);
         try {
             [$arrival, $count, $notice, $wave] = $store->sample($scope, 'enter', $client);
-        } catch (\Throwable) {
-            logger()->warning('subscription_burst_counter_unavailable');
+        } catch (\Throwable $e) {
+            SubscriptionRuleHealth::failed('multi_ua_burst', $e);
             return false;
         }
         $request->attributes->set('risk.burst.finish', function (bool $success, bool $limited) use ($store, $scope, $user, $arrival, $count, $notice, $wave) {
@@ -66,8 +67,8 @@ final class SubscriptionProtection
         $attrs->remove('risk.baseline.learn');
         try {
             if (self::delivered($event, 'risk.baseline.rendered')) $learn();
-        } catch (\Throwable) {
-            logger()->warning('subscription_baseline_learning_failed');
+        } catch (\Throwable $e) {
+            SubscriptionRuleHealth::failed('behavior_baseline', $e);
         } finally {
             $attrs->remove('risk.baseline.rendered');
         }
@@ -83,8 +84,8 @@ final class SubscriptionProtection
         $success = self::delivered($event, 'risk.burst.rendered');
         try {
             $finish($success, $response === $attrs->get('risk.burst.limited'));
-        } catch (\Throwable) {
-            logger()->warning('subscription_burst_evidence_or_rotation_failed');
+        } catch (\Throwable $e) {
+            SubscriptionRuleHealth::failed('multi_ua_burst', $e);
         }
     }
 

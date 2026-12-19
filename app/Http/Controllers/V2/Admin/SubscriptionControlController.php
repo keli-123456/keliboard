@@ -10,6 +10,8 @@ use App\Services\SubscriptionControlCaseReviewService;
 use App\Services\SubscriptionAiAutomationService;
 use App\Services\SubscriptionAiBenchmarkService;
 use App\Services\RiskCenter\SubscriptionPolicy;
+use App\Services\RiskCenter\Rules\SubscriptionLegacyUa;
+use App\Services\RiskCenter\Rules\SubscriptionRuleHealth;
 use App\Services\RiskCenter\SubscriptionAccountActivity;
 use App\Services\RiskCenter\Rules\SubscriptionRiskResponsePolicy;
 use App\Services\RiskCenter\Rules\SubscriptionUaBurst;
@@ -48,6 +50,10 @@ class SubscriptionControlController extends Controller
                 'text', 'string' => is_string($value),
                 default => false,
             }) return $this->fail([422, 'invalid_subscription_rule']);
+            if (in_array($key, ['ua_reset_keywords', 'ua_reset_exclude_keywords'], true)
+                && !SubscriptionLegacyUa::validList((string) $value)) {
+                return $this->fail([422, 'invalid_legacy_ua_version']);
+            }
         }
         return DB::transaction(function () use ($input, $changes) {
             $row = SubscriptionPolicy::row(true);
@@ -67,6 +73,7 @@ class SubscriptionControlController extends Controller
     private function policyView(\App\Models\SubscriptionRiskPolicy $row): array
     {
         return ['owner' => 'builtin', 'enabled' => $row->is_enabled, 'revision' => $this->policyRevision($row),
+            'recent_errors' => SubscriptionRuleHealth::recent(),
             'rules' => SubscriptionPolicy::decode($row->config) + [SubscriptionUaBurst::SWITCH => false], 'fields' => $this->ruleFields()];
     }
 

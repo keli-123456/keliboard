@@ -194,6 +194,27 @@ class UserOnlineService
         return self::summarizeAliveDisplayCache(cache()->get(self::cacheKey($userId), []))['alive_ip'];
     }
 
+    /** The newest instant at which more than $threshold distinct IPs have all reported. */
+    public function onlineRiskEvidence(int $userId, int $threshold): array
+    {
+        $now = now()->timestamp;
+        $lastSeen = [];
+        foreach (self::filterFreshAliveCacheNodes(cache()->get(self::cacheKey($userId), []), $now) as $node) {
+            $at = (int) $node['lastupdateAt'];
+            if ($at > $now || !is_array($node['aliveips'] ?? null)) continue;
+            foreach ($node['aliveips'] as $entry) {
+                if (!is_string($entry)) continue;
+                $ip = self::normalizeAliveIP($entry);
+                if (!filter_var($ip, FILTER_VALIDATE_IP)) continue;
+                $ip = inet_ntop(inet_pton($ip));
+                if (str_starts_with($ip, '::ffff:')) $ip = substr($ip, 7);
+                $lastSeen[$ip] = max($at, $lastSeen[$ip] ?? 0);
+            }
+        }
+        rsort($lastSeen, SORT_NUMERIC);
+        return ['count' => count($lastSeen), 'confirmed_at' => $lastSeen[$threshold] ?? 0];
+    }
+
     /**
      * 获取当前在线唯一 IP 数超过阈值的用户列表。
      *
