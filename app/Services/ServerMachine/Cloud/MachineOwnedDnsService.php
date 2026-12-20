@@ -12,7 +12,6 @@ use App\Services\ServerMachine\Dns\DnsException;
 use App\Services\ServerMachine\Dns\DnsProviderClient;
 use App\Services\ServerMachine\Dns\DnsRequestFailure;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -291,7 +290,7 @@ class MachineOwnedDnsService
 
     private function dnsLock(string $hostname, ?int $credential, callable $work): mixed
     {
-        return Cache::lock('machine-dns:hostname:' . hash('sha256', $hostname), 120)->block(2,
-            fn () => Cache::lock('machine-dns:credential:' . $credential, 120)->block(2, $work));
+        return MachineFailoverDomainState::lock('machine-dns:hostname:' . hash('sha256', $hostname), 120)->block(2,
+            fn () => MachineFailoverDomainState::lock('machine-dns:credential:' . $credential, 120)->block(2, $work));
     }
 }

@@ -2034,6 +2034,7 @@ class MachineProviderGroupsTest extends TestCase
         $this->verifyConsecutiveRetirements($retire,$proof,$source,$old,$account,$health);
         $remote = $old->only(['external_id','label','size','region','provider_created_at','public_ips','status']);
         $missing = false;
+        $readError = false;
         $reads = 0;
         $client = $this->createMock(\App\Services\ServerMachine\Cloud\CloudClient::class);
         $client->method('inventory')->willReturnCallback(function ($a) use (&$missing,$old) {
@@ -2041,10 +2042,11 @@ class MachineProviderGroupsTest extends TestCase
                 ->map(fn ($r) => $r->only(['external_id','provider_created_at']))->values()->all();
             return ['resources'=>$items,'pages'=>1,'total'=>count($items)];
         });
-        $client->method('instance')->willReturnCallback(function ($a,$id) use ($old,&$missing,&$reads,&$remote) {
+        $client->method('instance')->willReturnCallback(function ($a,$id) use ($old,&$missing,&$reads,&$remote,&$readError) {
             self::assertSame([$old->account_id,$old->external_id],[$a->id,$id]);
             if (!$missing) return $remote;
             ++$reads;
+            if ($readError) throw new \App\Services\ServerMachine\Cloud\CloudRequestFailure(['code'=>'unavailable','http_status'=>503,'kind'=>'unavailable']);
             throw new \App\Services\ServerMachine\Cloud\CloudRequestFailure(['code'=>'missing','http_status'=>404,'kind'=>'resource_missing']);
         });
         $cloud = $this->getMockBuilder(\App\Services\ServerMachine\Cloud\MachineCloudService::class)
@@ -2125,18 +2127,78 @@ class MachineProviderGroupsTest extends TestCase
             $missing = true;
             $cleanup->run();
             self::assertSame('checking',$old->fresh()->cleanup_state);
+            self::assertSame('retained',$source->fresh()->status);
             $clock::setTestNow(now()->addSeconds(3599));
             $cleanup->run();
             self::assertSame('checking',$old->fresh()->cleanup_state);
+            self::assertSame('retained',$source->fresh()->status);
             $clock::setTestNow(now()->addSecond());
+            $readError = true;
+            self::assertSame(1,$cleanup->run()['errors']);
+            self::assertSame('retained',$source->fresh()->status);
+            self::assertSame('checking',$old->fresh()->cleanup_state);
+            $readError = false;
+            $readsBefore = $reads;
+            $this->verifyRetirementCloseoutBranches($old, $source, $account, $task, $cleanup);
+            self::assertGreaterThan($readsBefore,$reads);
+            $readsBefore = $reads;
             $cleanup->run();
-            self::assertSame(3,$reads);
+            self::assertSame($readsBefore+1,$reads);
             self::assertSame('missing',$old->fresh()->cleanup_state);
+            self::assertSame('absent',$source->fresh()->status);
+            $cleanup->run();
+            self::assertSame(1,DB::table('v2_machine_cleanup_event')->where('resource_id',$old->id)
+                ->where('action','retirement_closed')->count());
             self::assertSame(1,$deletes);
             self::assertSame('active',$sibling->fresh()->status);
             self::assertSame('active',$new->fresh()->status);
         } finally {
             $clock::setTestNow();
+        }
+    }
+
+    private function verifyRetirementCloseoutBranches(Resource $old, $source, Account $account, Task $next, $cleanup): void
+    {
+        $meta = $old->fresh()->cleanup_meta;
+        self::assertArrayHasKey('owner_seal',$meta);
+        $cases = ['legacy missing'=>true, 'wrong predecessor'=>false, 'different delete intent'=>false,
+            'no first read'=>false, 'raw missing flag'=>false, 'invalid seal'=>false, 'rotated credential'=>false];
+        foreach ($cases as $case => $expected) {
+            $time = now();
+            DB::beginTransaction();
+            try {
+                $m = $meta;
+                if ($case === 'invalid seal') $m['owner_seal'] = '';
+                else unset($m['owner_seal']);
+                if ($case === 'raw missing flag') unset($m['sent_at']);
+                $old->fresh()->update(['cleanup_state'=>'missing', 'cleanup_meta'=>$m]);
+                if ($case === 'wrong predecessor') {
+                    $payload = $next->fresh()->payload;
+                    $payload['child_retirement']['source']['instance']['installation_id'] = 'another-installation';
+                    $next->fresh()->update(['payload'=>$payload]);
+                }
+                $events = DB::table('v2_machine_cleanup_event')->where('resource_id',$old->id);
+                if ($case === 'different delete intent') (clone $events)->where('action','delete_intent')->update(['external_id'=>'999999']);
+                if ($case === 'no first read') (clone $events)->where('action','first_absence')->delete();
+                if ($case === 'rotated credential') {
+                    $account->fresh()->increment('revision');
+                    $cleanup->run();
+                    \Illuminate\Support\Carbon::setTestNow(now()->addHour());
+                }
+                self::assertSame(0,$cleanup->run()['errors'],$case);
+                self::assertSame($expected?'absent':'retained',$source->fresh()->status,$case);
+                self::assertSame((int)$expected,(clone $events)->where('action','retirement_closed')->count(),$case);
+                if ($expected) {
+                    $receipt = $old->fresh()->cleanup_meta['retirement_receipt'];
+                    self::assertEquals(['owner_id'=>$source->id,'task_id'=>$source->task_id,'account_revision'=>$account->revision,
+                        'sent_at'=>$m['sent_at'],'first_absence'=>$m['missing_at'],'second_absence'=>now()->timestamp],$receipt);
+                    $cleanup->run();
+                    self::assertSame($receipt,$old->fresh()->cleanup_meta['retirement_receipt']);
+                } else self::assertArrayNotHasKey('retirement_receipt',$old->fresh()->cleanup_meta);
+            } finally {
+                DB::rollBack();
+                \Illuminate\Support\Carbon::setTestNow($time);
+            }
         }
     }
 

@@ -3,6 +3,8 @@ namespace App\Services\ServerMachine\Dns;
 
 use App\Models\MachineDnsCredential;
 use App\Services\ServerMachine\Cloud\CloudException;
+use App\Services\ServerMachine\Cloud\MachineFailoverDnsRegistry;
+use App\Services\ServerMachine\Cloud\MachineFailoverDomainState;
 use App\Services\ServerMachine\Cloud\MachineFailoverExecutionGate;
 use App\Services\ServerMachine\Cloud\MachineFailoverManagedDns;
 
@@ -17,6 +19,18 @@ class MachineDnsRecordSetHttpTransport implements MachineDnsRecordSetTransport
         return ($binding = $managed->forRun($run)) ? $managed->applyIdentity($binding, $set, $records) : $records;
     }
     public function write(string $run, array $set, array $action, ?string $knownId = null): string
+    {
+        if (!MachineFailoverDomainState::enabled()) return $this->writeRecord($run, $set, $action, $knownId);
+        $this->gate->assertAllowed('dns_set_write');
+        $hostname = strtolower(rtrim((string) ($set['hostname'] ?? ''), '.'));
+        if (!$hostname || !is_int($set['credential_id'] ?? null) || $set['credential_id'] < 1)
+            throw new DnsException('invalid_record');
+        return MachineFailoverDnsRegistry::hostnameLock($hostname)->block(2,
+            fn () => MachineFailoverDnsRegistry::credentialLock($set['credential_id'])->block(2,
+                fn () => $this->writeRecord($run, $set, $action, $knownId)));
+    }
+
+    private function writeRecord(string $run, array $set, array $action, ?string $knownId): string
     {
         $this->gate->assertAllowed('dns_set_write');
         $managed = app(MachineFailoverManagedDns::class);

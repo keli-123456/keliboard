@@ -97,7 +97,8 @@ final class MachineCloudRetirement
         if (!$health) return null;
         if (!$health['evidence_current'] || ($health['probe']['state'] ?? '') !== 'healthy'
             || ($health['probe']['installation_id'] ?? null) !== $new->installation_id || ($health['probe']['valid_until'] ?? 0) <= now()->timestamp) return null;
-        return ['pin' => self::pin($r, $a), 'completed_at' => $retired['completed_at'],
+        $resourcePin = self::pin($r, $a);
+        return ['pin' => $resourcePin, 'owner_seal' => self::ownerSeal($old, $resourcePin), 'completed_at' => $retired['completed_at'],
             'published_at' => $receipt['completed_at'], 'policy_id' => $old->policy_id]
             + ($child ? ['child' => $receipt] : ['runs' => $receipt['runs']]);
     }
@@ -185,6 +186,64 @@ final class MachineCloudRetirement
             && is_int($proof['second_absence'] ?? null) && $proof['sent_at'] >= $published
             && $proof['first_absence'] >= $proof['sent_at'] && $proof['second_absence'] >= $proof['first_absence'] + 3600
             && $proof['second_absence'] <= now()->timestamp;
+    }
+
+    private static function ownerSeal(MachineOwnedInstance $old, string $resourcePin): string
+    {
+        return MachineFailoverHandoverEvidence::hash([$resourcePin, $old->only([
+            'id', 'revision', 'resource_id', 'task_id', 'installation_id', 'policy_id', 'policy_revision', 'ip',
+        ])]);
+    }
+
+    // Called inside the absence transaction, never to authorize a cloud write.
+    public function confirmedOwner(Resource $r, Account $a): ?MachineOwnedInstance
+    {
+        $m = $r->cleanup_meta;
+        if (!is_int($m['sent_at'] ?? null) || !$r->dns_hold || $r->armed || $r->auto_boot || $r->active_task_id || !empty($m['keep'])
+            || isset($m['retired_at']) || $r->account_id !== $a->id || $r->provider !== $a->provider) return null;
+        $owners = MachineOwnedInstance::where('resource_id', $r->id)->lockForUpdate()->limit(2)->get();
+        $old = $owners->first();
+        if ($owners->count() !== 1 || $old->status !== 'retained' || $old->active_policy_id !== null
+            || !$old->installation_id || $old->installation_id !== $r->installation_id
+            || MachineOwnedDns::where('active_instance_id', $old->id)->exists()) return null;
+        $original = MachineProvisionTask::query()->lockForUpdate()->find($old->task_id);
+        if (!$original || $original->status !== 'accepted' || $original->account_id !== $a->id
+            || $original->account_revision !== $a->revision || $original->external_id !== $r->external_id
+            || !$original->provider_created_at || $original->provider_created_at !== $r->provider_created_at
+            || $original->installation_id !== $old->installation_id || $original->machine_id !== $r->machine_id
+            || !$original->machine_authority || $original->machine_authority !== $r->machine_authority
+            || self::addresses($original->public_ips ?? []) !== self::addresses($r->public_ips ?? [])) return null;
+        if (Schema::hasTable(NodeAddressSource::TABLE) && DB::table(NodeAddressSource::TABLE)
+            ->where('machine_id', $r->machine_id)->where('installation_id', $old->installation_id)->exists()) return null;
+        $beforeIntent = clone $r;
+        $beforeIntent->revision = $r->revision - 1;
+        $pin = self::pin($beforeIntent, $a);
+        if (array_key_exists('owner_seal', $m)) {
+            return $m['owner_seal'] === self::ownerSeal($old, $pin) ? $old : null;
+        }
+
+        // Older intents did not seal the owner. Require the exact predecessor in
+        // the successor's completed handover; a retained row alone is not proof.
+        $next = MachineOwnedInstance::where('active_policy_id', $old->policy_id)->where('status', 'active')->first();
+        $task = $next ? MachineProvisionTask::find($next->task_id) : null;
+        if (!$task || $task->status !== 'accepted' || $next->resource_id === $r->id) return null;
+        if (MachineFailoverChildReplacement::is($task->payload['pending_source'] ?? [])) {
+            $receipt = MachineChildRetirement::currentPublication($task, $next);
+            if (($receipt['pin'] ?? null) !== $pin || ($receipt['task'] ?? null) !== $task->id
+                || ($receipt['published']['target']['instance']['id'] ?? null) !== $next->id
+                || ($task->evidence['replaced_source_id'] ?? null) !== $old->id) return null;
+            $source = $receipt['source'] ?? [];
+        } else {
+            $attempt = MachineFailoverAttempt::where('task_id', $task->id)->where('status', 'completed')->first();
+            if (!$attempt || !app(MachineNativeDnsAdmission::class)->completionCurrent($attempt, $task)) return null;
+            $receipt = $attempt->payload['native_completion'];
+            $source = $receipt['retired_source'] ?? [];
+        }
+        if (!is_int($receipt['completed_at'] ?? null) || $receipt['completed_at'] <= 0 || $receipt['completed_at'] > $m['sent_at']
+            || ($source['provider'] ?? null) !== $r->provider
+            || !MachineIntentJson::same(array_intersect_key($source, ['instance' => true, 'task' => true]),
+                MachineNativeDnsAdmission::sourceIdentity($old, $original))) return null;
+        return $old;
     }
 
     public function dispatch(Account $a, Resource $r, string $pin, ?array $native, callable $commitIntent): void

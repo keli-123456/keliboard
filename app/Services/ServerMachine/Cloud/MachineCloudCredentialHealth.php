@@ -3,7 +3,6 @@ namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineCloudAccount as Account;
 use App\Models\User;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -93,7 +92,7 @@ class MachineCloudCredentialHealth
         if (($failure['provider'] ?? null) !== $account->provider || !in_array($failure['kind'] ?? null, self::KINDS, true)
             || !in_array($operation, ['inventory', 'identity', 'preflight', 'create', 'readback'], true)) throw new CloudException('credential_health_invalid');
         $key = $this->credentialKey($account); $scopeKey = $this->contextKey($failure['scope'], $account, $plan, $intent !== '' ? $intent : 'read:' . $operation);
-        Cache::lock('machine-cloud:health:' . $account->provider, 30)->block(2, function () use ($account, $failure, $operation, $source, $key, $scopeKey) {
+        MachineFailoverDomainState::lock('machine-cloud:health:' . $account->provider, 30)->block(2, function () use ($account, $failure, $operation, $source, $key, $scopeKey) {
             $fresh = Account::query()->find($account->id);
             if (!$fresh || $fresh->revision !== $account->revision || !hash_equals($key, $this->credentialKey($fresh))) throw new CloudException('account_changed');
             DB::transaction(function () use ($account, $failure, $operation, $source, $key, $scopeKey) {
@@ -216,7 +215,7 @@ class MachineCloudCredentialHealth
     public function verify(int $id, int $revision, int $admin): array
     {
         $this->actor($admin); if (!$this->available()) throw new CloudException('credential_health_migration_required');
-        return Cache::lock('machine-cloud:account:' . $id, 120)->block(2, function () use ($id, $revision, $admin) {
+        return MachineFailoverDomainState::lock('machine-cloud:account:' . $id, 120)->block(2, function () use ($id, $revision, $admin) {
             $this->actor($admin); $account = Account::query()->findOrFail($id);
             if ($account->revision !== $revision) throw new CloudException('account_changed');
             $key = $this->credentialKey($account); $origin = match ($account->provider) {
@@ -235,7 +234,7 @@ class MachineCloudCredentialHealth
                     if ($error->getMessage() !== 'provider_invalid') throw $error;
                     throw new CloudRequestFailure(app(CloudFailurePolicy::class)->response($account->provider, 'GET', $response->status()));
                 }
-                Cache::lock('machine-cloud:health:' . $account->provider, 30)->block(2, function () use ($account, $key, $entity) {
+                MachineFailoverDomainState::lock('machine-cloud:health:' . $account->provider, 30)->block(2, function () use ($account, $key, $entity) {
                     DB::transaction(function () use ($account, $key, $entity) {
                         $old = DB::table('v2_machine_cloud_identity')->where('account_id', $account->id)->first();
                         if ($old && hash_equals($old->credential_key, $key) && $old->identity_key !== null && $entity !== null && !hash_equals($old->identity_key, $entity)) throw new CloudException('credential_identity_changed');
@@ -304,7 +303,7 @@ class MachineCloudCredentialHealth
     {
         if (!$this->available() || !in_array($operation, ['inventory', 'preflight'], true)) return;
         $key = $this->credentialKey($account);
-        Cache::lock('machine-cloud:health:' . $account->provider, 30)->block(2, function () use ($account, $key, $operation) {
+        MachineFailoverDomainState::lock('machine-cloud:health:' . $account->provider, 30)->block(2, function () use ($account, $key, $operation) {
             $fresh = Account::query()->find($account->id);
             if (!$fresh || $fresh->revision !== $account->revision || !hash_equals($key, $this->credentialKey($fresh))) throw new CloudException('account_changed');
             DB::transaction(function () use ($account, $key, $operation) {

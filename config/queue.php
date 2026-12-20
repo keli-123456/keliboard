@@ -84,6 +84,17 @@ return [
             'after_commit' => false,
         ],
 
+        ...(filter_var(env('MACHINE_FAILOVER_OPERATOR_PRIVATE_STATE', false), FILTER_VALIDATE_BOOLEAN) ? [
+            'redis_failover_operator' => [
+                'driver' => 'redis',
+                'connection' => \App\Services\ServerMachine\Cloud\MachineFailoverOperatorRedis::REDIS_CONNECTION,
+                'queue' => \App\Services\ServerMachine\Cloud\MachineFailoverQueue::OPERATOR_NAME,
+                'retry_after' => \App\Services\ServerMachine\Cloud\MachineFailoverQueue::RETRY_AFTER,
+                'block_for' => null,
+                'after_commit' => false,
+            ],
+        ] : []),
+
         'redis_backup' => [
             'driver' => 'redis',
             'connection' => 'default',

@@ -61,8 +61,8 @@ class ProvisionBootstrap
 
     public function configuredOrigin(): string
     {
-        $url = trim((string) admin_setting('node_api_base_url', ''));
-        return $this->origin($url !== '' ? $url : trim((string) admin_setting('app_url', '')));
+        $url = trim((string) MachineFailoverDomainState::setting('node_api_base_url', ''));
+        return $this->origin($url !== '' ? $url : trim((string) MachineFailoverDomainState::setting('app_url', '')));
     }
 
     public function build(ServerMachine $machine, string $origin, string $task, string $installation, string $secret,

@@ -93,6 +93,7 @@ final class MachineFailoverOperatorPermit
     {
         if (!self::enabled()) throw new CloudException('orchestration_disabled');
         self::requireLegacyClosed();
+        if (MachineFailoverDomainState::enabled()) MachineFailoverOperatorRedis::assertCoordination();
         $queue = config('queue.connections.' . MachineFailoverQueue::operatorConnection(), []);
         if (($queue['driver'] ?? null) !== 'redis' || ($queue['retry_after'] ?? 0) <= MachineFailoverQueue::JOB_TIMEOUT
             || ($queue['block_for'] ?? null) !== null) throw new CloudException('runner_disabled');
@@ -118,6 +119,10 @@ final class MachineFailoverOperatorPermit
 
     public static function requireConsumer(): void
     {
+        if (MachineFailoverDomainState::enabled()) {
+            MachineFailoverWorkerHeartbeat::requirePrivateReady();
+            return;
+        }
         if (config('database.redis.'.MachineFailoverWorkerHeartbeat::CONNECTION.'.username') === MachineFailoverWorkerHeartbeat::ROLE) {
             MachineFailoverWorkerHeartbeat::requireReady();
             return;

@@ -68,6 +68,9 @@ return [
 
     'trusted_proxies' => env('XBOARD_TRUSTED_PROXIES', env('TRUSTED_PROXIES')),
 
+    // Executable third-party packages require an explicit host-side opt-in.
+    'allow_third_party_plugin_changes' => env('KELI_ALLOW_THIRD_PARTY_PLUGIN_CHANGES', false),
+
     /*
     |--------------------------------------------------------------------------
     | Proxy Secret Trust (Xboard)

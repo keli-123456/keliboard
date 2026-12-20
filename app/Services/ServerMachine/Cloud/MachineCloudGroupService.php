@@ -3,7 +3,6 @@ namespace App\Services\ServerMachine\Cloud;
 
 use App\Models\MachineCloudAccount as Account;
 use App\Models\MachineCloudGroup as Group;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -23,7 +22,7 @@ class MachineCloudGroupService
     private function locked(callable $work): mixed
     {
         if (!$this->available()) throw new CloudException('groups_migration_required');
-        return Cache::lock('machine-cloud:credential-groups', 120)->block(2, $work);
+        return MachineFailoverDomainState::lock('machine-cloud:credential-groups', 120)->block(2, $work);
     }
 
     public function withGroup(?int $id, callable $work): mixed
@@ -55,7 +54,7 @@ class MachineCloudGroupService
     public function assign(int $account, ?int $group, int $revision): Account
     {
         // Use the same group -> account lock order as grouped credential creation.
-        return $this->withGroup($group, fn () => Cache::lock('machine-cloud:account:' . $account, 120)->block(2, function () use ($account, $group, $revision) {
+        return $this->withGroup($group, fn () => MachineFailoverDomainState::lock('machine-cloud:account:' . $account, 120)->block(2, function () use ($account, $group, $revision) {
             $row = Account::query()->findOrFail($account);
             if ($row->group_revision !== $revision) throw new CloudException('group_changed');
             if ($row->group_id !== $group) $row->fill(['group_id' => $group, 'group_revision' => $row->group_revision + 1])->save();

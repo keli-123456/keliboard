@@ -28,11 +28,11 @@ final class MachineCloudCleanup
             'wait_hours' => (int) $p->wait_hours, 'enabled_since' => (int) $p->enabled_since] : null;
     }
 
-    private static function event(string $action, ?Resource $r = null, ?int $admin = null): void
+    private static function event(string $action, ?Resource $r = null, ?int $admin = null, ?int $at = null): void
     {
         DB::table(self::EVENTS)->insert(['resource_id' => $r?->id, 'account_id' => $r?->account_id,
             'provider' => $r?->provider, 'external_id' => $r?->external_id, 'admin_id' => $admin,
-            'action' => $action, 'created_at' => now()->timestamp]);
+            'action' => $action, 'created_at' => $at ?? now()->timestamp]);
     }
 
     public function settings(bool $enabled, int $hours, int $revision, int $admin): void
@@ -199,13 +199,16 @@ final class MachineCloudCleanup
                 || $r->fresh()?->revision !== $r->revision || ($native === null ? $this->referenced($r)
                     : app(MachineCloudRetirement::class)->switchedSource($r->fresh(), $a) !== $native)
                 || self::addressReferenced($r)) throw new CloudException('config_changed');
-            DB::transaction(function () use ($r) {
+            DB::transaction(function () use ($r, $native) {
                 $row = Resource::query()->lockForUpdate()->findOrFail($r->id);
                 $m = $row->cleanup_meta ?? [];
                 if (!empty($m['keep']) || isset($m['sent_at'])) throw new CloudException('cleanup_already_sent');
-                $row->forceFill(['cleanup_meta' => ['sent_at' => now()->timestamp] + $m,
+                if ($row->revision !== $r->revision) throw new CloudException('identity_changed');
+                $at = now()->timestamp;
+                if ($native !== null) $m['owner_seal'] = $native['owner_seal'];
+                $row->forceFill(['cleanup_meta' => ['sent_at' => $at] + $m,
                     'cleanup_state' => 'delete_pending', 'revision' => $row->revision + 1])->save();
-                self::event('delete_intent', $row);
+                self::event('delete_intent', $row, at: $at);
             });
         });
     }
@@ -213,19 +216,41 @@ final class MachineCloudCleanup
     private function absent(Resource $r, Account $a): void
     {
         DB::transaction(function () use ($r, $a) {
+            $current = Resource::query()->lockForUpdate()->findOrFail($r->id);
+            $identity = ['account_id', 'provider', 'external_id', 'provider_created_at', 'revision'];
+            if ($current->only($identity) !== $r->only($identity)
+                || $current->account_id !== $a->id || $current->provider !== $a->provider
+                || Account::query()->lockForUpdate()->find($a->id)?->revision !== $a->revision)
+                throw new CloudException('identity_changed');
+            $r = $current;
             $m = $r->cleanup_meta ?? []; $now = now()->timestamp;
             if (($m['missing_revision'] ?? null) !== $a->revision || !isset($m['missing_at'])) {
                 $r->forceFill(['cleanup_meta' => ['missing_at' => $now, 'missing_revision' => $a->revision] + $m,
                     'cleanup_state' => 'checking'])->save();
-                self::event('first_absence', $r);
+                self::event('first_absence', $r, at: $now);
                 return;
             }
             if ($now - $m['missing_at'] < 3600) return;
             $protected = !empty($m['keep']) || $this->referenced($r);
             $state = $protected ? 'missing' : 'archived';
-            if ($r->cleanup_state === $state) return;
-            $r->forceFill(['cleanup_state' => $state, 'cleanup_archived_at' => $protected ? null : $now])->save();
-            self::event($state, $r);
+            if ($r->cleanup_state !== $state) {
+                $r->forceFill(['cleanup_state' => $state, 'cleanup_archived_at' => $protected ? null : $now])->save();
+                self::event($state, $r, at: $now);
+            }
+            if ($state !== 'missing' || !is_int($m['sent_at'] ?? null) || isset($m['retirement_receipt'])
+                || !is_int($m['missing_at']) || $m['sent_at'] <= 0 || $m['sent_at'] > $m['missing_at'] || !$r->dns_hold) return;
+            $events = DB::table(self::EVENTS)->where('resource_id', $r->id)->where('account_id', $a->id)
+                ->where('provider', $a->provider)->where('external_id', $r->external_id);
+            $intent = (clone $events)->where('action', 'delete_intent')->where('created_at', $m['sent_at'])->value('id');
+            if (!$intent || !$events->where('id', '>', $intent)->where('action', 'first_absence')
+                ->where('created_at', $m['missing_at'])->exists()) return;
+            $old = app(MachineCloudRetirement::class)->confirmedOwner($r, $a);
+            if (!$old) return;
+            $old->forceFill(['status' => 'absent'])->saveOrFail();
+            $m['retirement_receipt'] = ['owner_id' => $old->id, 'task_id' => $old->task_id, 'account_revision' => $a->revision,
+                'sent_at' => $m['sent_at'], 'first_absence' => $m['missing_at'], 'second_absence' => $now];
+            $r->forceFill(['cleanup_meta' => $m])->saveOrFail();
+            self::event('retirement_closed', $r, at: $now);
         });
     }
 }

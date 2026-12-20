@@ -76,6 +76,7 @@ class MachineIdentityGuard
 
     public function conflicted(int $machineId): bool
     {
+        if (Cloud\MachineFailoverDomainState::reading()) return Cloud\MachineFailoverDomainState::conflicted($machineId);
         return count($this->fresh((array) Cache::get('machine_installations:' . $machineId, []))) > 1
             || Cache::has('machine_report_overlap:' . $machineId);
     }
@@ -97,6 +98,9 @@ class MachineIdentityGuard
     public function conflicts(array $machineIds): array
     {
         if (!$machineIds) return [];
+        if (Cloud\MachineFailoverDomainState::reading()) {
+            return array_combine($machineIds, array_map($this->conflicted(...), $machineIds));
+        }
         $keys = [];
         foreach ($machineIds as $id) array_push($keys, 'machine_installations:' . $id, 'machine_report_overlap:' . $id);
         $cache = Cache::many($keys);

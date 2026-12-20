@@ -10,7 +10,6 @@ use App\Models\MachineFailoverReviewAction as Action;
 use App\Models\MachineFailoverReviewCheck as Check;
 use App\Models\MachineProvisionTask as Task;
 use App\Models\ServerMachine;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -71,7 +70,7 @@ class MachineFailoverReview
     public function read(?string $attemptId, ?int $memberId, int $admin): array
     {
         $subject = $this->subject($attemptId, $memberId, $admin); $context = $this->context($subject); [, , $task] = $subject;
-        $result = $task ? Cache::lock('machine-cloud:account:' . $task->account_id, 120)->block(2, fn () => $this->inspect($subject))
+        $result = $task ? MachineFailoverDomainState::lock('machine-cloud:account:' . $task->account_id, 120)->block(2, fn () => $this->inspect($subject))
             : ['state' => $subject[1] ? 'not_created' : 'no_intent', 'candidate' => null];
         return $this->registry->locked(function () use ($attemptId, $memberId, $admin, $context, $result) {
             $subject = $this->subject($attemptId, $memberId, $admin);
@@ -128,8 +127,8 @@ class MachineFailoverReview
         $attempt = $initial->attempt_id ? Attempt::query()->findOrFail($initial->attempt_id) : null;
         $task = $attempt?->task_id ? Task::query()->find($attempt->task_id) : null;
         $provider = $task?->payload['plan']['provider'] ?? $attempt?->payload['plan']['provider'] ?? 'linode';
-        $result = $this->registry->locked(fn () => Cache::lock('machine-cloud:quota:' . $provider, 120)->block(2,
-            fn () => Cache::lock('machine-cloud:account:' . ($task?->account_id ?? 'review-empty'), 120)->block(2,
+        $result = $this->registry->locked(fn () => MachineFailoverDomainState::lock('machine-cloud:quota:' . $provider, 120)->block(2,
+            fn () => MachineFailoverDomainState::lock('machine-cloud:account:' . ($task?->account_id ?? 'review-empty'), 120)->block(2,
                 fn () => DB::transaction(function () use ($checkId, $operation, $request, $admin) {
                     $this->registry->actor($admin); $check = Check::query()->whereKey($checkId)->lockForUpdate()->firstOrFail();
                     $key = hash('sha256', $admin . ':' . $request); $intent = $this->hash([$checkId, $operation]);

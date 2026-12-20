@@ -9,6 +9,7 @@ return [
     'observe_enabled' => filter_var(env('MACHINE_FAILOVER_OBSERVE_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
     // Only admin-confirmed, handover-bound tasks; never enables automatic admission.
     'operator_enabled' => filter_var(env('MACHINE_FAILOVER_OPERATOR_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+    'operator_private_state' => filter_var(env('MACHINE_FAILOVER_OPERATOR_PRIVATE_STATE', false), FILTER_VALIDATE_BOOLEAN),
     'operator_failure_directory' => env('MACHINE_FAILOVER_OPERATOR_FAILURE_DIRECTORY'),
     // Exact administrator, service revision, member, release and RecordId for manual-only DNS enrollment.
     'manual_record_enrollment_scopes' => [],

@@ -80,7 +80,7 @@ class MailLinkService
      * @param string $token 登录令牌
      * @return int|null 用户ID或null
      */
-    public function handleTokenLogin(string $token): ?int
+    public function handleTokenLogin(string $token, ?Request $request = null): ?int
     {
         $key = CacheKey::get('TEMP_TOKEN', $token);
         $userId = Cache::get($key);
@@ -91,7 +91,11 @@ class MailLinkService
 
         $user = User::find($userId);
 
-        if (!$user || $user->banned) {
+        if (!$user) {
+            return null;
+        }
+        if ($user->banned) {
+            AdminLoginAudit::record($user, 'one_time_link', false, $request);
             return null;
         }
 

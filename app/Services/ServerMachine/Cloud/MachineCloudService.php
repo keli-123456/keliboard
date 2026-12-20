@@ -7,7 +7,6 @@ use App\Models\MachineCloudTask as Task;
 use App\Models\MachineFailoverAttempt;
 use App\Models\MachineProvisionTask;
 use App\Services\Node\NodeReportSource;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -25,11 +24,11 @@ class MachineCloudService
         return Schema::hasTable('v2_machine_cloud_account') && Schema::hasTable('v2_machine_cloud_resource') && Schema::hasTable('v2_machine_cloud_task')
             && Schema::hasColumn('v2_machine_cloud_resource', 'provider') && Schema::hasColumn('v2_machine_cloud_task', 'provider');
     }
-    private function lock(string $key, callable $work): mixed { return Cache::lock('machine-cloud:' . $key, 120)->block(2, $work); }
+    private function lock(string $key, callable $work): mixed { return MachineFailoverDomainState::lock('machine-cloud:' . $key, 120)->block(2, $work); }
     public function withResource(int $id, callable $work): mixed
     {
         $initial = Resource::query()->findOrFail($id);
-        return $this->lock('account:' . $initial->account_id, fn () => Cache::lock(
+        return $this->lock('account:' . $initial->account_id, fn () => MachineFailoverDomainState::lock(
             MachineCandidateCleanupClient::lockKey($initial->provider, $initial->external_id), 120)->block(2,
             fn () => $this->lock('resource:' . $id, function () use ($id, $initial, $work) {
             $resource = Resource::query()->findOrFail($id);
@@ -125,7 +124,7 @@ class MachineCloudService
         });
         $provider = isset($input['id']) ? Account::query()->findOrFail($input['id'])->provider : ($input['provider'] ?? 'linode');
         if (!in_array($provider, self::PROVIDERS, true)) throw new CloudException('unsupported_provider');
-        $serialized = fn () => Cache::lock('machine-cloud:quota:' . $provider, 120)->block(2, $work);
+        $serialized = fn () => MachineFailoverDomainState::lock('machine-cloud:quota:' . $provider, 120)->block(2, $work);
         return array_key_exists('group_id', $input) ? app(MachineCloudGroupService::class)->withGroup($input['group_id'], $serialized) : $serialized();
     }
 
@@ -155,7 +154,7 @@ class MachineCloudService
                 // Acquire before SQL, release after commit: cleanup must not miss an uncommitted import.
                 try {
                     foreach ($keys as $key) {
-                        $lock = Cache::lock($key, 120); $lock->block(2); $locks[] = $lock;
+                        $lock = MachineFailoverDomainState::lock($key, 120); $lock->block(2); $locks[] = $lock;
                     }
                     foreach ($data['resources'] as $snapshot) $this->assertImportable($account->provider, $snapshot['external_id']);
                     DB::transaction(function () use ($account, $data, $page) {

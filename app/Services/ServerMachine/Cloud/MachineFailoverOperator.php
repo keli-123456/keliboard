@@ -241,6 +241,12 @@ final class MachineFailoverOperator
 
     private function inspect(int $service, int $revision, int $admin, ?int $plannedMember = null, bool $worker = false): array
     {
+        return MachineFailoverDomainState::withEvidence(fn () =>
+            $this->inspectEvidence($service, $revision, $admin, $plannedMember, $worker));
+    }
+
+    private function inspectEvidence(int $service, int $revision, int $admin, ?int $plannedMember, bool $worker): array
+    {
         $this->registry->actor($admin);
         $report = $plannedMember === null ? $this->shadow->report($service, $revision, $admin, manualPreview: true) : null;
         $snapshot = $this->registry->snapshot($service, $revision);

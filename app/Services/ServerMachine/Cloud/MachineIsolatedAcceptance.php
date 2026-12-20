@@ -10,7 +10,6 @@ use App\Models\ServerMachine;
 use App\Models\ServerMachineRelease as Release;
 use App\Services\Node\NodeMachineBinding;
 use App\Services\ServerMachine\MachineAddressInventory;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 class MachineIsolatedAcceptance
@@ -56,7 +55,7 @@ class MachineIsolatedAcceptance
     public function queue(array $input, int $admin): array
     {
         $this->acceptance->actor($admin);
-        return Cache::lock('machine-failover:write', 120)->block(2, function () use ($input, $admin) {
+        return MachineFailoverDomainState::lock('machine-failover:write', 120)->block(2, function () use ($input, $admin) {
             $policy = $this->policy($input['policy_id'], $input['policy_revision']);
             $existing = Task::query()->where('request_key', hash('sha256', $admin . ':' . $input['request_id']))->first();
             if ($existing) {

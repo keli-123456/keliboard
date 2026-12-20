@@ -55,6 +55,9 @@ class MachineTelemetryService
                 'entry_probe' => $probe, 'entry_probe_received_at' => $probeAt,
                 'entry_probe_installation_id' => $input['entry_probe_installation_id'] ?? null,
             ], self::TTL);
+            if ($probe !== null && $probeAt === $now && !empty($input['entry_probe_installation_id'])) {
+                Cloud\MachineFailoverDomainState::fast($machine, $input['entry_probe_installation_id'], $probe, $input['session']);
+            }
             return true;
         } finally {
             $lock->release();

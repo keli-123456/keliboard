@@ -79,6 +79,21 @@ final class MachineFailoverWorkerHeartbeat
     public static function requireReady(?string $owner = null): void
     {
         self::assertWorker();
+        self::readReady($owner);
+    }
+
+    public static function requirePrivateReady(): void
+    {
+        MachineFailoverOperatorRedis::assertTransport();
+        if (config('database.redis.'.self::CONNECTION.'.username') === self::ROLE) {
+            self::requireReady();
+            return;
+        }
+        self::readReady(null);
+    }
+
+    private static function readReady(?string $owner): void
+    {
         try {
             $redis = Redis::connection(self::CONNECTION);
             $value = $redis->get(MachineFailoverQueue::OPERATOR_HEARTBEAT);

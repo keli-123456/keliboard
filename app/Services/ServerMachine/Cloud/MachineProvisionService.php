@@ -10,7 +10,6 @@ use App\Models\MachineReplacementTask;
 use App\Models\ServerMachine;
 use App\Models\User;
 use App\Services\ServerMachine\MachineAddressInventory;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -126,7 +125,7 @@ class MachineProvisionService
         if ($pending === null && $attemptId === null && str_starts_with($plan['slot'], MachineFailoverPendingSource::SLOT_PREFIX))
             throw new CloudException('initial_source_not_authorized');
         if (isset($plan['credential_pool']) && $replacementPlan === null && $isolated === null && $attemptId === null && $initial === null && $pending === null) throw new CloudException('invalid_plan');
-        return Cache::lock('machine-provision:slot:' . hash('sha256', $plan['machine_id'] . ':' . $plan['slot']), 120)
+        return MachineFailoverDomainState::lock('machine-provision:slot:' . hash('sha256', $plan['machine_id'] . ':' . $plan['slot']), 120)
             ->block(2, fn () => $this->quotaLocked($plan['provider'] ?? 'linode', fn () => $this->locked($plan['account_id'], function () use ($plan, $requestId, $admin, $replacementPlan, $isolated, $attemptId, $initial, $pending, $retryOf) {
             $this->actor($admin);
             $attempt = $attemptId === null ? null : \App\Models\MachineFailoverAttempt::query()->findOrFail($attemptId);
@@ -567,10 +566,10 @@ class MachineProvisionService
         $admin = User::query()->find($id, ['id', 'is_admin', 'banned']);
         if (!$admin || !$admin->is_admin || $admin->banned) throw new CloudException('permission_revoked');
     }
-    private function locked(int $account, callable $work): mixed { return Cache::lock('machine-cloud:account:' . $account, 120)->block(2, $work); }
+    private function locked(int $account, callable $work): mixed { return MachineFailoverDomainState::lock('machine-cloud:account:' . $account, 120)->block(2, $work); }
     private function quotaLocked(string $provider, callable $work): mixed
     {
-        return Cache::lock('machine-cloud:quota:' . $provider, 120)->block(2, $work);
+        return MachineFailoverDomainState::lock('machine-cloud:quota:' . $provider, 120)->block(2, $work);
     }
     private function reason(string $reason): string { return in_array($reason, self::REASONS, true) ? $reason : 'internal_failure'; }
     private function move(Task $task, string $state, ?string $reason = null, ?array $evidence = null): void

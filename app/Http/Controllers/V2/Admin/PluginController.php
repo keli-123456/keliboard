@@ -219,8 +219,12 @@ class PluginController extends Controller
             'code' => 'required|string'
         ]);
 
-        $this->pluginManager->disable($request->input('code'));
-        return $this->pluginSuccess(null, '插件禁用成功');
+        try {
+            $this->pluginManager->disable($request->input('code'));
+            return $this->pluginSuccess(null, '插件禁用成功');
+        } catch (\Exception $e) {
+            return $this->pluginFail('插件禁用失败：' . $e->getMessage());
+        }
 
     }
 

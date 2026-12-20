@@ -15,9 +15,11 @@ class MachineCloudCatalog
     {
         $pool = app(MachineFailoverCredentials::class)->pool($group, $provider);
         $key = 'machine-cloud:catalog:v2:' . $pool['fingerprint'];
-        $cached = Cache::get($key);
+        // Runtime checks cannot reuse or invalidate the Web editor's snapshot.
+        $cache = Cache::store(MachineFailoverDomainState::reading() ? 'array' : null);
+        $cached = $cache->get($key);
         if (!$refresh && is_array($cached) && ($cached['expires_at'] ?? 0) > time()) return $cached;
-        if (!$readOnly) Cache::forget($key);
+        if (!$readOnly) $cache->forget($key);
         $client = match ($provider) { 'linode' => app(LinodeClient::class), 'digitalocean' => app(DigitalOceanClient::class), 'vultr' => app(VultrClient::class) };
         $seen = []; $last = null; $deadline = microtime(true) + 45;
         foreach ($pool['accounts'] as $entry) {
@@ -43,7 +45,7 @@ class MachineCloudCatalog
             'source_account_id' => $account->id, 'checked_at' => time(), 'expires_at' => time() + 600,
             'creation_provider_supported' => in_array($provider, MachineProvisionProviders::SUPPORTED, true), 'inventory_guaranteed' => false] + $options;
         $result['fingerprint'] = hash('sha256', json_encode($result, JSON_THROW_ON_ERROR));
-        if (!$readOnly) Cache::put($key, $result, 600);
+        if (!$readOnly) $cache->put($key, $result, 600);
         return $result;
     }
 

@@ -183,6 +183,33 @@ final class LoginServiceTest extends TestCase
         $this->assertSame(400, $result[0]);
     }
 
+    public function test_identified_admin_failures_are_audited_once_without_password_or_mail_token(): void
+    {
+        $this->setUpInMemoryDatabase();
+        $this->createUserTable();
+        $this->createSiteTenantTables();
+        $this->bindTestSettings(['risk_center_enable' => 0, 'password_limit_enable' => 0]);
+        (require base_path('database/migrations/2026_03_12_000002_create_v2_admin_audit_log_table.php'))->up();
+        $user = User::query()->create([
+            'email'=>'admin@example.test', 'password'=>password_hash('correct', PASSWORD_DEFAULT),
+            'token'=>bin2hex(random_bytes(16)), 'uuid'=>bin2hex(random_bytes(16)),
+            'created_at'=>time(), 'updated_at'=>time(),
+        ]);
+        $user->forceFill(['is_admin'=>true])->save();
+        $request = $this->loginRequest('198.51.100.10');
+        $login = new LoginService();
+        self::assertFalse($login->login('unknown@example.test', 'fixture-secret', $request)[0]);
+        self::assertFalse($login->login($user->email, 'fixture-secret', $request)[0]);
+        $user->forceFill(['banned'=>true])->save();
+        Cache::put(\App\Utils\CacheKey::get('TEMP_TOKEN', 'fixture-link'), $user->id, 60);
+        self::assertNull((new \App\Services\Auth\MailLinkService())->handleTokenLogin('fixture-link', $request));
+        $events = \App\Models\AdminAuditLog::query()->orderBy('id')->get();
+        self::assertSame(['auth.login_failed','auth.login_failed'], $events->pluck('action')->all());
+        self::assertSame(['{"flow":"password"}','{"flow":"one_time_link"}'], $events->pluck('request_data')->all());
+        self::assertSame(['198.51.100.10'], $events->pluck('ip')->unique()->all());
+        self::assertStringNotContainsString('fixture-', $events->toJson());
+    }
+
     private function loginRequest(string $ip): Request
     {
         return Request::create(

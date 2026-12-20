@@ -166,6 +166,7 @@ final class PluginSourceIsolationTest extends TestCase
 
     public function test_failed_enable_preserves_disabled_registration_and_config(): void
     {
+        config(['app.allow_third_party_plugin_changes' => true]);
         foreach (['bundled_probe', 'missing_upload'] as $code) {
             if ($code === 'bundled_probe') {
                 $this->fixture('plugins-core', $code);
@@ -184,6 +185,7 @@ final class PluginSourceIsolationTest extends TestCase
 
     public function test_uploaded_archive_cannot_replace_a_bundled_plugin(): void
     {
+        config(['app.allow_third_party_plugin_changes' => true]);
         $directory = $this->fixture('plugins-core', 'bundled_probe');
         $old = $this->fixture('plugins', 'bundled_probe', '0.1.0');
         $archive = $this->archive('bundled_probe', '9.0.0');
@@ -200,10 +202,34 @@ final class PluginSourceIsolationTest extends TestCase
 
     public function test_new_user_plugins_can_still_be_uploaded(): void
     {
+        config(['app.allow_third_party_plugin_changes' => true]);
         $archive = $this->archive('uploaded_probe', '1.0.0');
         $this->assertTrue($this->manager->upload(new UploadedFile($archive, 'plugin.zip', null, null, true)));
         $this->assertFalse($this->manager->isCorePlugin('uploaded_probe'));
         $this->assertFileExists($this->root . '/plugins/UploadedProbe/config.json');
+    }
+
+    public function test_third_party_code_changes_are_disabled_before_accessing_the_package_or_registry(): void
+    {
+        config(['app.allow_third_party_plugin_changes' => 'false']);
+        $this->fixture('plugins', 'uploaded_probe');
+        foreach (['upload', 'install', 'enable', 'disable', 'update', 'uninstall', 'delete'] as $operation) {
+            try {
+                $this->manager->{$operation}('uploaded_probe');
+                $this->fail($operation . ' must be disabled by default.');
+            } catch (\RuntimeException $error) {
+                $this->assertSame('未开启第三方插件变更权限', $error->getMessage());
+            }
+        }
+        $this->assertSame(0, Plugin::count());
+        $this->assertDirectoryDoesNotExist($this->root . '/storage/tmp/plugins');
+    }
+
+    public function test_bundled_plugin_lifecycle_is_not_blocked_by_the_third_party_policy(): void
+    {
+        $this->fixture('plugins-core', 'bundled_probe');
+        $this->expectExceptionMessage('Plugin not installed: bundled_probe');
+        $this->manager->update('bundled_probe');
     }
 
     public function test_bundled_migrations_use_the_resolved_absolute_directory(): void

@@ -12,7 +12,6 @@ use App\Models\MachineProvisionTask;
 use App\Services\ServerMachine\Cloud\MachineReplacementService;
 use App\Models\User;
 use App\Services\TelegramService;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -160,7 +159,9 @@ class MachineOperationNotifier
     private function record(string $scope, int $source, ?int $resource, ?string $episode, string $phase, string $context, array $snapshot, ?string $suppress): Notice
     {
         $policy = DB::table(self::POLICY)->where('scope', $scope)->first();
-        $status = !$policy->enabled ? 'disabled' : ($suppress ? 'suppressed' : ($this->channelReady() ? 'pending' : 'panel_only'));
+        // The independent worker records the outbox entry, not a job on the shared queue.
+        $defer = $scope === 'failover' && Cloud\MachineFailoverDomainState::reading();
+        $status = !$policy->enabled ? 'disabled' : ($suppress ? 'suppressed' : (($defer || $this->channelReady()) ? 'pending' : 'panel_only'));
         $notice = Notice::query()->firstOrCreate(['event_key' => hash('sha256', implode(':', [$scope, $source, $episode ?? '', $phase]))],
             ['scope' => $scope, 'source_id' => $source, 'resource_id' => $resource, 'episode' => $episode, 'phase' => $phase,
                 'context_hash' => $context, 'policy_revision' => (int) $policy->revision, 'snapshot' => $snapshot,
@@ -171,6 +172,7 @@ class MachineOperationNotifier
 
     private function dispatch(Notice $notice): void
     {
+        if ($notice->scope === 'failover' && Cloud\MachineFailoverDomainState::reading()) return;
         if (!Notice::query()->whereKey($notice->id)->where('status', 'pending')->where('next_dispatch_at', '<=', time())
             ->update(['next_dispatch_at' => time() + 60])) return;
         try { SendMachineOperationNoticeJob::dispatch((int) $notice->id)->afterCommit(); }
@@ -300,7 +302,7 @@ class MachineOperationNotifier
     }
     private function locked(string $scope, int $id, callable $work): mixed
     {
-        return Cache::lock('machine-operation-notice:' . $scope . ':' . $id, 60)->block(2, $work);
+        return Cloud\MachineFailoverDomainState::lock('machine-operation-notice:' . $scope . ':' . $id, 60)->block(2, $work);
     }
     private function safely(callable $work): void
     {

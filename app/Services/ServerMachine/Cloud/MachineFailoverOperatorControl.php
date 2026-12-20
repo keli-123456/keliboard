@@ -22,6 +22,11 @@ final class MachineFailoverOperatorControl
 
     public function execute(array $policy, string $action, array $input): array
     {
+        return MachineFailoverDomainState::withEvidence(fn () => $this->executeScoped($policy, $action, $input));
+    }
+
+    private function executeScoped(array $policy, string $action, array $input): array
+    {
         if (PHP_SAPI !== 'cli') throw new CloudException('operator_control_unavailable');
         $sourceAction = in_array($action, ['source-review', 'source-admit'], true);
         $this->policy($policy, $sourceAction);

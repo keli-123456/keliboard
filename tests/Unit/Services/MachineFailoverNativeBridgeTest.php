@@ -1426,9 +1426,14 @@ class MachineFailoverNativeBridgeTest extends TestCase
         app()->instance(\App\Services\ServerMachine\Cloud\MachineFailoverObserver::class, $observer);
         $this->assertNull($retirement->switchedSource($r, $a));
         $this->assertNotNull($retirement->switchedSource($r, $a));
+        $sent = clone $r;
+        $sent->revision = $r->revision + 1;
+        $sent->cleanup_meta = ['sent_at' => now()->timestamp];
+        $this->assertSame($old->id, DB::transaction(fn () => $retirement->confirmedOwner($sent, $a))?->id);
         $attempt = Attempt::query()->firstOrFail(); $p = $attempt->payload;
         unset($p['native_completion']['retired_source']); $attempt->update(['payload'=>$p]);
         $this->assertNull($retirement->switchedSource($r, $a));
+        $this->assertNull(DB::transaction(fn () => $retirement->confirmedOwner($sent, $a)));
     }
     public function test_initially_unreachable_source_completes_only_after_candidate_forwarding_and_owned_dns(): void
     {

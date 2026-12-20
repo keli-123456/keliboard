@@ -23,7 +23,7 @@ class MachineEntryProbe
 
     public function configuration(bool $active = true): array
     {
-        $raw = admin_setting('server_entry_probe_targets', []);
+        $raw = Cloud\MachineFailoverDomainState::setting('server_entry_probe_targets', []);
         $targets = [];
         $valid = is_array($raw) && count($raw) <= 8;
         foreach (is_array($raw) ? array_slice($raw, 0, 8) : [] as $value) {
@@ -32,8 +32,8 @@ class MachineEntryProbe
             if (str_contains($ip, ':')) continue;
             $targets[$ip] = ['id' => substr(hash('sha256', $ip), 0, 16), 'ip' => $ip];
         }
-        $config = ['schema' => 1, 'enabled' => $active && $valid && $targets !== [] && in_array(admin_setting('server_entry_probe_enable', false), [true, 1, '1'], true),
-            'interval_seconds' => max(5, min(600, (int) admin_setting('server_entry_probe_interval', 120))),
+        $config = ['schema' => 1, 'enabled' => $active && $valid && $targets !== [] && in_array(Cloud\MachineFailoverDomainState::setting('server_entry_probe_enable', false), [true, 1, '1'], true),
+            'interval_seconds' => max(5, min(600, (int) Cloud\MachineFailoverDomainState::setting('server_entry_probe_interval', 120))),
             'timeout_seconds' => 2, 'targets' => $valid ? array_values($targets) : []];
         $config['revision'] = hash('sha256', json_encode($config, JSON_THROW_ON_ERROR));
         return $config;

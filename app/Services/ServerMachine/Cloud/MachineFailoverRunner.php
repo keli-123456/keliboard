@@ -11,7 +11,6 @@ use App\Models\MachineFailoverRuntime as Runtime;
 use App\Models\MachineProvisionTask as Task;
 use App\Services\ServerMachine\MachineOperationNotifier;
 use Illuminate\Contracts\Cache\LockTimeoutException;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -204,7 +203,7 @@ class MachineFailoverRunner
 
     private function processTicket(string $id, int $generation, string $ticket, bool $isolated = false, bool $operator = false): void
     {
-        $lock = Cache::lock('machine-native:run:' . $id, 120);
+        $lock = MachineFailoverDomainState::lock('machine-native:run:' . $id, 120);
         if (!$lock->get()) return;
         $previous = app()->bound(MachineFailoverLease::class) ? app(MachineFailoverLease::class) : null;
         try {
@@ -432,7 +431,7 @@ class MachineFailoverRunner
     }
     private function settleStop(string $id): bool
     {
-        $lock = Cache::lock('machine-native:run:' . $id, 120); if (!$lock->get()) return false;
+        $lock = MachineFailoverDomainState::lock('machine-native:run:' . $id, 120); if (!$lock->get()) return false;
         try { return $this->finishStop($id); } finally { $lock->release(); }
     }
     private function finishStop(string $id): bool

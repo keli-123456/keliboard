@@ -12,7 +12,6 @@ use App\Models\MachineOwnedDns;
 use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask as Task;
 use App\Services\ServerMachine\Dns\DnsException;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -229,7 +228,7 @@ class MachineFailoverNativeBridge
         $members = $singleMember ? $runner->order($id, $members) : $members->sortBy(fn ($row) => [$row->payload['priority'], $row->id]);
         foreach ($members as $row) {
             if (in_array($row->phase, self::FINISHED, true)) continue;
-            Cache::lock('machine-native:member:' . $row->id, 300)->block(2, function () use ($row, $run) {
+            MachineFailoverDomainState::lock('machine-native:member:' . $row->id, 300)->block(2, function () use ($row, $run) {
                 $current = $row->fresh();
                 if (in_array($current->phase, self::FINISHED, true)) return;
                 try {
@@ -440,7 +439,7 @@ class MachineFailoverNativeBridge
     private function reserve(Member $member, Execution $run, Policy $policy, ?Attempt $previous = null): Attempt
     {
         $provider = app(MachineFailoverCredentials::class)->provider($policy);
-        return Cache::lock('machine-cloud:quota:' . $provider, 120)->block(2,
+        return MachineFailoverDomainState::lock('machine-cloud:quota:' . $provider, 120)->block(2,
             fn () => $this->registry->locked(fn () => DB::transaction(function () use ($member, $run, $policy, $previous) {
             $this->context($run->fresh()); $member = $member->fresh();
             if (isset($run->payload['automatic_generation'])) app(MachineCandidateRetry::class)->assertCleanupClear($run->service_id);

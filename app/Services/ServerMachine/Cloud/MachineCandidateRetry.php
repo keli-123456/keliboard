@@ -16,7 +16,6 @@ use App\Services\ServerMachine\MachineEntryProbe;
 use App\Services\ServerMachine\Dns\DnsException;
 use App\Services\ServerMachine\Dns\DnsRequestFailure;
 use Illuminate\Contracts\Cache\LockTimeoutException;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -213,7 +212,7 @@ class MachineCandidateRetry
         MachineFailoverOperatorPermit::requireEnabled();
         MachineFailoverOperatorPermit::requireConsumer();
         $key = 'machine-cloud:account:' . $task->account_id;
-        $lock = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::lock($key, 120) : Cache::lock($key, 120);
+        $lock = MachineFailoverDomainState::lock($key, 120);
         if (!$lock->get()) return;
         try {
             $fresh = $this->stoppedDelete($id);
@@ -333,7 +332,7 @@ class MachineCandidateRetry
     {
         MachineFailoverOperatorPermit::requireEnabled();
         $key = 'machine-cloud:account:' . $task->account_id;
-        $lock = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::lock($key, 120) : Cache::lock($key, 120);
+        $lock = MachineFailoverDomainState::lock($key, 120);
         $lock->block(2, function () use ($task) {
             $task->refresh();
             $pin = $task->payload['pending_source'] ?? [];
@@ -373,7 +372,7 @@ class MachineCandidateRetry
     private function cleanup(?Attempt $attempt, Task $task, Policy $policy, ?Member $member, ?Execution $run): ?string
     {
         $key = 'machine-cloud:account:' . $task->account_id;
-        $lock = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::lock($key, 120) : Cache::lock($key, 120);
+        $lock = MachineFailoverDomainState::lock($key, 120);
         try { $lock->block(2); }
         catch (LockTimeoutException) { throw new CloudException('account_reserved'); }
         try {
@@ -646,7 +645,7 @@ class MachineCandidateRetry
     {
         if (!Schema::hasTable((new Attempt())->getTable())) return false;
         $now = $this->clock();
-        $since = $now - max(180, (int) admin_setting('server_push_interval', 60) * 3);
+        $since = $now - max(180, (int) MachineFailoverDomainState::setting('server_push_interval', 60) * 3);
         $tasks = Task::query()->useWritePdo()->where('machine_id', $machine->id)->where('installation_id', $installation)
             ->whereBetween('finished_at', [$since, $now])->limit(2)->get();
         if ($tasks->count() !== 1) return false;

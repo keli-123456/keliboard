@@ -15,7 +15,6 @@ use App\Models\User;
 use App\Services\Node\NodeReportSource;
 use App\Services\ServerMachine\MachineAddressInventory;
 use App\Services\ServerMachine\MachineEntryProbe;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -99,10 +98,10 @@ class MachineFailoverObserver
     private function recordObservation(int $id, bool $operator = false): array
     {
         if (!$this->available()) throw new CloudException('migration_required');
-        return Cache::lock('machine-failover:write', 60)->block(2, function () use ($id, $operator) {
+        return MachineFailoverDomainState::lock('machine-failover:write', 60)->block(2, function () use ($id, $operator) {
             $policy = Policy::query()->findOrFail($id);
             $lock = $policy->credential_group_id ? 'machine-cloud:credential-groups' : 'machine-cloud:account:' . $policy->account_id;
-            return Cache::lock($lock, 60)->block(2, fn () => DB::transaction(fn () =>
+            return MachineFailoverDomainState::lock($lock, 60)->block(2, fn () => DB::transaction(fn () =>
                 $this->recordLocked(Policy::query()->lockForUpdate()->findOrFail($id), $operator)));
         });
     }

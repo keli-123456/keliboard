@@ -4,7 +4,6 @@ namespace App\Services\ServerMachine\Cloud;
 use App\Models\MachineCloudAccount;
 use App\Models\MachineProvisionTask as Task;
 use App\Services\ServerMachine\MachineEntryProbe;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 
 // The caller owns scope/lease guards, durable delete intent and two separated absence readbacks.
@@ -37,7 +36,7 @@ class MachineCandidateCleanupClient
         [$account] = $this->context($task);
         // Account locks belong to the caller and must precede this account-independent identity lock.
         $key = self::lockKey($account->provider, $task->external_id);
-        $lock = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::lock($key, 120) : Cache::lock($key, 120);
+        $lock = MachineFailoverDomainState::lock($key, 120);
         $lock->block(2, fn () => $this->deleteLocked($task, $beforeDelete, $onNoContent));
     }
 

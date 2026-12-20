@@ -13,7 +13,6 @@ use App\Models\MachineReplacementTask as Replacement;
 use App\Models\ServerMachine;
 use App\Models\User;
 use App\Services\ServerMachine\MachineOperationNotifier;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -45,7 +44,7 @@ class MachineReplacementService
     // Internal entry only: no observation, browser request or scheduler calls this automatically.
     public function queue(int $planId, int $revision, string $requestId, int $admin): array
     {
-        return Cache::lock('machine-failover:write', 120)->block(2, function () use ($planId, $revision, $requestId, $admin) {
+        return MachineFailoverDomainState::lock('machine-failover:write', 120)->block(2, function () use ($planId, $revision, $requestId, $admin) {
             $plan = Plan::query()->findOrFail($planId);
             $this->gate($plan->policy_id);
             $policy = Policy::query()->findOrFail($plan->policy_id);

@@ -3,6 +3,7 @@
 namespace App\Services\Node;
 
 use App\Models\Server;
+use App\Services\ServerMachine\Cloud\MachineFailoverDomainState;
 use App\Services\UserOnlineService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -18,7 +19,7 @@ class NodeInstanceRegistry
     {
         $source = NodeReportSource::from($request);
         $key = $this->key((int) $node->id);
-        try { return Cache::lock($key . ':lock', 5)->block(3, function () use ($key, $source, $request, $fields): bool {
+        try { $stored = Cache::lock($key . ':lock', 5)->block(3, function () use ($key, $source, $request, $fields): bool {
             $rows = (array) Cache::get($key, []);
             $id = $source['key'];
             if (!isset($rows[$id]) && count($rows) >= self::LIMIT) {
@@ -45,10 +46,13 @@ class NodeInstanceRegistry
             \Illuminate\Support\Facades\Log::warning('Node instance observation unavailable', ['error_type' => get_class($error)]);
             return true;
         }
+        if ($stored) MachineFailoverDomainState::node((int) $node->id, $source, $fields, time());
+        return $stored;
     }
 
     public function snapshot(int $nodeId): array
     {
+        if (MachineFailoverDomainState::reading()) return MachineFailoverDomainState::nodeReports($nodeId);
         return $this->snapshotRows((array) Cache::get($this->key($nodeId), []));
     }
 

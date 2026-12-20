@@ -17,7 +17,14 @@ final class MachineFailoverQueue
     // always require that profile and must never be submitted to the legacy queue.
     public static function operatorConnection(): string
     {
+        if (MachineFailoverDomainState::enabled()) return self::dedicatedConnection();
         return config()->has('queue.connections.'.self::OPERATOR_CONNECTION) ? self::OPERATOR_CONNECTION : self::CONNECTION;
+    }
+
+    public static function dedicatedConnection(): string
+    {
+        if (MachineFailoverDomainState::enabled()) MachineFailoverOperatorRedis::assertTransport();
+        return self::OPERATOR_CONNECTION;
     }
 
     public static function supervisor(): array

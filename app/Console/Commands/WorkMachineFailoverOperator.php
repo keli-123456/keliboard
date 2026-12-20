@@ -27,6 +27,8 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Facade;
 use RuntimeException;
 use Symfony\Component\HttpFoundation\Response;
+use App\Services\ServerMachine\Cloud\MachineFailoverDomainState;
+use App\Services\ServerMachine\Cloud\MachineFailoverOperatorRedis;
 use Throwable;
 
 class WorkMachineFailoverOperator extends Command
@@ -46,8 +48,11 @@ class WorkMachineFailoverOperator extends Command
             $this->info('operator_dns_runtime_ready');
             return self::SUCCESS;
         }
-        MachineFailoverOperatorPermit::requireEnabled();
         try {
+            if (MachineFailoverDomainState::enabled()) {
+                MachineFailoverOperatorRedis::assertTransport(MachineFailoverOperatorRedis::WORKER);
+            }
+            MachineFailoverOperatorPermit::requireEnabled();
             foreach (['pcntl_async_signals', 'pcntl_alarm', 'pcntl_signal', 'posix_kill'] as $function)
                 if (!function_exists($function)) throw new RuntimeException('operator_worker_signals_unavailable');
             $path = config('machine_failover.operator_failure_directory');
@@ -136,7 +141,7 @@ class WorkMachineFailoverOperator extends Command
         if ($directBinding !== null) $app->instance(DispatcherContract::class, $events);
         Facade::clearResolvedInstance('events');
         try {
-            return $worker->setCache(Cache::store())->daemon(Queue::operatorConnection(), Queue::OPERATOR_NAME,
+            return $worker->setCache(Cache::store($dedicated ? 'array' : null))->daemon(Queue::operatorConnection(), Queue::OPERATOR_NAME,
                 new WorkerOptions(memory: 128, timeout: Queue::JOB_TIMEOUT, sleep: 1, maxTries: 1, maxJobs: 100, maxTime: 900));
         } catch (Throwable $error) {
             try { $journal->workerError($error); } catch (Throwable) { /* Leave the prior durable state intact. */ }

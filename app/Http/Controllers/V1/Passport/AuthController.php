@@ -68,7 +68,7 @@ class AuthController extends Controller
         }
 
         $authService = new AuthService($result);
-        return $this->success($authService->generateAuthData());
+        return $this->success($authService->generateAuthData('password', $request));
     }
 
     /**
@@ -110,7 +110,7 @@ class AuthController extends Controller
 
         // 处理通过验证码登录
         if ($verify = $request->input('verify')) {
-            $userId = $this->mailLinkService->handleTokenLogin($verify);
+            $userId = $this->mailLinkService->handleTokenLogin($verify, $request);
 
             if (!$userId) {
                 return response()->json([
@@ -129,7 +129,7 @@ class AuthController extends Controller
             $authService = new AuthService($user);
 
             return response()->json([
-                'data' => $authService->generateAuthData()
+                'data' => $authService->generateAuthData('one_time_link', $request)
             ]);
         }
 

@@ -65,6 +65,27 @@ class PluginManager
         return is_dir($this->corePluginPath . '/' . Str::studly($pluginCode));
     }
 
+    private function requireCodeChangeAllowed(?string $pluginCode = null): void
+    {
+        if ($pluginCode !== null) {
+            if (!preg_match('/\A[a-z0-9_]+\z/', $pluginCode) || Str::studly($pluginCode) === '') {
+                throw new \RuntimeException('插件标识无效');
+            }
+            if ($this->isCorePlugin($pluginCode)) {
+                $directory = $this->getPluginPath($pluginCode);
+                $manifest = $directory . '/config.json';
+                if (!is_link($directory) && !is_link($manifest) && is_file($manifest)
+                    && (json_decode(file_get_contents($manifest), true)['code'] ?? null) === $pluginCode) {
+                    return;
+                }
+                throw new \RuntimeException('内置插件来源校验失败');
+            }
+        }
+        if (config('app.allow_third_party_plugin_changes', false) !== true) {
+            throw new \RuntimeException('未开启第三方插件变更权限');
+        }
+    }
+
     public function getPluginPaths(): array
     {
         return [$this->corePluginPath, $this->pluginPath];
@@ -193,6 +214,7 @@ class PluginManager
     public function install(string $pluginCode): bool
     {
         if (\App\Services\RiskCenter\SubscriptionPolicy::owns($pluginCode)) throw new \RuntimeException('builtin_risk_policy');
+        $this->requireCodeChangeAllowed($pluginCode);
         $configFile = $this->getPluginPath($pluginCode) . '/config.json';
 
         if (!File::exists($configFile)) {
@@ -368,6 +390,7 @@ class PluginManager
             $policy = \App\Services\RiskCenter\SubscriptionPolicy::row();
             return $policy->update(['is_enabled' => true]);
         }
+        $this->requireCodeChangeAllowed($pluginCode);
         $plugin = $this->loadPlugin($pluginCode);
 
         if (!$plugin) {
@@ -417,6 +440,7 @@ class PluginManager
             $policy = \App\Services\RiskCenter\SubscriptionPolicy::row();
             return $policy->update(['is_enabled' => false]);
         }
+        $this->requireCodeChangeAllowed($pluginCode);
         $plugin = $this->loadPlugin($pluginCode);
         if (!$plugin) {
             throw new \Exception('Plugin not found');
@@ -463,6 +487,7 @@ class PluginManager
             throw new \Exception('内置插件随系统版本更新，不允许删除文件');
         }
         // 先卸载插件
+        $this->requireCodeChangeAllowed($pluginCode);
         if (Plugin::where('code', $pluginCode)->exists()) {
             $this->uninstall($pluginCode);
         }
@@ -890,6 +915,7 @@ class PluginManager
     public function update(string $pluginCode): bool
     {
         if (\App\Services\RiskCenter\SubscriptionPolicy::owns($pluginCode)) throw new \RuntimeException('builtin_risk_policy');
+        $this->requireCodeChangeAllowed($pluginCode);
         $dbPlugin = Plugin::where('code', $pluginCode)->first();
         if (!$dbPlugin) {
             throw new \Exception('Plugin not installed: ' . $pluginCode);
@@ -946,6 +972,7 @@ class PluginManager
      */
     public function upload($file): bool
     {
+        $this->requireCodeChangeAllowed();
         $tmpPath = storage_path('tmp/plugins');
         if (!File::exists($tmpPath)) {
             File::makeDirectory($tmpPath, 0755, true);

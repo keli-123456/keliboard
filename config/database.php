@@ -152,6 +152,19 @@ return [
             'database' => env('REDIS_CACHE_DB', 1),
         ],
 
+        ...(filter_var(env('MACHINE_FAILOVER_OPERATOR_PRIVATE_STATE', false), FILTER_VALIDATE_BOOLEAN) ? [
+            'failover_operator' => [
+                'host' => \App\Services\ServerMachine\Cloud\MachineFailoverOperatorRedis::SOCKET,
+                'port' => 0,
+                'username' => env('MACHINE_FAILOVER_OPERATOR_REDIS_USER'),
+                'password' => env('MACHINE_FAILOVER_OPERATOR_REDIS_PASSWORD'),
+                'prefix' => \App\Services\ServerMachine\Cloud\MachineFailoverOperatorRedis::PREFIX,
+                'timeout' => 0.25,
+                'read_timeout' => 0.5,
+                'persistent' => false,
+            ],
+        ] : []),
+
     ],
 
 ];

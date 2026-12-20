@@ -17,12 +17,12 @@ final class MachineFailoverOperatorStartJob implements ShouldQueue
 
     public function __construct(public readonly int $service, public readonly int $admin, private readonly string $confirmation)
     {
-        $this->onConnection(Queue::OPERATOR_CONNECTION)->onQueue(Queue::OPERATOR_NAME);
+        $this->onConnection(Queue::dedicatedConnection())->onQueue(Queue::OPERATOR_NAME);
     }
 
     public function handle(MachineFailoverOperator $operator): void
     {
-        if ($this->job?->getConnectionName() !== Queue::OPERATOR_CONNECTION
+        if ($this->job?->getConnectionName() !== Queue::dedicatedConnection()
             || $this->job->getQueue() !== Queue::OPERATOR_NAME) return;
         $operator->processStart($this->service, $this->confirmation, $this->admin);
     }

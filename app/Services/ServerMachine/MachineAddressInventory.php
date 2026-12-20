@@ -4,6 +4,7 @@ namespace App\Services\ServerMachine;
 
 use App\Models\ServerMachine;
 use App\Services\ServerMachine\Cloud\MachineCandidateProbe;
+use App\Services\ServerMachine\Cloud\MachineFailoverDomainState;
 use App\Services\ServerMachine\Cloud\MachineSamplingDiagnostics;
 use App\Services\Node\NodeReportSource;
 use Illuminate\Support\Facades\Cache;
@@ -57,6 +58,11 @@ class MachineAddressInventory
             } finally {
                 $lock->release();
             }
+            if ($status !== null) {
+                MachineFailoverDomainState::full($machine, $next, $probe);
+            } elseif ($probe !== null) {
+                MachineFailoverDomainState::fast($machine, $installation, $probe, $tick['session'] ?? null);
+            }
         } catch (\Throwable) {
             // Address presentation must never interrupt status or configuration reporting.
         }
@@ -64,6 +70,11 @@ class MachineAddressInventory
 
     public function snapshots(iterable $machines, bool $strict = false): array
     {
+        if (MachineFailoverDomainState::reading()) {
+            $rows = [];
+            foreach ($machines as $machine) $rows[$machine->id] = MachineFailoverDomainState::machine($machine);
+            return $rows;
+        }
         $keys = [];
         foreach ($machines as $machine) $keys[$machine->id] = $this->key($machine);
         if (!$keys) return [];

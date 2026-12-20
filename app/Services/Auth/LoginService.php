@@ -133,6 +133,7 @@ class LoginService
             )
         ) {
             $this->recordLoginIpFailure($loginIpLimitKey);
+            AdminLoginAudit::record($user, 'password', false, $req);
             RiskEventService::record('login_failed', [
                 'user_id' => $user->id,
                 'ip' => $requestIp,
@@ -158,6 +159,7 @@ class LoginService
         // 检查账户状态
         if ($user->banned) {
             $this->recordLoginIpFailure($loginIpLimitKey);
+            AdminLoginAudit::record($user, 'password', false, $req);
             RiskEventService::record('login_failed', [
                 'user_id' => $user->id,
                 'ip' => $requestIp,

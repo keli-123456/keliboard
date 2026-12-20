@@ -3,7 +3,9 @@
 namespace App\Services;
 
 use App\Models\User;
+use App\Services\Auth\AdminLoginAudit;
 use App\Services\Auth\AdminSessionPolicy;
+use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\PersonalAccessToken;
 
@@ -16,11 +18,14 @@ class AuthService
         $this->user = $user;
     }
 
-    public function generateAuthData(): array
+    public function generateAuthData(?string $loginFlow = null, ?Request $request = null): array
     {
         $token = $this->user->is_admin
             ? AdminSessionPolicy::issue($this->user)
             : $this->user->createToken(Str::random(20), ['*'], now()->addYear());
+        if ($loginFlow !== null) {
+            AdminLoginAudit::record($this->user, $loginFlow, true, $request);
+        }
 
         // Format token: remove ID prefix and add Bearer
         $tokenParts = explode('|', $token->plainTextToken);

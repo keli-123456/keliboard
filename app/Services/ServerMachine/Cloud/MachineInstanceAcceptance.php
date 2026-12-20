@@ -11,7 +11,6 @@ use App\Models\ServerMachine;
 use App\Models\ServerMachineRelease;
 use App\Models\User;
 use App\Services\ServerMachine\MachineEntryProbe;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -271,10 +270,10 @@ class MachineInstanceAcceptance
     public function locked(int $policyId, callable $work): mixed
     {
         if (!$this->available()) throw new CloudException('migration_required');
-        return Cache::lock('machine-failover:write', 120)->block(2, function () use ($policyId, $work) {
+        return MachineFailoverDomainState::lock('machine-failover:write', 120)->block(2, function () use ($policyId, $work) {
             $policy = Policy::query()->findOrFail($policyId);
             if ($policy->credential_group_id !== null) return app(MachineCloudGroupService::class)->withGroup($policy->credential_group_id, fn () => $work($policy->fresh()));
-            return Cache::lock('machine-cloud:account:' . $policy->account_id, 120)->block(2, fn () => $work($policy->fresh()));
+            return MachineFailoverDomainState::lock('machine-cloud:account:' . $policy->account_id, 120)->block(2, fn () => $work($policy->fresh()));
         });
     }
 

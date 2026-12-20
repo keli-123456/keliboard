@@ -16,7 +16,6 @@ use App\Models\MachineOwnedDns;
 use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask as Task;
 use App\Models\ServerMachine;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -171,7 +170,7 @@ class MachineFailoverBudget
         foreach ($groups as $accountId => $entries) {
             try {
                 if (microtime(true) > $deadline) throw new CloudException('cost_read_timeout');
-                $result = Cache::lock('machine-cloud:account:' . $accountId, 120)->block(2, function () use ($accountId, $entries, $admin, $deadline) {
+                $result = MachineFailoverDomainState::lock('machine-cloud:account:' . $accountId, 120)->block(2, function () use ($accountId, $entries, $admin, $deadline) {
                     $this->registry->actor($admin); $account = Account::query()->findOrFail($accountId);
                     foreach ($entries as $entry) if ($entry['task']->account_revision !== $account->revision) throw new CloudException('account_changed');
                     $client = $this->cloud->cost($account);
@@ -247,8 +246,8 @@ class MachineFailoverBudget
         $initial = Attempt::query()->findOrFail($id);
         $task = $initial->task_id ? Task::query()->find($initial->task_id) : null;
         $provider = $task?->payload['plan']['provider'] ?? $initial->payload['plan']['provider'] ?? 'linode';
-        return $this->registry->locked(fn () => Cache::lock('machine-cloud:quota:' . $provider, 120)->block(2,
-            fn () => Cache::lock('machine-cloud:account:' . $initial->account_id, 120)->block(2, fn () => DB::transaction(function () use ($id, $proof, $request, $admin) {
+        return $this->registry->locked(fn () => MachineFailoverDomainState::lock('machine-cloud:quota:' . $provider, 120)->block(2,
+            fn () => MachineFailoverDomainState::lock('machine-cloud:account:' . $initial->account_id, 120)->block(2, fn () => DB::transaction(function () use ($id, $proof, $request, $admin) {
                 $this->registry->actor($admin); $attempt = Attempt::query()->whereKey($id)->lockForUpdate()->firstOrFail(); $key = hash('sha256', $admin . ':' . $request);
                 $prior = Release::query()->where('request_key', $key)->first();
                 if ($prior && $prior->attempt_id !== $id) throw new CloudException('request_conflict');

@@ -19,7 +19,6 @@ use App\Models\MachineOwnedInstance;
 use App\Models\MachineProvisionTask as Task;
 use App\Models\Server;
 use App\Services\Node\NodeMachineBinding;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -54,7 +53,7 @@ final class MachineFailoverStoppedCandidateCleanup
             if ($receipt = $this->closed($execution, $instance, $admin)) return $receipt;
             $context = $this->context($execution, $instance, $admin);
             $key = 'machine-cloud:account:' . $context['task']->account_id;
-            $lock = class_exists(MachineFailoverDomainState::class) ? MachineFailoverDomainState::lock($key, 120) : Cache::lock($key, 120);
+            $lock = MachineFailoverDomainState::lock($key, 120);
             return $lock->block(2, fn () => $this->step($this->checked($context)));
         });
     }

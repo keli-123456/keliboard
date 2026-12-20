@@ -12,7 +12,6 @@ use App\Models\User;
 use App\Services\Node\NodeInstanceRegistry;
 use App\Services\Node\NodeMachineBinding;
 use App\Services\ServerMachine\MachineAddressInventory;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -401,5 +400,5 @@ class MachineFailoverPolicyService
         if (!$admin || !$admin->is_admin || $admin->banned) throw new CloudException('permission_revoked');
     }
     private function requireStorage(): void { if (!$this->available()) throw new CloudException('migration_required'); }
-    private function lock(string $key, callable $work): mixed { return Cache::lock($key, 60)->block(2, $work); }
+    private function lock(string $key, callable $work): mixed { return MachineFailoverDomainState::lock($key, 60)->block(2, $work); }
 }

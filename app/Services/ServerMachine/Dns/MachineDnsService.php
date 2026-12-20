@@ -9,7 +9,7 @@ use App\Models\ServerMachine;
 use App\Services\Node\NodeReportSource;
 use App\Services\ServerMachine\MachineAddressInventory;
 use App\Services\ServerMachine\MachineEntryProbe;
-use Illuminate\Support\Facades\Cache;
+use App\Services\ServerMachine\Cloud\MachineFailoverDomainState;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -53,7 +53,7 @@ class MachineDnsService
 
     private function lock(string $key, callable $work): mixed
     {
-        return Cache::lock('machine-dns:' . $key, 90)->block(2, $work);
+        return MachineFailoverDomainState::lock('machine-dns:' . $key, 90)->block(2, $work);
     }
 
     public function catalog(array $input, bool $records): array
@@ -177,6 +177,7 @@ class MachineDnsService
 
     public function changeBinding(int $id, int $revision, bool $enabled, bool $delete, int $admin): void
     {
+        if ($enabled && !$delete && MachineFailoverDomainState::enabled()) throw new DnsException('legacy_dns_writer_disabled');
         $this->lock('binding:' . $id, function () use ($id, $revision, $enabled, $delete, $admin) {
             $binding = MachineDnsBinding::query()->findOrFail($id);
             if ($binding->revision !== $revision) throw new DnsException('config_changed');
@@ -192,6 +193,7 @@ class MachineDnsService
 
     public function queue(int $id, int $revision, int $admin): void
     {
+        if (MachineFailoverDomainState::enabled()) throw new DnsException('legacy_dns_writer_disabled');
         $this->lock('binding:' . $id, function () use ($id, $revision, $admin) {
             $binding = MachineDnsBinding::query()->findOrFail($id);
             if (!$binding->enabled) throw new DnsException('disabled');
@@ -206,6 +208,7 @@ class MachineDnsService
 
     public function schedule(): int
     {
+        if (MachineFailoverDomainState::enabled()) return 0;
         if (!$this->available()) return 0;
         $rows = MachineDnsBinding::query()->where('enabled', true)->where('next_attempt_at', '<=', time())->orderBy('next_attempt_at')->limit(50)->get();
         foreach ($rows as $binding) SyncMachineDnsJob::dispatch((int) $binding->id, $binding->revision);
@@ -216,6 +219,7 @@ class MachineDnsService
 
     public function sync(int $id, int $revision): void
     {
+        if (MachineFailoverDomainState::enabled()) return;
         $initial = MachineDnsBinding::query()->find($id);
         if (!$initial) return;
         $this->lock('credential:' . $initial->credential_id, function () use ($id, $revision) {

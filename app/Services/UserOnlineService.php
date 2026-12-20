@@ -24,7 +24,7 @@ class UserOnlineService
 
     public static function nodeDataExpirySeconds(): int
     {
-        $pushInterval = max(1, (int) admin_setting('server_push_interval', 60));
+        $pushInterval = max(1, (int) \App\Services\ServerMachine\Cloud\MachineFailoverDomainState::setting('server_push_interval', 60));
 
         // Keep the default 60s -> 100s behavior while adapting to longer push intervals.
         return max(100, $pushInterval + 40);
