@@ -17,9 +17,11 @@ final class SubscriptionRuleRotation
 
     /** False means the hit was already handled, superseded or revoked. */
     public function apply(User $observed, string $code, string $action, array $observedConfig, ?int $quotaStart = null,
-        ?string $verifiedBanIp = null, ?string &$banStatus = null, ?bool &$accountCooldown = null): bool
+        ?string $verifiedBanIp = null, ?string &$banStatus = null, ?bool &$accountCooldown = null,
+        array $audit = [], ?string &$eventId = null): bool
     {
         $accountCooldown = false;
+        $eventId = null;
         if (!SubscriptionPolicy::builtin() || !in_array($action, SubscriptionRiskResponsePolicy::ROTATIONS, true)
             || SubscriptionRiskResponsePolicy::rotation($code, $observedConfig) !== $action) return false;
         if ($verifiedBanIp !== null && ($code !== 'ua_blacklist' ||
@@ -27,7 +29,8 @@ final class SubscriptionRuleRotation
             !filter_var($verifiedBanIp, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE))) throw new RuntimeException('invalid_rule_source_ban');
         $db = $observed->getConnection();
         $outcome = null;
-        $rotated = $db->transaction(function () use ($db, $observed, $code, $action, $observedConfig, $quotaStart, $verifiedBanIp, &$outcome, &$accountCooldown) {
+        $auditId = $db->getSchemaBuilder()->hasColumn(self::TABLE, 'event_id') ? 'sc_' . bin2hex(random_bytes(16)) : null;
+        $rotated = $db->transaction(function () use ($db, $observed, $code, $action, $observedConfig, $quotaStart, $verifiedBanIp, &$outcome, &$accountCooldown, $audit, $auditId) {
             $outcome = null;
             $accountCooldown = false;
             if ($db->getDriverName() === 'sqlite') {
@@ -76,11 +79,21 @@ final class SubscriptionRuleRotation
             if ($action !== 'reset_uuid') $user->token = Helper::guid();
             if (!$user->saveQuietly()) throw new RuntimeException('subscription_rule_rotation_failed');
             $sync?->syncUser($user, 'subscription_rule_after');
-            $receipts->insert(['user_id' => $user->id, 'rule_code' => $code, 'action' => $action,
-                'hit_scope' => $scope, 'applied_at' => $now, 'expires_at' => $until]);
+            $receipt = ['user_id' => $user->id, 'rule_code' => $code, 'action' => $action,
+                'hit_scope' => $scope, 'applied_at' => $now, 'expires_at' => $until];
+            if ($auditId !== null) {
+                // Only retain decision evidence, never credentials, IPs or raw request headers.
+                $snapshot = array_intersect_key($audit, array_flip(['reason', 'decision_details', 'online_ip_count',
+                    'threshold', 'hit_count', 'risk_score', 'score_threshold', 'signals', 'ua_category']));
+                if ($outcome !== null) $snapshot['reason'] = '恶意 UA 命中，订阅来源 IP 已永久封禁';
+                $receipt += ['event_id' => $auditId, 'audit_due_at' => $now + 120,
+                    'pending_audit' => json_encode($snapshot, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE)];
+            }
+            $receipts->insert($receipt);
             return true;
         }, 3);
         $banStatus = $outcome;
+        if ($rotated) $eventId = $auditId;
         return $rotated;
     }
 

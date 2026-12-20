@@ -141,6 +141,12 @@ final class SubscriptionResetOverviewTest extends TestCase
         self::assertSame([true, false, false], array_column($detail(2, 'events')['items'], 'receipt'));
         self::assertSame(1, $detail(2, 'receipts')['total']);
         self::assertSame(0, $detail(1, 'receipts')['total']);
+        (require database_path('migrations/2026_12_20_020000_add_subscription_decision_audit.php'))->up();
+        $id = 'sc_' . str_repeat('b', 32);
+        DB::table(SubscriptionRuleRotation::TABLE)->where('user_id', 2)->update(['event_id' => $id]);
+        DB::table('v2_subscription_control_event')->where('event_id', '2-60')->update(['event_id' => $id]);
+        self::assertSame([$id, $id], array_column($detail(2, 'events')['items'], 'event_id'));
+        self::assertSame($id, $detail(2, 'receipts')['items'][0]['event_id']);
         self::assertDoesNotMatchRegularExpression('/private|192\.0|region-example/', json_encode($detail(1, 'profile')));
         self::assertSame('reviews', $detail(2, 'reviews')['unavailable']);
         DB::statement('CREATE TABLE v2_subscription_control_case_review (id INTEGER, user_id INTEGER, status TEXT, reviewed_at INTEGER, note TEXT)');

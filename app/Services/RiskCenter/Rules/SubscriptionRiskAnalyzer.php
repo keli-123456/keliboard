@@ -458,6 +458,17 @@ TEXT;
         );
     }
 
+    public static function clientKind(?string $category, bool $risky, bool $trusted): string
+    {
+        return match (true) {
+            $category === null => 'excluded',
+            $category === 'unknown' => 'unknown',
+            $risky => 'risky',
+            $trusted => 'trusted',
+            default => 'recognized',
+        };
+    }
+
     private function clientInfo(string $category, bool $risky = false): array
     {
         return [
@@ -770,8 +781,7 @@ TEXT;
         $allowedRegionCount = $this->configInt('leak_guard_allowed_region_count', 1, 1);
         $strictMode = $this->configBool('enable_leak_guard_strict_mode', false);
 
-        $score = 0;
-        $signals = [];
+        $points = [];
         $category = (string) ($client['category'] ?? 'unknown');
         $region = $this->resolveRegionKey($clientIp);
         $onlineRegions = $this->resolveOnlineRegions((array) ($context['online_ips'] ?? []));
@@ -783,17 +793,14 @@ TEXT;
 
         // Unknown does not establish both a risky UA and an independent allowlist miss.
         if ($category === 'unknown') {
-            $score += 10;
-            $signals[] = 'unknown_ua';
+            $points['unknown_ua'] = 10;
         } else {
             if ((bool) ($client['risky'] ?? false)) {
-                $score += 45;
-                $signals[] = 'risky_ua';
+                $points['risky_ua'] = 45;
             }
 
             if (!$whitelistedClient) {
-                $score += 35;
-                $signals[] = 'non_whitelisted_ua';
+                $points['non_whitelisted_ua'] = 35;
             }
         }
 
@@ -810,12 +817,10 @@ TEXT;
             );
             $ipCount = $ipState['count'];
             if ($strictMode && $ipState['had_values'] && $ipState['was_new']) {
-                $score += 35;
-                $signals[] = 'new_pull_ip';
+                $points['new_pull_ip'] = 35;
             }
             if ($ipCount > $allowedIpCount) {
-                $score += 25;
-                $signals[] = 'many_pull_ips';
+                $points['many_pull_ips'] = 25;
             }
         }
 
@@ -826,12 +831,10 @@ TEXT;
         );
         $uaCategories = $uaState['values'];
         if (!$trustedClient && $strictMode && $uaState['had_values'] && $uaState['was_new']) {
-            $score += 35;
-            $signals[] = 'new_pull_ua_category';
+            $points['new_pull_ua_category'] = 35;
         }
         if (!$trustedClient && count($uaCategories) > $allowedUaCount) {
-            $score += 35;
-            $signals[] = 'many_pull_ua_categories';
+            $points['many_pull_ua_categories'] = 35;
         }
 
         $regions = [];
@@ -843,50 +846,41 @@ TEXT;
             );
             $regions = $regionState['values'];
             if ($strictMode && $regionState['had_values'] && $regionState['was_new']) {
-                $score += 35;
-                $signals[] = 'new_pull_region';
+                $points['new_pull_region'] = 35;
             }
             if (count($regions) > $allowedRegionCount) {
-                $score += 35;
-                $signals[] = 'many_pull_regions';
+                $points['many_pull_regions'] = 35;
             }
         }
 
         if (!$trustedEgress && $strictMode && empty($onlineRegions)) {
-            $score += 25;
-            $signals[] = 'no_online_region_evidence';
+            $points['no_online_region_evidence'] = 25;
         }
 
         if (!$trustedEgress && $this->isActionableRegion($region) && !empty($onlineRegions) && !in_array($region, $onlineRegions, true)) {
-            $score += 45;
-            $signals[] = 'online_region_mismatch';
+            $points['online_region_mismatch'] = 45;
         }
 
         if ($activePlanUser) {
             $lowUsageBytes = $this->configInt('leak_guard_active_plan_low_usage_bytes', 100 * 1024 * 1024, 0);
             if ($lowUsageBytes > 0 && $usedTraffic < $lowUsageBytes) {
-                $score += 15;
-                $signals[] = 'active_plan_low_usage';
+                $points['active_plan_low_usage'] = 15;
 
                 $veryLowUsageBytes = $this->configInt('leak_guard_active_plan_very_low_usage_bytes', 10 * 1024 * 1024, 0);
                 if ($veryLowUsageBytes > 0 && $usedTraffic < $veryLowUsageBytes) {
-                    $score += 15;
-                    $signals[] = 'active_plan_very_low_usage';
+                    $points['active_plan_very_low_usage'] = 15;
                 }
 
                 if (!$trustedClient && count($uaCategories) > $allowedUaCount) {
-                    $score += 25;
-                    $signals[] = 'active_plan_low_usage_with_many_ua';
+                    $points['active_plan_low_usage_with_many_ua'] = 25;
                 }
 
                 if ($ipCount > $allowedIpCount) {
-                    $score += 20;
-                    $signals[] = 'active_plan_low_usage_with_many_ips';
+                    $points['active_plan_low_usage_with_many_ips'] = 20;
                 }
 
                 if (!$trustedEgress && $this->isActionableRegion($region) && !empty($onlineRegions) && !in_array($region, $onlineRegions, true)) {
-                    $score += 20;
-                    $signals[] = 'active_plan_low_usage_with_online_mismatch';
+                    $points['active_plan_low_usage_with_online_mismatch'] = 20;
                 }
             }
         }
@@ -895,14 +889,14 @@ TEXT;
             $ipType = (string) ($ipIntelligence['ip_type'] ?? 'unknown');
             $weight = $this->configInt('ip_intelligence_score_weight', 20, 0);
             if ($ipType === 'hosting' && $weight > 0) {
-                $score += $weight;
-                $signals[] = 'ip_intelligence_hosting';
+                $points['ip_intelligence_hosting'] = $weight;
             } elseif ($ipType === 'proxy' && $weight > 0) {
-                $score += $weight + 10;
-                $signals[] = 'ip_intelligence_proxy';
+                $points['ip_intelligence_proxy'] = $weight + 10;
             }
         }
 
+        $score = array_sum($points);
+        $signals = array_keys($points);
         if ($score < $threshold) {
             return null;
         }
@@ -930,6 +924,10 @@ TEXT;
             $action,
             [
                 'risk_score' => $score,
+                'decision_details' => [
+                    'points' => $points,
+                    'client_kind' => self::clientKind($category, (bool) ($client['risky'] ?? false), $trustedClient),
+                ],
                 'score_threshold' => $threshold,
                 'signals' => $signals,
                 'signal_families' => $families,

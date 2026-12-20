@@ -46,6 +46,12 @@ trait SubscriptionChecks
             ->onOneServer()
             ->withoutOverlapping(10);
 
+        if (SubscriptionPolicy::builtin()) {
+            $schedule->call(function (): void {
+                (new SubscriptionControlEventStore())->repairPending($this->eventRetentionDays());
+            })->name('risk:subscription:repair_audit')->everyMinute()->onOneServer()->withoutOverlapping(5);
+        }
+
         if ($this->getConfig('enable_node_source_ip_managed_routes', true)) {
             $schedule
                 ->call(function (): void {
@@ -155,30 +161,24 @@ trait SubscriptionChecks
             try {
                 $riskDecisionHalted = false;
                 $learnBaseline = null;
-                $servers = $this->applyRiskDecisions(
-                    $servers,
-                    $user,
-                    $riskAnalyzer->inspectSubscriptionPull(
-                        (int) $user->id,
-                        (string) $user->token,
-                        $ip,
-                        $userAgent,
-                        [
-                            'online_ips' => $this->collectOnlineIpsForRisk((int) $user->id),
-                            'plan_id' => $user->plan_id,
-                            'expired_at' => $user->expired_at,
-                            'transfer_enable' => $user->transfer_enable,
-                            'used_traffic' => (int) $user->u + (int) $user->d,
-                        ],
-                        static function (\Closure $learn) use (&$learnBaseline): void {
-                            $learnBaseline = $learn;
-                        }
-                    ),
+                $decisions = $riskAnalyzer->inspectSubscriptionPull(
+                    (int) $user->id,
+                    (string) $user->token,
                     $ip,
                     $userAgent,
-                    $ipMeta,
-                    $riskDecisionHalted
+                    [
+                        'online_ips' => $this->collectOnlineIpsForRisk((int) $user->id),
+                        'plan_id' => $user->plan_id,
+                        'expired_at' => $user->expired_at,
+                        'transfer_enable' => $user->transfer_enable,
+                        'used_traffic' => (int) $user->u + (int) $user->d,
+                    ],
+                    static function (\Closure $learn) use (&$learnBaseline): void {
+                        $learnBaseline = $learn;
+                    }
                 );
+                $servers = $this->applyRiskDecisions($servers, $user, $decisions, $ip, $userAgent, $ipMeta, $riskDecisionHalted);
+                $ipMeta['prior_rules'] = array_column($decisions, 'code');
                 if ($riskDecisionHalted) {
                     $sampleOutcome = 'legacy_blocked';
                     return $servers;
@@ -198,6 +198,7 @@ trait SubscriptionChecks
                         'client_ip' => $ip,
                         'user_agent' => $userAgent,
                     ] + $ipMeta);
+                    $ipMeta['prior_rules'][] = 'ua_reset';
                 }
             } catch (InterceptResponseException $e) {
                 throw $e;
@@ -244,6 +245,7 @@ trait SubscriptionChecks
                         'client_ip' => $ip,
                         'user_agent' => $userAgent,
                     ] + $ipMeta);
+                    $ipMeta['prior_rules'][] = 'ip_limit';
                 }
             }
 
@@ -538,6 +540,18 @@ trait SubscriptionChecks
         bool &$halt = false
     ): array
     {
+        // Only annotate matches already evaluated. Never run later quota checks for an audit.
+        $matches = [];
+        $primary = null;
+        foreach ($decisions as $match) {
+            if (!is_array($match)) continue;
+            $rule = (string) ($match['code'] ?? 'subscription_risk');
+            $matches[$rule] = true;
+            if ($primary === null && $this->normalizeRiskAction((string) ($match['action'] ?? 'reset_token_uuid'), $rule) !== 'observe') {
+                $primary = $rule;
+            }
+        }
+        $primary ??= array_key_first($matches);
         foreach ($decisions as $decision) {
             if (!is_array($decision)) {
                 continue;
@@ -551,6 +565,10 @@ trait SubscriptionChecks
                 'client_ip' => $ip,
                 'user_agent' => $userAgent,
             ]);
+            if (count($matches) > 1) {
+                $meta['decision_details']['primary'] = $primary;
+                $meta['decision_details']['related'] = array_values(array_diff(array_keys($matches), [$primary]));
+            }
             $epoch = \App\Services\SubscriptionControlCaseReviewService::observedCredentialEpoch($user, $code, $meta);
 
             if ($action === 'observe') {
@@ -620,28 +638,42 @@ trait SubscriptionChecks
             $onlineIpCount = $evidence['count'];
             if ($onlineIpCount <= $threshold) return;
 
+            $now = now()->timestamp;
+            $round = ['at' => $now, 'count' => $onlineIpCount, 'confirmed_at' => $evidence['confirmed_at']];
+            $rounds = [$round];
             // Only independent scheduled rounds can confirm a marginal excess.
             if ($onlineIpCount <= $threshold + 5) {
                 if ($intercept) return;
-                $now = now()->timestamp;
                 $minute = intdiv($now, 60);
                 $epoch = hash('sha256', "{$user->token}:{$user->uuid}:{$threshold}:{$action}");
                 $key = "subscription_control:online_round:{$user->id}:{$epoch}:";
                 $prior = Cache::get($key . ($minute - 1));
-                $since = is_numeric($prior) ? (int) $prior : $now - 60;
+                // A rolling upgrade may leave a timestamp without a count. Never invent one.
+                $since = is_array($prior) ? ($prior['at'] ?? null) : $prior;
+                if (!is_numeric($since) || intdiv((int) $since, 60) !== $minute - 1
+                    || (is_array($prior) && (($prior['count'] ?? 0) <= $threshold
+                        || ($prior['confirmed_at'] ?? 0) <= 0 || $prior['confirmed_at'] > $since))) {
+                    $prior = null;
+                }
+                $since = $prior === null ? $now - 60 : (int) $since;
                 // A stale scan must not become the first round of the next pair.
-                if ($evidence['confirmed_at'] <= $since || !Cache::add($key . $minute, $now, 125)) return;
-                if (!is_numeric($prior) || $now - $since < 30) return;
+                if ($evidence['confirmed_at'] <= $since || !Cache::add($key . $minute, $round, 125)) return;
+                if ($prior === null || $now - $since < 30) return;
+                array_unshift($rounds, is_array($prior) ? $prior : ['at' => $since]);
             }
+            $meta['decision_details']['online'] = [
+                'source' => $intercept ? 'request' : 'scan',
+                'rounds' => $rounds,
+            ];
         }
         if (!$intercept && in_array($action, SubscriptionRiskResponsePolicy::ROTATIONS, true)) {
+            $meta += ['online_ip_count' => $onlineIpCount, 'threshold' => $threshold];
             try {
                 $applied = app(SubscriptionRuleRotation::class)->apply($user, 'online_ip_threshold', $action, $this->getConfig(),
-                    accountCooldown: $cooldown);
+                    accountCooldown: $cooldown, audit: ['reason' => $reason] + $meta, eventId: $meta['audit_event_id']);
                 if ($cooldown && Cache::add("subscription_control:scan_rotation_held:{$user->id}", 1, 1800)) {
                     $this->recordObservation('online_ip_threshold', $reason . '，账号冷却中，未重复重置', $user, $meta + [
                         'action' => 'observe', 'credential_rotation_applied' => false,
-                        'online_ip_count' => $onlineIpCount, 'threshold' => $threshold,
                     ]);
                 }
             } catch (\Throwable $e) {
@@ -650,7 +682,7 @@ trait SubscriptionChecks
             }
             if ($applied) {
                 $this->recordRiskEvent('online_ip_threshold', $reason, (int) $user->id, $user, $meta + [
-                    'action' => $action, 'online_ip_count' => $onlineIpCount, 'threshold' => $threshold,
+                    'action' => $action, 'credential_rotation_applied' => true,
                 ]);
             }
             return;
@@ -728,6 +760,10 @@ trait SubscriptionChecks
 
     private function interceptRiskDecision(string $code, string $reason, int $status, User $user, array $meta = [], ?string $epoch = null): never
     {
+        if (!empty($meta['prior_rules'])) {
+            $meta['decision_details']['primary'] = $code;
+            $meta['decision_details']['related'] = array_values(array_unique($meta['prior_rules']));
+        }
         $desired = SubscriptionRiskResponsePolicy::rotation($code, $this->getConfig());
         $meta['action'] = $this->normalizeRiskAction((string) ($meta['action'] ?? ''), $code);
         if ($code === 'behavior_baseline_observation' && $desired !== null) {
@@ -749,7 +785,8 @@ trait SubscriptionChecks
             $banIp = $response === 'block_and_ban_ip' && ($meta['permanent_source_ip_block_status'] ?? null) === 'pending'
                 ? $meta['permanent_source_ip_block_ip'] : null;
             try {
-                $applied = app(SubscriptionRuleRotation::class)->apply($user, $code, $desired, $config, $meta['quota_start'] ?? null, $banIp, $banStatus, $cooldown);
+                $applied = app(SubscriptionRuleRotation::class)->apply($user, $code, $desired, $config,
+                    $meta['quota_start'] ?? null, $banIp, $banStatus, $cooldown, ['reason' => $reason] + $meta, $meta['audit_event_id']);
             } catch (\Throwable) {
                 $this->intercept(response('未确认凭据更新，请稍后重试。', 503, ['Cache-Control' => 'no-store']));
             }
@@ -1065,13 +1102,15 @@ trait SubscriptionChecks
 
     private function appendRecentEvent(?int $userId, ?string $email, string $code, string $reason, array $meta = [], array $notificationResult = [], ?string $epoch = null): void
     {
+        if (isset($meta['audit_event_id'])) $meta['decision_details']['receipt'] = 'linked';
         $events = Cache::get(self::RECENT_EVENTS_KEY, []);
         if (!is_array($events)) {
             $events = [];
         }
 
         $event = [
-            'id' => uniqid('sc_', true),
+            'id' => $meta['audit_event_id'] ?? uniqid('sc_', true),
+            'decision_details' => $meta['decision_details'] ?? null,
             'user_id' => $userId,
             'email' => $email,
             'code' => $code,

@@ -4,6 +4,7 @@
 namespace App\Services;
 
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Str;
 
@@ -239,22 +240,44 @@ class UserOnlineService
             return [];
         }
 
-        arsort($counts, SORT_NUMERIC);
+        $exceeded = array_filter(array_map('intval', $counts), static fn (int $count) => $count > $threshold);
+        return $this->onlineScanPage($exceeded, $threshold, $limit);
+    }
 
-        $exceeded = [];
-        foreach ($counts as $userId => $count) {
-            $normalizedCount = max(0, (int) $count);
-            if ($normalizedCount <= $threshold) {
-                continue;
-            }
-
-            $exceeded[(int) $userId] = $normalizedCount;
-            if (count($exceeded) >= $limit) {
-                break;
-            }
+    /** Keep a page for two consecutive scans without reusing its IP counts. */
+    private function onlineScanPage(array $counts, int $threshold, int $limit): array
+    {
+        if ($limit < 1) return [];
+        if (count($counts) <= $limit) {
+            arsort($counts, SORT_NUMERIC);
+            return $counts;
         }
 
-        return $exceeded;
+        $key = "subscription_control:online_page:{$threshold}:{$limit}";
+        $minute = intdiv(now()->timestamp, 60);
+        $page = Cache::get($key, []);
+        $age = $minute - ($page['minute'] ?? -2);
+        $repeat = $age === 0 || $age === 1;
+        $cursor = (int) ($page['cursor'] ?? 0);
+        $selected = [];
+        if ($repeat) {
+            foreach ($page['ids'] as $id) {
+                if (isset($counts[$id])) $selected[$id] = $counts[$id];
+            }
+            if (count($selected) === $limit) return $selected;
+        }
+        ksort($counts, SORT_NUMERIC);
+        foreach ([true, false] as $afterCursor) {
+            foreach ($counts as $id => $count) {
+                if (count($selected) >= $limit) break 2;
+                if (($id > $cursor) === $afterCursor) $selected[$id] = $count;
+            }
+        }
+        if (!$repeat) {
+            Cache::put($key, ['minute' => $minute, 'cursor' => array_key_last($selected),
+                'ids' => array_keys($selected)], 3600);
+        }
+        return $selected;
     }
 
     public static function updateRealtimeIndex(array $userCounts, int $expiresAt): void

@@ -97,11 +97,14 @@ final class SubscriptionBehaviorBaseline
             $networkScore = max($networkScore, 20);
             $signals[] = 'behavior_online_region_mismatch';
         }
-        $score = $uaScore + $networkScore + $timingScore;
-        if (count(array_filter([$uaScore, $networkScore, $timingScore])) >= 2) {
-            $score += 15;
+        // Classification explains the current policy; it must not change its weights.
+        $clientKind = SubscriptionRiskAnalyzer::clientKind($uaCategory, $riskyClient, $trustedClient);
+        $points = ['client' => $uaScore, 'network' => $networkScore, 'timing' => $timingScore, 'combined' => 0];
+        if (count(array_filter($points)) >= 2) {
+            $points['combined'] = 15;
             $signals[] = 'behavior_combined_deviation';
         }
+        $score = array_sum($points);
 
         // Suppressed events must not train the baseline or extend its lifetime.
         // Only a clean response may commit, even if an admin raised the trigger.
@@ -133,6 +136,7 @@ final class SubscriptionBehaviorBaseline
 
         return [
             'risk_score' => $score,
+            'decision_details' => ['points' => $points, 'client_kind' => $clientKind],
             'score_threshold' => $scoreThreshold,
             'signals' => $signals,
             'hit_count' => $priorObservations + 1,

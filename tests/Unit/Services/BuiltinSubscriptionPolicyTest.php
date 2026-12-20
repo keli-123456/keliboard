@@ -846,10 +846,159 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         ], 300);
     }
 
+    private function installDecisionAudit(): void
+    {
+        (require database_path('migrations/2026_05_30_000001_create_subscription_control_event_table.php'))->up();
+        (require database_path('migrations/2026_12_20_020000_add_subscription_decision_audit.php'))->up();
+    }
+
+    public function test_one_decision_keeps_related_hits_but_rotates_and_links_only_once(): void
+    {
+        $user = $this->installRotationFixture(['response_multi_ua' => 'reset_uuid', 'response_multi_region' => 'reset_subscription']);
+        $this->installDecisionAudit();
+        $engine = SubscriptionPolicy::engine();
+        $hits = [
+            ['code' => 'multi_ua_pull', 'action' => 'observe'],
+            ['code' => 'multi_region_pull', 'action' => 'observe'],
+            ['code' => 'multi_region_pull', 'action' => 'observe'],
+        ];
+        try {
+            (new \ReflectionMethod($engine, 'applyRiskDecisions'))->invoke($engine, [], $user, $hits, '127.0.0.1', 'unit', []);
+            self::fail('Primary rule must still deny');
+        } catch (InterceptResponseException $e) {
+            self::assertSame(403, $e->getResponse()->getStatusCode());
+        }
+        $receipt = DB::table(SubscriptionRuleRotation::TABLE)->sole();
+        self::assertSame('reset_uuid', $receipt->action);
+        self::assertSame('original-link', $user->refresh()->token);
+        self::assertNotSame('original-uuid', $user->uuid);
+        self::assertNull($receipt->pending_audit);
+        self::assertNull($receipt->audit_due_at);
+        $events = (new SubscriptionControlEventStore())->recent();
+        self::assertCount(1, $events);
+        self::assertSame($receipt->event_id, $events[0]['id']);
+        self::assertSame(['primary' => 'multi_ua_pull', 'related' => ['multi_region_pull'], 'receipt' => 'linked'],
+            $events[0]['decision_details']);
+    }
+
+    public function test_audit_failure_recovers_from_receipt_without_repeating_rotation_or_notifications(): void
+    {
+        $user = $this->installRotationFixture(['enable_ua_reset_token' => true, 'ua_reset_keywords' => 'synthetic-probe',
+            'response_legacy_ua' => 'reset_token_uuid']);
+        $this->installDecisionAudit();
+        DB::statement("CREATE TRIGGER reject_event BEFORE INSERT ON v2_subscription_control_event BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+        self::assertSame(403, $this->pullAs($user, '192.0.2.33', 'Synthetic-Probe/confidential'));
+        $receipt = DB::table(SubscriptionRuleRotation::TABLE)->sole();
+        $credentials = [$user->refresh()->token, $user->uuid];
+        foreach (['192.0.2.33', 'confidential', 'original-uuid', 'original-link', ...$credentials] as $private) {
+            self::assertStringNotContainsString($private, $receipt->pending_audit);
+        }
+        $store = new SubscriptionControlEventStore();
+        self::assertSame([], $store->recent());
+        DB::statement('DROP TRIGGER reject_event');
+        $store->repairPending(3);
+        self::assertSame([], $store->recent());
+        DB::table(SubscriptionRuleRotation::TABLE)->update(['audit_due_at' => time()-1]);
+        $store->repairPending(3);
+        // Simulate the primary event surviving a crash just before acknowledgement.
+        DB::table(SubscriptionRuleRotation::TABLE)->update(['audit_due_at' => time()-1, 'pending_audit' => $receipt->pending_audit]);
+        $store->repairPending(3);
+        $events = $store->recent();
+        self::assertCount(1, $events);
+        self::assertSame($receipt->event_id, $events[0]['id']);
+        self::assertSame('recovered', $events[0]['decision_details']['receipt']);
+        self::assertSame($receipt->applied_at, $events[0]['created_at']);
+        self::assertSame('reset_token_uuid', $events[0]['action']);
+        self::assertNull(DB::table(SubscriptionRuleRotation::TABLE)->sole()->pending_audit);
+        self::assertSame($credentials, [$user->refresh()->token, $user->uuid]);
+        self::assertSame(1, DB::table('user_sync_events')->where('old_uuid', 'original-uuid')->count());
+        self::assertSame(1, Cache::get('subscription_control:blocked_count:' . date('Y-m-d')));
+    }
+
+    public function test_overflow_scan_visits_every_account_twice_without_reusing_old_counts(): void
+    {
+        $service = new UserOnlineService();
+        $page = new \ReflectionMethod($service, 'onlineScanPage');
+        $start = now()->startOfMinute();
+        $counts = array_fill(1, 2001, 16);
+        $counts[1] = 100;
+        $visited = [];
+        try {
+            for ($i = 0; $i < 6; $i += 2) {
+                Carbon::setTestNow($start->copy()->addMinutes($i));
+                $first = $page->invoke($service, $counts, 15, 1000);
+                self::assertCount(1000, $first);
+                self::assertSame(array_keys($first), array_keys($page->invoke($service, $counts, 15, 1000)));
+                Carbon::setTestNow($start->copy()->addMinutes($i + 1));
+                $next = $page->invoke($service, array_fill(1, 2001, 17), 15, 1000);
+                self::assertSame(array_keys($first), array_keys($next));
+                self::assertSame([17], array_values(array_unique($next)));
+                $visited += $next;
+            }
+            self::assertCount(2001, $visited);
+            Carbon::setTestNow($start->copy()->addMinutes(6));
+            $first = $page->invoke($service, [101 => 21, 102 => 16, 103 => 17], 15, 2);
+            self::assertSame([101,102], array_keys($first));
+            Carbon::setTestNow($start->copy()->addMinutes(7));
+            $changed = $page->invoke($service, [104 => 25, 102 => 17, 103 => 18], 15, 2);
+            self::assertSame([102 => 17, 103 => 18], $changed);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_repair_skips_expired_receipts_and_isolates_failed_writes_without_losing_points(): void
+    {
+        $user = $this->installRotationFixture([]);
+        $this->installDecisionAudit();
+        $store = new SubscriptionControlEventStore();
+        $points = ['client' => 35, 'network' => 30, 'timing' => 0, 'combined' => 15];
+        foreach (['bad', 'expired', 'ready'] as $name) {
+            DB::table(SubscriptionRuleRotation::TABLE)->insert([
+                'event_id' => $name, 'user_id' => $user->id, 'action' => 'reset_uuid',
+                'rule_code' => 'behavior_baseline_observation', 'audit_due_at' => time()-1,
+                'applied_at' => time() - ($name === 'expired' ? 4 * 86400 : 180), 'expires_at' => time()+300,
+                'pending_audit' => json_encode(['risk_score' => 80, 'decision_details' => ['points' => $points]]),
+            ]);
+        }
+        DB::statement("CREATE TRIGGER reject_one BEFORE INSERT ON v2_subscription_control_event WHEN NEW.event_id='bad' BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+        $store->repairPending(3);
+        $events = $store->recent();
+        self::assertSame(['ready'], array_column($events, 'id'));
+        self::assertSame($points, $events[0]['decision_details']['points']);
+        self::assertSame(80, $events[0]['risk_score']);
+        $pending = DB::table(SubscriptionRuleRotation::TABLE)->whereNotNull('pending_audit')->sole();
+        self::assertSame('bad', $pending->event_id);
+        self::assertGreaterThan(time(), $pending->audit_due_at);
+        self::assertSame(['original-link', 'original-uuid'], [$user->refresh()->token, $user->uuid]);
+    }
+
+    public function test_client_kind_does_not_change_live_scoring_and_details_survive_database_roundtrip(): void
+    {
+        $this->installRotationFixture([]);
+        $this->installDecisionAudit();
+        $analyzer = new SubscriptionRiskAnalyzer(['enable_behavior_baseline_observation' => true,
+            'enable_ip_intelligence' => false, 'client_ua_whitelist' => 'mihomo',
+            'ip_region_overrides' => ['192.0.2.1' => 'home', '192.0.2.2' => 'away']]);
+        $store = new SubscriptionControlEventStore();
+        foreach (['Surfboard/1' => ['recognized',35], 'UnrecognizedApp/1' => ['unknown',10], 'curl/8.5' => ['risky',35]] as $ua => [$kind,$points]) {
+            for ($i = 0; $i < 8; ++$i) $analyzer->inspectSubscriptionPull(5, $kind, '192.0.2.1', 'mihomo/1');
+            $hit = $analyzer->inspectSubscriptionPull(5, $kind, '192.0.2.2', $ua, ['online_ips' => ['192.0.2.1']])[0];
+            $store->append(['id' => $kind, 'code' => $hit['code']] + $hit['meta']);
+            $event = $store->recent(1)[0];
+            self::assertSame($kind, $event['decision_details']['client_kind']);
+            self::assertSame(['client' => $points, 'network' => 30, 'timing' => 0, 'combined' => 15], $event['decision_details']['points']);
+            self::assertSame($points + 45, $event['risk_score']);
+        }
+        $store->append(['id' => 'legacy', 'risk_score' => 60]);
+        self::assertNull($store->recent(1)[0]['decision_details']);
+    }
+
     public function test_only_consecutive_fresh_scans_confirm_marginal_online_excess(): void
     {
         $user = $this->installRotationFixture(['enable_online_ip_threshold' => true, 'online_ip_threshold' => 15,
             'response_online_ip' => 'reset_token_uuid']);
+        $this->installDecisionAudit();
         $engine = SubscriptionPolicy::engine();
         $hit = new \ReflectionMethod($engine, 'handleOnlineIpThreshold');
         $scan = fn () => $hit->invoke($engine, $user, 20, 15, ['source' => 'scheduled_scan'], false);
@@ -878,10 +1027,18 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
             $scan(); // Missed a scan.
             self::assertSame(0, DB::table(SubscriptionRuleRotation::TABLE)->count());
             Carbon::setTestNow($start->copy()->addMinutes(6));
-            $this->reportIps($user, 16);
+            $this->reportIps($user, 17);
             $scan();
             self::assertSame(1, DB::table(SubscriptionRuleRotation::TABLE)->count());
             self::assertNotSame('original-uuid', $user->refresh()->uuid);
+            $event = (new SubscriptionControlEventStore())->recent()[0];
+            self::assertSame(15, $event['threshold']);
+            self::assertSame(17, $event['online_ip_count']);
+            $online = $event['decision_details']['online'];
+            self::assertSame('scan', $online['source']);
+            self::assertSame([16,17], array_column($online['rounds'], 'count'));
+            self::assertSame([$start->timestamp+300, $start->timestamp+360], array_column($online['rounds'], 'at'));
+            self::assertSame(array_column($online['rounds'], 'at'), array_column($online['rounds'], 'confirmed_at'));
         } finally {
             Carbon::setTestNow();
         }
@@ -896,10 +1053,12 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         self::assertSame(['client_ua_not_allowed', 'subscription_leak_guard'], array_column($unknown, 'code'));
         self::assertSame(10, $unknown[1]['meta']['risk_score']);
         self::assertSame(['unknown_ua'], $unknown[1]['meta']['signals']);
+        self::assertSame(['unknown_ua' => 10], $unknown[1]['meta']['decision_details']['points']);
         self::assertSame('observe', $unknown[1]['action']);
         $script = $analyzer->inspectSubscriptionPull(2, 'sample', '127.0.0.1', 'curl/8.5');
         self::assertSame('block', $script[0]['action']);
         self::assertSame(80, $script[1]['meta']['risk_score']);
+        self::assertSame(['risky_ua' => 45, 'non_whitelisted_ua' => 35], $script[1]['meta']['decision_details']['points']);
         self::assertSame(['risky_ua', 'non_whitelisted_ua'], $script[1]['meta']['signals']);
         foreach (['v2rayng','surfboard','v2box','happ','foxray','husi','exclave'] as $name) {
             self::assertSame($name, $analyzer->classifyUserAgent(strtoupper($name) . '/1.0')['category']);
@@ -990,10 +1149,14 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
     public function test_online_scan_and_subscription_request_share_one_receipt(): void
     {
         $user = $this->installRotationFixture(['enable_online_ip_threshold' => true, 'response_online_ip' => 'reset_uuid']);
+        $this->installDecisionAudit();
         $this->reportIps($user, 21);
         $engine = SubscriptionPolicy::engine();
         $hit = new \ReflectionMethod($engine, 'handleOnlineIpThreshold');
         $hit->invoke($engine, $user, 21, 15, ['source' => 'scheduled_scan'], false);
+        $event = (new SubscriptionControlEventStore())->recent()[0];
+        self::assertSame([21], array_column($event['decision_details']['online']['rounds'], 'count'));
+        self::assertSame(DB::table(SubscriptionRuleRotation::TABLE)->sole()->event_id, $event['id']);
         try {
             $hit->invoke($engine, $user->fresh(), 21, 15, ['source' => 'subscribe_request'], true);
             self::fail('Request must be denied');
@@ -1004,6 +1167,32 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         DB::table(SubscriptionRuleRotation::TABLE)->update(['expires_at' => time()-1]);
         $hit->invoke($engine, $user, 21, 15, ['source' => 'scheduled_scan'], false);
         self::assertSame(2, DB::table(SubscriptionRuleRotation::TABLE)->count());
+    }
+
+    public function test_legacy_first_scan_timestamp_never_invents_ip_evidence_or_replays_on_schema_rollback(): void
+    {
+        $user = $this->installRotationFixture(['enable_online_ip_threshold' => true, 'online_ip_threshold' => 15,
+            'response_online_ip' => 'reset_uuid']);
+        $this->installDecisionAudit();
+        $engine = SubscriptionPolicy::engine();
+        $now = now()->timestamp;
+        $epoch = hash('sha256', "{$user->token}:{$user->uuid}:15:reset_uuid");
+        Cache::put("subscription_control:online_round:{$user->id}:{$epoch}:" . (intdiv($now, 60) - 1), $now-60, 125);
+        $this->reportIps($user, 16);
+        (new \ReflectionMethod($engine, 'handleOnlineIpThreshold'))->invoke($engine, $user, 16, 15,
+            ['source' => 'scheduled_scan'], false);
+        $store = new SubscriptionControlEventStore();
+        $event = $store->recent()[0];
+        self::assertSame(['at' => $now-60], $event['decision_details']['online']['rounds'][0]);
+        self::assertSame(16, $event['decision_details']['online']['rounds'][1]['count']);
+        $migration = require database_path('migrations/2026_12_20_020000_add_subscription_decision_audit.php');
+        $migration->down();
+        self::assertSame($event['id'], $store->recent()[0]['id']);
+        self::assertNull($store->recent()[0]['decision_details']);
+        $migration->up();
+        $store->repairPending(3);
+        self::assertNull(DB::table(SubscriptionRuleRotation::TABLE)->sole()->event_id);
+        self::assertCount(1, $store->recent());
     }
 
     public function test_explicit_uuid_only_link_quota_never_rotates_subscription_on_replay(): void
@@ -1349,7 +1538,8 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
         $schedule = new \Illuminate\Console\Scheduling\Schedule();
         (new Plugin('subscription_control'))->schedule($schedule);
         SubscriptionPolicy::engine()->registerRiskSchedule($schedule);
-        self::assertSame(['plugin:subscription_control:prune_events', 'plugin:subscription_control:managed_node_routes', 'plugin:subscription_control:online_ip_threshold'],
+        self::assertSame(['plugin:subscription_control:prune_events', 'risk:subscription:repair_audit',
+            'plugin:subscription_control:managed_node_routes', 'plugin:subscription_control:online_ip_threshold'],
             array_column($schedule->events(), 'description'));
     }
 
@@ -1367,6 +1557,9 @@ final class BuiltinSubscriptionPolicyTest extends TestCase
             config(['risk_center.builtin_subscription' => $builtin]);
             $schedule = new \Illuminate\Console\Scheduling\Schedule();
             (new \ReflectionMethod($kernel, 'schedule'))->invoke($kernel, $schedule);
+            $repair = array_values(array_filter($schedule->events(), fn ($job) => $job->description === 'risk:subscription:repair_audit'));
+            self::assertCount($builtin ? 1 : 0, $repair);
+            if ($builtin) self::assertTrue($repair[0]->onOneServer && $repair[0]->withoutOverlapping);
             $jobs = [];
             foreach ($schedule->events() as $event) {
                 if (!str_starts_with($event->description ?? '', 'plugin:subscription_control:')) continue;

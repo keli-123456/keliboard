@@ -11,7 +11,7 @@ use Illuminate\Support\Facades\Schema;
 final class SubscriptionControlEventStore
 {
     private const TABLE = 'v2_subscription_control_event';
-    private const JSON_FIELDS = ['ua_categories', 'regions', 'online_regions', 'signals', 'ip_risk_tags'];
+    private const JSON_FIELDS = ['ua_categories', 'regions', 'online_regions', 'signals', 'ip_risk_tags', 'decision_details'];
     private const BOOL_FIELDS = ['trusted_proxy', 'active_plan_user', 'cooldown_hit', 'email_sent', 'telegram_sent'];
     private const INT_FIELDS = [
         'user_id',
@@ -44,11 +44,54 @@ final class SubscriptionControlEventStore
                 $row['credential_epoch'] = $credentialEpoch;
             }
             DB::table(self::TABLE)->insert($row);
+            if (isset($event['decision_details']['receipt'])) {
+                $this->acknowledge($row['event_id']);
+            }
             $this->prune($retentionDays);
         } catch (\Throwable $e) {
             Log::warning('[SubscriptionControl] 风控事件落库失败', [
                 'error_type' => get_class($e),
             ]);
+        }
+    }
+
+    private function acknowledge(string $eventId): void
+    {
+        DB::table(SubscriptionRuleRotation::TABLE)->where('event_id', $eventId)
+            ->update(['pending_audit' => null, 'audit_due_at' => null]);
+    }
+
+    /** A committed receipt can repair its missing event, never repeat a side effect. */
+    public function repairPending(int $retentionDays): void
+    {
+        if (!$this->available() || !Schema::hasColumn(SubscriptionRuleRotation::TABLE, 'audit_due_at')
+            || !Schema::hasColumn(self::TABLE, 'decision_details')) return;
+
+        $now = time();
+        $rows = DB::table(SubscriptionRuleRotation::TABLE)->where('audit_due_at', '<=', $now)
+            ->orderBy('audit_due_at')->orderBy('id')->limit(100)->get(['id']);
+        foreach ($rows as $receipt) {
+            try {
+                DB::transaction(function () use ($receipt, $now, $retentionDays) {
+                    $row = DB::table(SubscriptionRuleRotation::TABLE)->where('id', $receipt->id)
+                        ->where('audit_due_at', '<=', $now)->lockForUpdate()->first();
+                    if (!$row) return;
+                    if ($row->applied_at >= $now - max(1, $retentionDays) * 86400
+                        && !DB::table(self::TABLE)->where('event_id', $row->event_id)->exists()) {
+                        $proof = json_decode($row->pending_audit, true, 32, JSON_THROW_ON_ERROR);
+                        $proof['decision_details']['receipt'] = 'recovered';
+                        $event = ['id' => $row->event_id, 'user_id' => $row->user_id,
+                            'code' => $row->rule_code, 'action' => $row->action] + $proof;
+                        $event['reason'] ??= '凭据已重置，依据处置回执补记';
+                        DB::table(self::TABLE)->insert($this->normalizeForInsert($event, (int) $row->applied_at, $now));
+                    }
+                    $this->acknowledge($row->event_id);
+                });
+            } catch (\Throwable $error) {
+                DB::table(SubscriptionRuleRotation::TABLE)->where('id', $receipt->id)
+                    ->where('audit_due_at', '<=', $now)->update(['audit_due_at' => $now + 300]);
+                SubscriptionRuleHealth::failed('audit', $error);
+            }
         }
     }
 
@@ -153,6 +196,9 @@ final class SubscriptionControlEventStore
             }
         }
 
+        if (!empty($event['decision_details']) && Schema::hasColumn(self::TABLE, 'decision_details')) {
+            $normalized['decision_details'] = json_encode($event['decision_details'], JSON_THROW_ON_ERROR);
+        }
         return $normalized;
     }
 

@@ -37,14 +37,16 @@ final class SubscriptionProtection
             return false;
         }
         $request->attributes->set('risk.burst.finish', function (bool $success, bool $limited) use ($store, $scope, $user, $arrival, $count, $notice, $wave) {
-            $audit = fn ($action, $reason, $n) => $this->recordObservation(SubscriptionUaBurst::CODE, $reason, $user,
-                ['action' => $action, 'hit_count' => $n, 'window_seconds' => 2, 'threshold' => $n >= 4 ? 4 : 3,
+            $audit = fn ($action, $reason, $n, $id = null) => $this->recordObservation(SubscriptionUaBurst::CODE, $reason, $user,
+                ['action' => $action, 'audit_event_id' => $id, 'hit_count' => $n, 'window_seconds' => 2, 'threshold' => $n >= 4 ? 4 : 3,
                     'http_status' => $limited ? 429 : null, 'credential_rotation_applied' => $action === 'reset_token_uuid']);
             if ($notice === 3) $audit($limited ? 'throttle' : 'observe', '订阅在两秒内出现三类客户端', $count);
             if ($notice === 4 && !$wave) $audit('observe', '订阅在两秒内出现至少四类客户端，尚无成功拉取证据', $count);
             if ($success) [, , , $wave] = $store->sample($scope, 'success', (string) $arrival);
-            if ($wave && app(SubscriptionRuleRotation::class)->apply($user, SubscriptionUaBurst::CODE, 'reset_token_uuid', $this->config, $wave, accountCooldown: $cooldown)) {
-                $audit('reset_token_uuid', '同一有效订阅在两秒内出现至少四类客户端且有成功拉取，已重置订阅和 UUID', max(4, $count));
+            $reason = '同一有效订阅在两秒内出现至少四类客户端且有成功拉取，已重置订阅和 UUID';
+            if ($wave && app(SubscriptionRuleRotation::class)->apply($user, SubscriptionUaBurst::CODE, 'reset_token_uuid', $this->config, $wave,
+                accountCooldown: $cooldown, audit: ['reason' => $reason, 'hit_count' => max(4, $count), 'threshold' => 4], eventId: $id)) {
+                $audit('reset_token_uuid', $reason, max(4, $count), $id);
             } elseif ($notice === 4 && ($cooldown ?? false)) {
                 $audit($limited ? 'throttle' : 'observe', '订阅多 UA 突发，账号冷却中，未重复重置', $count);
             }

@@ -142,6 +142,10 @@ final class SubscriptionAccountActivity
             if (!$receipts && $view === 'receipts') {
                 return $result + ['unavailable' => 'receipts'];
             }
+            if ($receipts && Schema::hasColumn(SubscriptionRuleRotation::TABLE, 'event_id')) {
+                $events->addSelect('event_id');
+                $receipts->addSelect('event_id');
+            }
             if ($view === 'profile') {
                 $result['summary'] = $this->page($from, $until, 1, 1, 'all', $userId)['items'][0] ?? null;
                 $result['evidence'] = $this->latestEvidence($events);
@@ -157,6 +161,7 @@ final class SubscriptionAccountActivity
             ->orderByDesc('id')->forPage($result['page'], $size)->get()->map(static function ($row) {
                 if (isset($row->receipt)) {
                     $row->receipt = (bool) $row->receipt;
+                    if (!preg_match('/^sc_[a-f0-9]{32}$/D', $row->event_id ?? '')) unset($row->event_id);
                 }
                 return (array) $row;
             })->all();

@@ -1,22 +1,22 @@
 {
   "schema_version": 1,
   "component": "keli-admin",
-  "source_git_sha": "a3ce9a7055aff639a80b6ff5153a003be0bab228",
-  "source_git_short_sha": "a3ce9a7",
+  "source_git_sha": "fb8e7bb03826e3560b9176c87d3fcb9160e849fd",
+  "source_git_short_sha": "fb8e7bb",
   "source_dirty": false,
-  "generated_at": "2026-12-19T16:16:34.000Z",
+  "generated_at": "2026-12-20T01:13:33.000Z",
   "files": {
     "index.html": {
       "bytes": 6902,
-      "sha256": "7e269e16adbe198bcf61f38ea75475dcac13bf86701a5bc1016fdfd90d23fbdf"
+      "sha256": "3a05df7460b1cfe9d10f98114b82b3528f7c184990023e8c9476c0da70caceef"
     },
     "assets/index.js": {
-      "bytes": 4789823,
-      "sha256": "2aeb09f73fee779d930a54dbc1ccc2e63b69dec8003df9d82aca474e14c0e491"
+      "bytes": 4795798,
+      "sha256": "f9ad556d3ebec761fa7c77c81a8ce45dfbc1e7f09442e2161271e982aae36f54"
     },
     "assets/index.css": {
-      "bytes": 614356,
-      "sha256": "c64bec72e92500717561a52bc0c60008859ce0b82d741791b9d48d08c8ee8656"
+      "bytes": 614411,
+      "sha256": "1183c60a60d0b15fae63402912259e91c968efb49b6d1a52f8e92947b5981d61"
     }
   }
 }
